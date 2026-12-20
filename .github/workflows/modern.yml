@@ -33,6 +33,7 @@ jobs:
           cache-dependency-path: modern/package-lock.json
       - run: npm ci
       - run: npm run check
+      - run: node --test common/helpers.test.mjs common/legacy-import/legacy-import.test.mjs
       - run: npm test
       - run: npm run build:cloud
       - run: npm exec -- playwright install --with-deps --only-shell chromium
