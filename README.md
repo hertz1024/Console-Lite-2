@@ -1,49 +1,53 @@
 # Console Lite
 
-[![Travis](https://img.shields.io/travis/CircuitCoder/Console-Lite.svg?style=flat-square)](https://travis-ci.org/CircuitCoder/Console-Lite)
-[![AppVeyor](https://img.shields.io/appveyor/ci/CircuitCoder/console-lite.svg?style=flat-square)](https://ci.appveyor.com/project/CircuitCoder/console-lite)
-[![David](https://img.shields.io/david/CircuitCoder/Console-Lite.svg?style=flat-square)](https://david-dm.org/CircuitCoder/Console-Lite)
-[![David Dev](https://img.shields.io/david/dev/CircuitCoder/Console-Lite.svg?style=flat-square)](https://david-dm.org/CircuitCoder/Console-Lite)
+面向模拟联合国会议的现代化主席台与会场投影系统，延续原版 Console Lite 的极简白底设计语言、主席台工作流与会场视觉节奏。
 
-## Modernization
+> **分支说明**
+> - `master`：当前维护的**现代新版**（Node.js 24+、Electron 45、Vue 3、TypeScript、Vite 8、PostgreSQL 16）。
+> - `legacy`：2019 年原始 Electron 3 + Vue 2 旧版源码归档（提交 `13ef0b1`），仅供历史参考与迁移对照。
 
-项目结构、已确认问题、数据兼容约束与分阶段迁移方案见 [现代化梳理](docs/MODERNIZATION.md)（2026-10-21）。以下开发步骤为旧版本流程，尚未在现代运行时下验证。
+## 版本形态
 
-新版在 [`modern/`](modern/) 下并行提供两种使用方式：
+全部新版源码位于 [`modern/`](modern/)，提供两种独立使用方式，并内置纯 JS 只读旧版 LevelDB／`.tar` 数据迁移工具：
 
-| 版本 | 使用方式 | 文档 |
-| --- | --- | --- |
-| 云端联机 | 独立的 Console Lite Cloud 客户端连接云端服务，支持协作、席位电子投票和会场投影 | [云端架构](docs/CLOUD-ACCOUNTLESS.md) |
-| 本地桌面 | 在 Windows 或 macOS 主持和投影，保存带附件的会议文件。也可使用便携 HTML | [本地桌面版](docs/LOCAL-PRESENTATION.md) |
+| 版本 | 使用方式 | 适用场景 | 文档 |
+| --- | --- | --- | --- |
+| **云端联机（Console Lite Cloud）** | 独立桌面客户端 + Web 端连接云端服务，无账户建会、多角色授权、席位电子表决与实时会场投影 | 主席团多设备协作、代表席位电子投票、远程或大会场联动 | [云端无账户架构](docs/CLOUD-ACCOUNTLESS.md) |
+| **本地桌面（Console Lite）** | Windows / macOS 独立桌面应用，支持 `.clmeeting` 单文件保存与独立扩展屏投影；另提供单文件便携 HTML | 单机线下主持、无网络环境演示与便携携带 | [本地会议桌面版](docs/LOCAL-PRESENTATION.md) |
 
-新版构建和本机运行方式见 [modern/README.md](modern/README.md)。
+## 快速开始
 
-[产品延续基线](docs/PRODUCT-CONTINUITY.md)记录两个新版共同继承的主席台工作方式和投影视觉。
-
-此前的架构对比保留在 [架构重选](docs/ARCHITECTURE-OPTIONS.md)。旧提案中的局域网会场主机已被两条独立产品路线替代。
-
-## Legacy development
+所有构建、运行、打包与旧版数据迁移命令均在 [`modern/`](modern/) 目录下执行，详细说明见 [modern/README.md](modern/README.md)：
 
 ```bash
-# Install dependencies
-yarn install --frozen-lockfile
-yarn rebuildNative # Rebuild native modules for Electron
-
-# Start from source:
-yarn start
-
-# Start only the server:
-yarn server 
+cd modern
+npm ci
+npm run check
+npm run test:common
+npm run build
 ```
 
-To build the executable package, please run the following commands.
+- **本地桌面版**：`npm ci --prefix desktop && npm run build:desktop && npm run start:desktop`（打包：`npm run package:desktop`）
+- **本地便携 HTML**：`npm run build:local`，打开 `modern/dist/local/Console-Lite-Local.html`
+- **云端服务端与客户端**：配置 `modern/.env` 中的 `DATABASE_URL`，依次执行 `npm run db:migrate && npm run build:cloud && npm start`，客户端运行 `npm run start:cloud-desktop`（打包：`npm run package:cloud-desktop`）
+- **旧版数据迁移**：支持在本地桌面版菜单、云端入口页或通过 `npm run import:legacy -- <旧版 clexport.tar 或 storage 目录> --out <输出目录>` 无损导入旧版 LevelDB／`.tar` 数据。
 
-```bash
-yarn pack
-```
+## 仓库目录
 
-If you want to run from source again, you need to reinstall the dev dependencies
+- `modern/`：现代新版全部源码（`common/`、`server/`、`web/`、`local/`、`desktop/`、`cloud-desktop/`）
+- `fonts/`、`images/`：共享字体与桌面应用图标资产（含 Apache 2.0 与 SIL OFL 1.1 许可证）
+- `docs/`：现代化梳理、架构决策、产品延续基线与版本设计文档
+- `.github/workflows/modern.yml`：跨平台（Ubuntu / Windows / macOS）自动化测试与双端打包工作流
+
+## 文档索引
+
+- [新版工程与运行说明](modern/README.md)
+- [产品延续基线](docs/PRODUCT-CONTINUITY.md)
+- [云端无账户架构](docs/CLOUD-ACCOUNTLESS.md)
+- [本地会议桌面版](docs/LOCAL-PRESENTATION.md)
+- [现代化梳理记录](docs/MODERNIZATION.md)
+- [架构重选记录](docs/ARCHITECTURE-OPTIONS.md)
 
 ## License
 
-All source code within this repository are released under the MIT License. For a detailed license file, please refer to LICENSE.
+All source code within this repository is released under the MIT License. See [LICENSE](LICENSE) for details.

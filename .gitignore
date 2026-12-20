@@ -22,11 +22,7 @@ Desktop.ini
 __pycache__/
 *.pyc
 
-# Legacy storage & packaged artifacts
-/server/backend/storage/**/*.db/
-/server/backend/storage/**/*.files/
+# Packaged artifacts & meeting archives
 /Console\ Lite*/
 /Console-Lite-*
 *.clmeeting
-
-/VERSION

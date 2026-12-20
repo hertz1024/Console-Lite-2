@@ -11,7 +11,7 @@ const readPdf = (file, encoding) => readFile(new URL(file, pdfRoot), encoding);
 const desktop = process.argv.includes('--desktop');
 const folder = fromLocal(desktop ? '../dist/desktop-renderer/' : '../dist/local/');
 const legacyStyles = [
-  '../../fonts/fonts.css', '../../shared/style/input.css', '../../shared/style/list.css', '../../controller/frame.css',
+  '../../fonts/fonts.css', './base/input.css', './base/list.css', './base/frame.css',
 ];
 const viewportCss = await readFile(fromLocal('../common/viewport.css'), 'utf8');
 

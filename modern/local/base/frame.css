@@ -1,7 +1,3 @@
-@import './views/styles.css';
-
-@import '../shared/components/timer.css';
-
 .frame {
   z-index: 1000;
 }
@@ -45,7 +41,7 @@
 
 .actions {
   float: right;
-  
+
   height: 100%;
   display: flex;
   align-items: center;
