@@ -1,22 +1,30 @@
 import {
   ATTENDANCE, CHANNEL_KEY, MAX_TIMER_SECONDS, MESSAGE_CHANNEL, MODES, MODE_ICONS, STORAGE_KEY,
-  attendance, buildScene, buildVoteScene, canStartSpeech, canVote, createClock, createSpeech, exportMeeting, formatTime,
-  freezeScene, initialMeeting, pauseSpeech, readMeeting, remainingMs, settleSpeech, speechStopTime, startSpeech,
+  activeSpeakerList, activeTimer, attendance, buildScene, buildVoteScene, canStartSpeech, canVote,
+  createClock, createSpeakerListItem, createSpeech, createTimerItem, exportMeeting, formatTime,
+  freezeScene, initialMeeting, pauseSpeech, readMeeting, remainingMs, settleSpeech, speechStopTime,
+  startSpeech, syncCompatFields,
 } from './model.js';
 import { openPdf, renderPdfPage } from './pdf.js';
 import { startVoteRound, summarizeVoteRound, VOTES, VOTE_RULES } from './votes.js';
+import { createPinyinTrie, resolvePinyinAC, sortSeatNamesByPinyin } from '../common/pinyin.js';
+import { decodeMarkdownBytes, isValidMarkdownBytes, renderSafeMarkdown } from '../common/markdown.js';
 
 const byId = (id) => document.getElementById(id);
 const desktop = window.consoleLite;
 if (desktop) document.body.dataset.desktop = '';
 const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+const MAX_MARKDOWN_BYTES = 10 * 1024 * 1024;
 const MAX_IMPORT_JSON_BYTES = 16 * 1024 * 1024;
 
-function matchesMagic(bytes, declaredType, isPdf) {
-  if (isPdf) {
+function matchesMagic(bytes, declaredType, kind) {
+  if (kind === 'pdf') {
     if (bytes.length < 7) return false;
     const head = String.fromCharCode(...bytes.subarray(0, 8));
     return /^%PDF-[12]\.\d/.test(head);
+  }
+  if (kind === 'markdown') {
+    return isValidMarkdownBytes(bytes);
   }
   if (declaredType === 'image/png') {
     return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
@@ -39,6 +47,20 @@ function matchesMagic(bytes, declaredType, isPdf) {
     return bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d;
   }
   return false;
+}
+
+function detectLocalFileKind(source) {
+  const lower = (source.name || '').toLowerCase();
+  if (source.type === 'application/pdf' || lower.endsWith('.pdf')) {
+    return { kind: 'pdf', type: 'application/pdf' };
+  }
+  if (source.type === 'text/markdown' || source.type === 'text/x-markdown' || lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return { kind: 'markdown', type: 'text/markdown' };
+  }
+  if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(source.type)) {
+    return { kind: 'image', type: source.type };
+  }
+  return null;
 }
 
 function element(tag, content = '', className = '') {
@@ -171,7 +193,7 @@ function renderStage(stage, scene) {
     body.append(heading, element('p', '', 'stage-time'), progress);
     updateStageTime(stage, scene);
   } else if (scene.mode === 'speakers') {
-    title = MODES.speakers;
+    title = scene.listName || MODES.speakers;
     glyph = MODE_ICONS.speakers;
     const records = scene.queue.map((name) => ({ name }));
     if (scene.speaker) records.unshift({ name: scene.speaker, status: 'current' });
@@ -184,12 +206,21 @@ function renderStage(stage, scene) {
     if (scene.speech) appendSpeechClocks(footer, scene.speech);
     return;
   } else if (scene.mode === 'files') {
-    glyph = 'insert_drive_file';
+    glyph = scene.file?.kind === 'markdown' ? 'description' : 'insert_drive_file';
     title = scene.file?.name || '文件';
     if (scene.file?.page) title += ` · ${scene.file.page} / ${scene.file.pageCount}`;
     body.classList.add('stage-file');
     counters.remove();
-    if (scene.file) {
+    if (scene.file?.kind === 'markdown') {
+      const container = element('div', '', 'stage-file-markdown');
+      container.innerHTML = scene.file.html || '';
+      body.append(container);
+      const ratio = typeof scene.file.scrollRatio === 'number' ? scene.file.scrollRatio : 0;
+      requestAnimationFrame(() => {
+        const max = Math.max(0, container.scrollHeight - container.clientHeight);
+        container.scrollTop = Math.round(max * Math.max(0, Math.min(1, ratio)));
+      });
+    } else if (scene.file) {
       const image = element('img');
       image.src = scene.file.src;
       image.alt = scene.file.page ? `${scene.file.name} 第 ${scene.file.page} 页` : scene.file.name;
@@ -258,7 +289,7 @@ function setSession(key, value) {
   try {
     sessionStorage.setItem(key, value);
   } catch {
-    // The current operator and projector still communicate if storage is unavailable.
+    // 浏览器禁用 sessionStorage 时仍可通过窗口消息通讯
   }
 }
 
@@ -303,7 +334,7 @@ function projectorApp(token) {
       status.textContent = '';
       renderStage(stage, frame);
     });
-    desktop.onFullscreen((fullscreen) => { controls.hidden = fullscreen; });
+    desktop.onFullscreen((fs) => { controls.hidden = fs; });
     desktop.ready();
     return;
   }
@@ -355,6 +386,15 @@ async function consoleApp() {
     setSession(CHANNEL_KEY, token);
   }
 
+  let seatTrie = createPinyinTrie([]);
+  let timerSearch = '';
+  let speakerListSearch = '';
+  let fileSearch = '';
+  let voteGroupByBallot = false;
+  let editingSpeakerIndex = null;
+  let draggingSpeakerIndex = null;
+  let replaceTargetFile = null;
+
   const recovered = desktop ? await desktop.restore() : null;
   if (!desktop) {
     try {
@@ -367,7 +407,7 @@ async function consoleApp() {
       const air = JSON.parse(storedSession(stageKey));
       if (air) ({ published, frozen, blackout, linked } = air);
     } catch {
-      // A missing previous projection starts with a blank output.
+      // 无上次投影缓存时从空白开始
     }
   }
   let dirty = Boolean(recovered?.dirty);
@@ -408,6 +448,7 @@ async function consoleApp() {
   }
 
   function save(edited = true) {
+    syncCompatFields(meeting);
     if (desktop) {
       if (edited) {
         editCount += 1;
@@ -440,19 +481,31 @@ async function consoleApp() {
   }
 
   function renderHomeClocks() {
-    const speaker = meeting.currentSpeaker || meeting.speakers[0];
-    const { speech } = meeting;
-    const speakerTime = remainingMs(speech.current, Math.min(Date.now(), speechStopTime(speech)));
-    homeRow('home-speaker', speaker, speaker ? `${speaker}  ${formatTime(speakerTime)}` : '无活跃发言名单');
-    const timer = meeting.timer;
-    const timerActive = timer.deadline !== null || (timer.remainingMs > 0 && timer.remainingMs < timer.duration * 1000);
-    homeRow('home-timer', timerActive, timerActive
-      ? `${timer.label || '计时器'}  ${formatTime(remainingMs(timer))} / ${formatTime(timer.duration * 1000)}` : '无活跃计时器');
+    const activeLists = meeting.speakerLists.filter((list) => {
+      const running = list.speech.current.deadline !== null;
+      const hasPending = list.currentIndex < list.entries.length - 1 || (list.currentIndex >= 0 && list.currentIndex < list.entries.length);
+      return running || hasPending;
+    });
+    const speakerLines = activeLists.map((list) => {
+      const current = list.currentIndex >= 0 && list.currentIndex < list.entries.length
+        ? list.entries[list.currentIndex] : list.entries[0] ?? '';
+      const ms = remainingMs(list.speech.current, Math.min(Date.now(), speechStopTime(list.speech)));
+      const prefix = meeting.speakerLists.length > 1 ? `${list.name} · ` : '';
+      return `${prefix}${current}  ${formatTime(ms)}`;
+    });
+    homeRow('home-speaker', speakerLines.length > 0, speakerLines.length ? speakerLines.join('\n') : '无活跃发言名单');
+
+    const activeTimers = meeting.timers.filter((timer) =>
+      timer.deadline !== null || (timer.remainingMs > 0 && timer.remainingMs < timer.duration * 1000));
+    const timerLines = activeTimers.map((timer) =>
+      `${timer.label || '计时器'}  ${formatTime(remainingMs(timer))} / ${formatTime(timer.duration * 1000)}`);
+    homeRow('home-timer', timerLines.length > 0, timerLines.length ? timerLines.join('\n') : '无活跃计时器');
   }
 
   function homeRow(id, active, text) {
     const row = byId(id);
     if (row.textContent !== text) row.textContent = text;
+    row.style.whiteSpace = 'pre-line';
     row.dataset.active = String(Boolean(active));
   }
 
@@ -467,17 +520,31 @@ async function consoleApp() {
     renderQuorum(byId('quorum'), attendance(meeting.seats));
   }
 
-  function meetingChanged(liveMode, edited = true) {
+  function meetingChanged(liveMode, edited = true, liveTargetId = null) {
     save(edited);
     renderHome();
     updatePreview();
     if (linked && published && liveMode) {
       if (published.mode === liveMode) {
-        const update = liveMode === 'vote'
-          ? buildVoteScene(meeting, published.voteId ?? '', published.round)
-          : buildScene(meeting, liveMode);
-        if (!update) return;
-        published = { ...update, meeting: published.meeting };
+        if (liveMode === 'timer') {
+          const targetId = liveTargetId ?? activeTimer(meeting)?.id;
+          if (published.timerId && targetId && published.timerId !== targetId) return;
+          const update = buildScene(meeting, 'timer', null, { timerId: published.timerId ?? targetId });
+          if (!update) return;
+          published = { ...update, meeting: published.meeting };
+        } else if (liveMode === 'speakers') {
+          const targetId = liveTargetId ?? activeSpeakerList(meeting)?.id;
+          if (published.speakerListId && targetId && published.speakerListId !== targetId) return;
+          const update = buildScene(meeting, 'speakers', null, { speakerListId: published.speakerListId ?? targetId });
+          if (!update) return;
+          published = { ...update, meeting: published.meeting };
+        } else {
+          const update = liveMode === 'vote'
+            ? buildVoteScene(meeting, published.voteId ?? '', published.round)
+            : buildScene(meeting, liveMode);
+          if (!update) return;
+          published = { ...update, meeting: published.meeting };
+        }
       } else if (liveMode === 'seats') {
         published = { ...published, attendance: attendance(meeting.seats) };
       } else return;
@@ -564,6 +631,8 @@ async function consoleApp() {
       published: savedScene(published), frozen: savedScene(frozen), blackout, linked,
     }));
     refreshOnAir();
+    renderTimerList();
+    renderSpeakerListPicker();
     sendFrame();
   }
 
@@ -654,44 +723,138 @@ async function consoleApp() {
       if (key === 'title' && mode === 'cover') byId('editor-label').textContent = meeting.title.trim() || '未命名会议';
     });
   }
-  byId('timer-label').addEventListener('input', (event) => {
-    meeting.timer.label = event.target.value;
-    meetingChanged();
-  });
 
-  function refreshTimerControls() {
-    const button = byId('timer-toggle');
-    const running = meeting.timer.deadline !== null;
-    const nextLabel = running ? '暂停' : remainingMs(meeting.timer) < meeting.timer.duration * 1000 && remainingMs(meeting.timer) > 0 ? '继续' : '开始';
-    setPlayButton(button, nextLabel, running);
-    renderTimerReading();
-  }
-
-  function renderTimerReading() {
-    const reading = formatTime(remainingMs(meeting.timer));
-    const target = byId('timer-reading');
-    if (target.textContent !== reading) target.textContent = reading;
-  }
-
+  /* ================= 多独立计时器 ================= */
   function setPlayButton(button, label, running) {
     button.setAttribute('aria-label', label);
     button.title = label;
     button.querySelector('i').textContent = running ? 'pause' : 'play_arrow';
   }
 
-  function setTimerFields() {
-    byId('timer-minutes').value = Math.floor(meeting.timer.duration / 60);
-    byId('timer-seconds').value = meeting.timer.duration % 60;
+  function renderTimerList() {
+    const showMulti = meeting.timers.length > 1 || Boolean(timerSearch);
+    byId('timer-search-wrap').hidden = !showMulti;
+    const list = byId('timer-list');
+    list.hidden = !showMulti;
+    list.replaceChildren();
+    if (!showMulti) return;
+    const query = timerSearch.trim().toLowerCase();
+    const filtered = query
+      ? meeting.timers.filter((t) => (t.label || '计时器').toLowerCase().includes(query))
+      : meeting.timers;
+    if (!filtered.length) {
+      list.append(element('li', '无搜索结果', 'empty'));
+      return;
+    }
+    for (const timer of filtered) {
+      const selected = timer.id === meeting.selectedTimerId;
+      const selectBtn = actionButton(timer.label || '计时器', `选择计时器 ${timer.label || '计时器'}`, () => {
+        meeting.selectedTimerId = timer.id;
+        syncCompatFields(meeting);
+        byId('timer-label').value = timer.label;
+        setTimerFields();
+        refreshTimerControls();
+        renderTimerList();
+        updatePreview();
+        save(false);
+      });
+      selectBtn.className = 'record-name';
+      if (selected) selectBtn.setAttribute('aria-current', 'true');
+      const actions = element('div', '', 'record-actions');
+      const readout = element('span', `${formatTime(remainingMs(timer))} / ${formatTime(timer.duration * 1000)}`, 'picker-meta');
+      readout.dataset.timerItemId = timer.id;
+      actions.append(readout);
+      if (meeting.timers.length > 1) {
+        const isPub = published?.mode === 'timer' && published.timerId === timer.id;
+        actions.append(actionButton('删除', `删除计时器 ${timer.label || '计时器'}`, () => {
+          if (published?.mode === 'timer' && published.timerId === timer.id) {
+            report('此计时器正在投影，请先切换或清除投影后再删除。', true);
+            renderTimerList();
+            return;
+          }
+          const idx = meeting.timers.findIndex(({ id }) => id === timer.id);
+          if (idx !== -1) meeting.timers.splice(idx, 1);
+          if (meeting.selectedTimerId === timer.id) meeting.selectedTimerId = meeting.timers[0].id;
+          syncCompatFields(meeting);
+          byId('timer-label').value = activeTimer(meeting).label;
+          setTimerFields();
+          refreshTimerControls();
+          renderTimerList();
+          meetingChanged();
+        }, isPub));
+      }
+      list.append(recordRow(selectBtn, actions, selected || timer.deadline !== null ? 'current' : ''));
+    }
   }
 
-  function timerChanged() {
-    meetingChanged();
-    refreshTimerControls();
-    if (linked && published?.mode === 'timer') {
-      const { duration, remainingMs, deadline } = meeting.timer;
-      published = { ...published, timer: { ...published.timer, duration, remainingMs, deadline } };
-      airChanged();
+  function updateTimerListReadings() {
+    for (const span of byId('timer-list').querySelectorAll('[data-timer-item-id]')) {
+      const timer = meeting.timers.find(({ id }) => id === span.dataset.timerItemId);
+      if (!timer) continue;
+      const text = `${formatTime(remainingMs(timer))} / ${formatTime(timer.duration * 1000)}`;
+      if (span.textContent !== text) span.textContent = text;
     }
+  }
+
+  byId('timer-search').addEventListener('input', (event) => {
+    timerSearch = event.target.value;
+    renderTimerList();
+  });
+
+  byId('timer-new').addEventListener('click', () => {
+    if (meeting.timers.length >= 100) {
+      report('计时器数量已达到上限。', true);
+      return;
+    }
+    const created = createTimerItem(`计时器 ${meeting.timers.length + 1}`, 90, crypto.randomUUID());
+    meeting.timers.push(created);
+    meeting.selectedTimerId = created.id;
+    syncCompatFields(meeting);
+    byId('timer-label').value = created.label;
+    setTimerFields();
+    refreshTimerControls();
+    renderTimerList();
+    meetingChanged();
+    byId('timer-label').focus();
+    byId('timer-label').select();
+  });
+
+  byId('timer-label').addEventListener('input', (event) => {
+    const timer = activeTimer(meeting);
+    timer.label = event.target.value;
+    renderTimerList();
+    meetingChanged();
+  });
+
+  function refreshTimerControls() {
+    const timer = activeTimer(meeting);
+    const button = byId('timer-toggle');
+    const running = timer.deadline !== null;
+    const left = remainingMs(timer);
+    const nextLabel = running ? '暂停' : left < timer.duration * 1000 && left > 0 ? '继续' : '开始';
+    setPlayButton(button, nextLabel, running);
+    renderTimerReading();
+  }
+
+  function renderTimerReading() {
+    const timer = activeTimer(meeting);
+    const reading = formatTime(remainingMs(timer));
+    const target = byId('timer-reading');
+    if (target.textContent !== reading) target.textContent = reading;
+    updateTimerListReadings();
+  }
+
+  function setTimerFields() {
+    const timer = activeTimer(meeting);
+    byId('timer-minutes').value = Math.floor(timer.duration / 60);
+    byId('timer-seconds').value = timer.duration % 60;
+  }
+
+  function timerChanged(targetTimer = activeTimer(meeting)) {
+    syncCompatFields(meeting);
+    meetingChanged('timer', true, targetTimer.id);
+    refreshTimerControls();
+    renderTimerList();
   }
 
   function setDuration(duration) {
@@ -699,10 +862,14 @@ async function consoleApp() {
       report('请设置至少 1 秒的倒计时。', true);
       return;
     }
-    meeting.timer = { ...meeting.timer, duration, remainingMs: duration * 1000, deadline: null };
+    const timer = activeTimer(meeting);
+    timer.duration = duration;
+    timer.remainingMs = duration * 1000;
+    timer.deadline = null;
+    byId('timer-expired-notice').textContent = '';
     setTimerFields();
     report();
-    timerChanged();
+    timerChanged(timer);
   }
 
   byId('timer-form').addEventListener('submit', (event) => {
@@ -713,7 +880,8 @@ async function consoleApp() {
     button.addEventListener('click', () => setDuration(Number(button.dataset.duration)));
   }
   byId('timer-toggle').addEventListener('click', () => {
-    const timer = meeting.timer;
+    const timer = activeTimer(meeting);
+    byId('timer-expired-notice').textContent = '';
     if (timer.deadline !== null) {
       timer.remainingMs = remainingMs(timer);
       timer.deadline = null;
@@ -721,10 +889,11 @@ async function consoleApp() {
       timer.remainingMs ||= timer.duration * 1000;
       timer.deadline = Date.now() + timer.remainingMs;
     }
-    timerChanged();
+    timerChanged(timer);
   });
-  byId('timer-reset').addEventListener('click', () => setDuration(meeting.timer.duration));
+  byId('timer-reset').addEventListener('click', () => setDuration(activeTimer(meeting).duration));
 
+  /* ================= 通用列表行辅助 ================= */
   function actionButton(label, description, action, disabled = false) {
     const button = element('button', label);
     button.type = 'button';
@@ -758,115 +927,405 @@ async function consoleApp() {
     return row;
   }
 
-  function renderSpeakers() {
-    byId('speaker-next').disabled = meeting.speakers.length === 0 && !meeting.currentSpeaker;
-    refreshSpeechControls();
-    const list = byId('speaker-list');
-    list.replaceChildren();
-    if (meeting.currentSpeaker) list.append(recordRow(meeting.currentSpeaker, null, 'current'));
-    if (!meeting.speakers.length && !meeting.currentSpeaker) list.append(element('li', '无发言席位', 'empty'));
-    meeting.speakers.forEach((name, index) => {
-      const actions = element('div', '', 'record-actions');
-      const move = (offset) => {
-        const queue = meeting.speakers;
-        [queue[index], queue[index + offset]] = [queue[index + offset], queue[index]];
-        meetingChanged('speakers');
-        renderSpeakers();
-      };
-      actions.append(
-        actionButton('↑', `上移 ${name}`, () => move(-1), index === 0),
-        actionButton('↓', `下移 ${name}`, () => move(1), index === meeting.speakers.length - 1),
-        actionButton('移除', `移除 ${name}`, () => {
-          meeting.speakers.splice(index, 1);
-          meetingChanged('speakers');
-          renderSpeakers();
-        }),
-      );
-      list.append(recordRow(name, actions));
+  /* ================= 拼音 Trie 自动补全控制器 ================= */
+  function attachPinyinAC(input, menu) {
+    let items = [];
+    let index = 0;
+
+    function close() {
+      items = [];
+      index = 0;
+      menu.hidden = true;
+      menu.replaceChildren();
+    }
+
+    function render() {
+      menu.replaceChildren();
+      if (!items.length) {
+        menu.hidden = true;
+        return;
+      }
+      menu.hidden = false;
+      items.forEach((entry, idx) => {
+        const li = element('li');
+        const btn = element('button');
+        btn.type = 'button';
+        btn.dataset.active = String(idx === index);
+        btn.append(element('span', entry));
+        if (idx === index) btn.append(element('span', 'Tab', 'ac-hint'));
+        btn.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          input.value = entry;
+          close();
+          input.focus();
+        });
+        li.append(btn);
+        menu.append(li);
+      });
+    }
+
+    function update() {
+      items = resolvePinyinAC(seatTrie, input.value, 5);
+      if (index >= items.length) index = Math.max(0, items.length - 1);
+      render();
+    }
+
+    input.addEventListener('input', update);
+    input.addEventListener('focus', update);
+    input.addEventListener('blur', () => setTimeout(close, 120));
+    input.addEventListener('keydown', (event) => {
+      if (event.isComposing || !items.length) return;
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        index = (index + 1) % items.length;
+        render();
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        index = (index - 1 + items.length) % items.length;
+        render();
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        input.value = items[index] ?? input.value;
+        close();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close();
+      }
     });
+
+    return { close, update };
+  }
+
+  const addSpeakerAC = attachPinyinAC(byId('speaker-name'), byId('speaker-ac'));
+
+  /* ================= 多份具名发言名单 + 拖拽重排 + 行内改名 ================= */
+  function renderSpeakerListPicker() {
+    const showMulti = meeting.speakerLists.length > 1 || Boolean(speakerListSearch);
+    byId('speaker-list-search-wrap').hidden = !showMulti;
+    const pickerList = byId('speaker-lists-picker');
+    pickerList.hidden = !showMulti;
+    pickerList.replaceChildren();
+    if (!showMulti) return;
+    const query = speakerListSearch.trim().toLowerCase();
+    const filtered = query
+      ? meeting.speakerLists.filter((item) => item.name.toLowerCase().includes(query))
+      : meeting.speakerLists;
+    if (!filtered.length) {
+      pickerList.append(element('li', '无搜索结果', 'empty'));
+      return;
+    }
+    for (const item of filtered) {
+      const selected = item.id === meeting.selectedSpeakerListId;
+      const selectBtn = actionButton(item.name, `选择发言名单 ${item.name}`, () => {
+        editingSpeakerIndex = null;
+        meeting.selectedSpeakerListId = item.id;
+        syncCompatFields(meeting);
+        setSpeechFields();
+        renderSpeakers();
+        updatePreview();
+        save(false);
+      });
+      selectBtn.className = 'record-name';
+      if (selected) selectBtn.setAttribute('aria-current', 'true');
+      const actions = element('div', '', 'record-actions');
+      const current = item.currentIndex >= 0 && item.currentIndex < item.entries.length
+        ? `当前：${item.entries[item.currentIndex]}`
+        : `${item.entries.length} 席`;
+      actions.append(element('span', current, 'picker-meta'));
+      if (meeting.speakerLists.length > 1) {
+        const isPub = published?.mode === 'speakers' && published.speakerListId === item.id;
+        actions.append(actionButton('删除', `删除发言名单 ${item.name}`, () => {
+          if (published?.mode === 'speakers' && published.speakerListId === item.id) {
+            report('此发言名单正在投影，请先切换或清除投影后再删除。', true);
+            renderSpeakerListPicker();
+            return;
+          }
+          const idx = meeting.speakerLists.findIndex(({ id }) => id === item.id);
+          if (idx !== -1) meeting.speakerLists.splice(idx, 1);
+          if (meeting.selectedSpeakerListId === item.id) meeting.selectedSpeakerListId = meeting.speakerLists[0].id;
+          editingSpeakerIndex = null;
+          syncCompatFields(meeting);
+          setSpeechFields();
+          renderSpeakers();
+          meetingChanged();
+        }, isPub));
+      }
+      pickerList.append(recordRow(selectBtn, actions, selected || item.speech.current.deadline !== null ? 'current' : ''));
+    }
+  }
+
+  byId('speaker-list-search').addEventListener('input', (event) => {
+    speakerListSearch = event.target.value;
+    renderSpeakerListPicker();
+  });
+
+  byId('speaker-list-new').addEventListener('click', () => {
+    if (meeting.speakerLists.length >= 50) {
+      report('发言名单数量已达到上限。', true);
+      return;
+    }
+    const created = createSpeakerListItem(`发言名单 ${meeting.speakerLists.length + 1}`, 90, 0, crypto.randomUUID());
+    meeting.speakerLists.push(created);
+    meeting.selectedSpeakerListId = created.id;
+    editingSpeakerIndex = null;
+    syncCompatFields(meeting);
+    setSpeechFields();
+    renderSpeakers();
+    meetingChanged();
+    byId('speech-settings').open = true;
+    byId('speech-list-name').focus();
+    byId('speech-list-name').select();
+  });
+
+  function reorderSpeaker(list, fromIndex, toIndex) {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= list.entries.length || toIndex >= list.entries.length) {
+      return;
+    }
+    editingSpeakerIndex = null;
+    const [moved] = list.entries.splice(fromIndex, 1);
+    list.entries.splice(toIndex, 0, moved);
+    if (list.currentIndex >= 0 && list.currentIndex < list.entries.length) {
+      if (list.currentIndex === fromIndex) list.currentIndex = toIndex;
+      else if (fromIndex < list.currentIndex && toIndex >= list.currentIndex) list.currentIndex -= 1;
+      else if (fromIndex > list.currentIndex && toIndex <= list.currentIndex) list.currentIndex += 1;
+    }
+    meetingChanged('speakers', true, list.id);
+    renderSpeakers();
+  }
+
+  function renderSpeakers() {
+    renderSpeakerListPicker();
+    const activeList = activeSpeakerList(meeting);
+    const hasCurrent = activeList.currentIndex >= 0 && activeList.currentIndex < activeList.entries.length;
+    const hasPending = activeList.currentIndex < activeList.entries.length - 1;
+    byId('speaker-next').disabled = !hasCurrent && !hasPending;
+    refreshSpeechControls();
+    const listEl = byId('speaker-list');
+    listEl.replaceChildren();
+    if (!activeList.entries.length) {
+      listEl.append(element('li', '无发言席位', 'empty'));
+      return;
+    }
+
+    activeList.entries.forEach((name, index) => {
+      const isCurrent = index === activeList.currentIndex;
+      const isSpoken = activeList.currentIndex >= 0 && index < activeList.currentIndex;
+
+      if (editingSpeakerIndex === index) {
+        const form = element('form', '', 'speaker-inline-form');
+        const acWrap = element('div', '', 'ac-wrap');
+        const input = element('input');
+        input.value = name;
+        input.maxLength = 100;
+        input.autocomplete = 'off';
+        input.placeholder = '留空回车即移除';
+        input.setAttribute('aria-label', '修改发言席位');
+        const menu = element('ul', '', 'ac-dropdown');
+        menu.setAttribute('role', 'listbox');
+        menu.hidden = true;
+        acWrap.append(input, menu);
+        attachPinyinAC(input, menu);
+
+        const okBtn = element('button', '确认');
+        okBtn.type = 'submit';
+        const cancelBtn = actionButton('取消', '取消修改', () => {
+          editingSpeakerIndex = null;
+          renderSpeakers();
+        });
+        form.append(acWrap, okBtn, cancelBtn);
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          const trimmed = input.value.trim();
+          editingSpeakerIndex = null;
+          if (!trimmed) {
+            removeSpeakerAt(activeList, index);
+            return;
+          }
+          activeList.entries[index] = trimmed;
+          meetingChanged('speakers', true, activeList.id);
+          renderSpeakers();
+        });
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') {
+            editingSpeakerIndex = null;
+            renderSpeakers();
+          }
+        });
+        listEl.append(recordRow(form, null, isCurrent ? 'current' : ''));
+        requestAnimationFrame(() => { input.focus(); input.select(); });
+        return;
+      }
+
+      const nameBtn = actionButton('', `修改发言席位 ${name}`, () => {
+        editingSpeakerIndex = index;
+        renderSpeakers();
+      });
+      nameBtn.className = 'record-name';
+      nameBtn.title = '点击修改席位名称，可拖拽调整顺序';
+      if (isCurrent) {
+        nameBtn.append(element('strong', name));
+      } else {
+        nameBtn.textContent = name;
+      }
+      const labelNode = nameBtn;
+
+      const actions = element('div', '', 'record-actions');
+      if (isCurrent) actions.append(element('span', '当前发言', 'speaker-state'));
+      else if (isSpoken) actions.append(element('span', '已发言', 'speaker-state'));
+
+      actions.append(
+        actionButton('↑', `上移 ${name}`, () => reorderSpeaker(activeList, index, index - 1), index === 0),
+        actionButton('↓', `下移 ${name}`, () => reorderSpeaker(activeList, index, index + 1), index === activeList.entries.length - 1),
+        actionButton('移除', `移除 ${name}`, () => removeSpeakerAt(activeList, index)),
+      );
+      const row = recordRow(labelNode, actions, isCurrent ? 'current' : '');
+      row.draggable = true;
+      row.addEventListener('dragstart', (event) => {
+        draggingSpeakerIndex = index;
+        row.dataset.dragging = 'true';
+        event.dataTransfer?.setData('text/plain', String(index));
+      });
+      row.addEventListener('dragover', (event) => {
+        if (draggingSpeakerIndex === null) return;
+        event.preventDefault();
+        row.dataset.dropTarget = String(draggingSpeakerIndex !== index);
+      });
+      row.addEventListener('dragleave', () => {
+        row.dataset.dropTarget = 'false';
+      });
+      row.addEventListener('drop', (event) => {
+        event.preventDefault();
+        row.dataset.dropTarget = 'false';
+        const from = draggingSpeakerIndex;
+        draggingSpeakerIndex = null;
+        if (from !== null && from !== index) reorderSpeaker(activeList, from, index);
+      });
+      row.addEventListener('dragend', () => {
+        draggingSpeakerIndex = null;
+        row.dataset.dragging = 'false';
+        row.dataset.dropTarget = 'false';
+      });
+      listEl.append(row);
+    });
+  }
+
+  function removeSpeakerAt(activeList, index) {
+    editingSpeakerIndex = null;
+    activeList.entries.splice(index, 1);
+    if (index < activeList.currentIndex) {
+      activeList.currentIndex -= 1;
+    } else if (index === activeList.currentIndex) {
+      pauseSpeech(activeList.speech);
+      activeList.speech.current = createClock(activeList.speech.current.duration);
+      if (activeList.currentIndex >= activeList.entries.length) {
+        activeList.currentIndex = activeList.entries.length ? activeList.entries.length : -1;
+      }
+    }
+    meetingChanged('speakers', true, activeList.id);
+    renderSpeakers();
   }
 
   byId('speaker-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const field = byId('speaker-name');
     const name = field.value.trim();
-    if (!name || meeting.speakers.length >= 500) return;
-    meeting.speakers.push(name);
+    const activeList = activeSpeakerList(meeting);
+    if (!name || activeList.entries.length >= 500) return;
+    activeList.entries.push(name);
     field.value = '';
-    meetingChanged('speakers');
+    addSpeakerAC.close();
+    meetingChanged('speakers', true, activeList.id);
     renderSpeakers();
     field.focus();
   });
 
   function refreshSpeechControls() {
-    const { speech } = meeting;
+    const activeList = activeSpeakerList(meeting);
+    const { speech } = activeList;
+    const currentSpeaker = activeList.currentIndex >= 0 && activeList.currentIndex < activeList.entries.length
+      ? activeList.entries[activeList.currentIndex] : '';
+    const hasNext = activeList.currentIndex < activeList.entries.length - 1;
     const running = speech.current.deadline !== null;
     const totalEnded = speech.total.duration > 0 && speech.total.remainingMs === 0;
     const currentEnded = speech.current.remainingMs === 0;
     const toggle = byId('speaker-toggle');
-    toggle.disabled = !meeting.currentSpeaker || (!running && !canStartSpeech(speech));
+    toggle.disabled = !currentSpeaker || (!running && !canStartSpeech(speech));
     const label = running ? '暂停发言计时'
       : speech.current.remainingMs < speech.current.duration * 1000 && !currentEnded ? '继续发言计时' : '开始发言计时';
     setPlayButton(toggle, label, running);
-    byId('speaker-next-timed').disabled = !meeting.speakers.length || totalEnded;
+    byId('speaker-next-timed').disabled = !hasNext || totalEnded;
     byId('speech-status').textContent = totalEnded ? '全组时间到。可结束本组，或重新设置时长。'
-      : meeting.currentSpeaker && currentEnded ? '个人时间到。请选择下一位。'
+      : currentSpeaker && currentEnded ? '个人时间到。请选择下一位。'
         : '';
     updateSpeechClocks(byId('speech-clocks'), speech);
   }
 
   function advanceSpeaker(timed) {
+    editingSpeakerIndex = null;
+    const activeList = activeSpeakerList(meeting);
     const now = Date.now();
-    pauseSpeech(meeting.speech, now);
-    meeting.currentSpeaker = meeting.speakers.shift() || '';
-    meeting.speech.current = createClock(meeting.speech.current.duration);
-    if (timed && meeting.currentSpeaker) startSpeech(meeting.speech, now);
-    meetingChanged('speakers');
+    pauseSpeech(activeList.speech, now);
+    if (activeList.currentIndex < activeList.entries.length) {
+      activeList.currentIndex += 1;
+    }
+    activeList.speech.current = createClock(activeList.speech.current.duration);
+    const current = activeList.currentIndex >= 0 && activeList.currentIndex < activeList.entries.length
+      ? activeList.entries[activeList.currentIndex] : '';
+    if (timed && current) startSpeech(activeList.speech, now);
+    meetingChanged('speakers', true, activeList.id);
     renderSpeakers();
   }
 
   byId('speaker-next').addEventListener('click', () => advanceSpeaker(false));
   byId('speaker-next-timed').addEventListener('click', () => advanceSpeaker(true));
   byId('speaker-toggle').addEventListener('click', () => {
-    const { speech } = meeting;
+    const activeList = activeSpeakerList(meeting);
+    const { speech } = activeList;
     if (speech.current.deadline !== null) pauseSpeech(speech);
     else startSpeech(speech);
-    meetingChanged('speakers');
+    meetingChanged('speakers', true, activeList.id);
     refreshSpeechControls();
   });
 
   function setSpeechFields() {
-    byId('speech-each').value = meeting.speech.current.duration;
-    byId('speech-total').value = formatTime(meeting.speech.total.duration * 1000);
+    const activeList = activeSpeakerList(meeting);
+    byId('speech-list-name').value = activeList.name;
+    byId('speech-each').value = activeList.speech.current.duration;
+    byId('speech-total').value = formatTime(activeList.speech.total.duration * 1000);
   }
 
   byId('speech-form').addEventListener('submit', (event) => {
     event.preventDefault();
+    const activeList = activeSpeakerList(meeting);
+    const name = byId('speech-list-name').value.trim();
     const each = Number(byId('speech-each').value);
     const [minutes, seconds] = byId('speech-total').value.split(':').map(Number);
     const total = minutes * 60 + seconds;
+    if (!name) {
+      report('请输入发言名单名称。', true);
+      return;
+    }
     if (!Number.isInteger(total) || total > MAX_TIMER_SECONDS) {
       report('全组时长不能超过 23 小时 59 分 59 秒。', true);
       return;
     }
-    meeting.speech = createSpeech(each, total);
+    activeList.name = name;
+    activeList.speech = createSpeech(each, total);
     byId('speech-settings').open = false;
     setSpeechFields();
-    meetingChanged('speakers');
-    refreshSpeechControls();
-    report('发言时长已应用');
+    meetingChanged('speakers', true, activeList.id);
+    renderSpeakers();
+    report('发言时长与名单已应用');
   });
 
+  /* ================= 席位与拼音排序 ================= */
   function renderSeats() {
     byId('seat-total').textContent = `${meeting.seats.length} 个席位`;
     byId('present-all').disabled = !meeting.seats.some((seat) => seat.status === 'pending');
+    seatTrie = createPinyinTrie(meeting.seats.map(({ name }) => name));
     const list = byId('seat-list');
     list.replaceChildren();
-    byId('seat-names').replaceChildren(...meeting.seats.map(({ name }) => {
-      const option = element('option');
-      option.value = name;
-      return option;
-    }));
     if (!meeting.seats.length) list.append(element('li', '请点击编辑添加席位', 'empty'));
     meeting.seats.forEach((seat, index) => {
       const actions = element('div', '', 'record-actions');
@@ -918,6 +1377,11 @@ async function consoleApp() {
   seatEditor.querySelector('summary').addEventListener('click', () => {
     if (!seatEditor.open) bulkNames.value = meeting.seats.map(({ name }) => name).join('\n');
   });
+  byId('seat-sort-pinyin').addEventListener('click', () => {
+    const names = [...new Set(bulkNames.value.split('\n').map((name) => name.trim()).filter(Boolean))];
+    if (names.length < 2) return;
+    bulkNames.value = sortSeatNamesByPinyin(names).join('\n');
+  });
   byId('seat-bulk-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const names = [...new Set(bulkNames.value.split('\n').map((name) => name.trim()).filter(Boolean))];
@@ -943,6 +1407,7 @@ async function consoleApp() {
     renderVotes();
   });
 
+  /* ================= 投票与按票态分组排序 ================= */
   let rollCallSeat = null;
   let viewedRound;
   let editingVote = null;
@@ -956,6 +1421,15 @@ async function consoleApp() {
   const voteTitle = byId('vote-title');
   const voteRule = byId('vote-rule');
   const voteTarget = byId('vote-target');
+  const voteSortToggle = byId('vote-sort-toggle');
+  const BALLOT_ORDER = { pending: 0, yes: 1, no: 2, abstain: 3 };
+
+  voteSortToggle.addEventListener('click', () => {
+    voteGroupByBallot = !voteGroupByBallot;
+    voteSortToggle.setAttribute('aria-pressed', String(voteGroupByBallot));
+    voteSortToggle.textContent = voteGroupByBallot ? '当前：按票态分组（未投→赞→反→弃）' : '按票态分组排序';
+    renderVotes();
+  });
 
   function option(value, label) {
     const node = element('option', label);
@@ -1088,7 +1562,12 @@ async function consoleApp() {
     updateVoteTotal();
     const list = byId('vote-list');
     list.replaceChildren();
-    for (const seat of round.records) {
+    const displayRecords = voteGroupByBallot
+      ? round.records.map((entry, idx) => ({ entry, idx }))
+        .sort((a, b) => (BALLOT_ORDER[a.entry.status] - BALLOT_ORDER[b.entry.status]) || (a.idx - b.idx))
+        .map(({ entry }) => entry)
+      : round.records;
+    for (const seat of displayRecords) {
       const actions = element('div', '', 'record-actions');
       const row = recordRow(seat.name, actions, seat.status);
       actions.append(round.closed ? element('span', VOTES[seat.status]) : selectField(VOTES, seat.status, `${seat.name} 的投票`, (value) => {
@@ -1097,6 +1576,7 @@ async function consoleApp() {
         meetingChanged('vote');
         if (seat === rollCallSeat && value !== 'pending') advanceRollCall(seat);
         updateVoteTotal();
+        if (voteGroupByBallot) renderVotes();
       }));
       list.append(row);
     }
@@ -1180,9 +1660,62 @@ async function consoleApp() {
     roundPicker.focus();
   });
 
+  /* ================= 会议文件：PDF / 图片 / Markdown、原地覆盖替换与原文件保存 ================= */
   const filePager = byId('file-pager');
   const filePrevious = byId('file-prev');
   const fileNext = byId('file-next');
+  const fileMdPager = byId('file-md-pager');
+  const fileMdPreview = byId('file-md-preview');
+  const replaceInput = byId('replace-file-input');
+
+  function syncMarkdownScroll(file, ratio) {
+    file.scrollRatio = Math.max(0, Math.min(1, ratio));
+    if (file.frame && file.frame.kind === 'markdown') {
+      file.frame = { ...file.frame, scrollRatio: file.scrollRatio };
+      if (linked && published?.mode === 'files' && publishedFile === file) {
+        published = { ...published, file: file.frame };
+        airChanged();
+      }
+      if (mode === 'files' && selectedFile === file) updatePreview();
+    }
+  }
+
+  let mdScrollTimer = null;
+  let mdSuppressScroll = false;
+  let mdSuppressTimer = null;
+
+  function setLocalPreviewScrollTop(targetTop) {
+    mdSuppressScroll = true;
+    clearTimeout(mdSuppressTimer);
+    fileMdPreview.scrollTop = targetTop;
+    mdSuppressTimer = setTimeout(() => {
+      mdSuppressScroll = false;
+    }, 120);
+  }
+
+  function stepLocalMarkdown(direction) {
+    if (selectedFile?.kind !== 'markdown' || !selectedFile.frame) return;
+    const maxScroll = Math.max(0, fileMdPreview.scrollHeight - fileMdPreview.clientHeight);
+    if (maxScroll <= 0) return;
+    const delta = Math.max(100, Math.round(fileMdPreview.clientHeight * 0.8)) * direction;
+    const nextTop = Math.max(0, Math.min(maxScroll, fileMdPreview.scrollTop + delta));
+    clearTimeout(mdScrollTimer);
+    setLocalPreviewScrollTop(nextTop);
+    syncMarkdownScroll(selectedFile, nextTop / maxScroll);
+  }
+
+  byId('file-md-prev').addEventListener('click', () => stepLocalMarkdown(-1));
+  byId('file-md-next').addEventListener('click', () => stepLocalMarkdown(1));
+  fileMdPreview.addEventListener('scroll', () => {
+    if (mdSuppressScroll || selectedFile?.kind !== 'markdown' || !selectedFile.frame) return;
+    clearTimeout(mdScrollTimer);
+    mdScrollTimer = setTimeout(() => {
+      if (selectedFile?.kind !== 'markdown' || !selectedFile.frame) return;
+      const maxScroll = fileMdPreview.scrollHeight - fileMdPreview.clientHeight;
+      const ratio = maxScroll > 0 ? fileMdPreview.scrollTop / maxScroll : 0;
+      syncMarkdownScroll(selectedFile, ratio);
+    }, 150);
+  });
 
   function refreshFileControls() {
     const file = selectedFile;
@@ -1193,17 +1726,124 @@ async function consoleApp() {
       filePrevious.disabled = file.loading || page === 1;
       fileNext.disabled = file.loading || page === pageCount;
     }
+    fileMdPager.hidden = file?.kind !== 'markdown' || !file.frame;
+    if (!fileMdPager.hidden) {
+      const renderKey = `${file.localKey}:${file.frame.version ?? 1}`;
+      if (fileMdPreview.dataset.renderedKey !== renderKey) {
+        fileMdPreview.innerHTML = file.frame.html || '';
+        fileMdPreview.dataset.renderedKey = renderKey;
+        const maxScroll = Math.max(0, fileMdPreview.scrollHeight - fileMdPreview.clientHeight);
+        setLocalPreviewScrollTop(Math.round(maxScroll * Math.max(0, Math.min(1, file.scrollRatio ?? 0))));
+      }
+    } else {
+      fileMdPreview.dataset.renderedKey = '';
+    }
     byId('file-status').textContent = file?.loading ? `正在准备 ${file.name}…` : file?.error ?? '';
     byId('file-status').dataset.error = String(Boolean(file?.error));
   }
 
+  async function saveOriginalFile(file) {
+    try {
+      if (desktop && file.id) {
+        const savedPath = await desktop.exportAttachment(file.id, file.name);
+        if (savedPath) report(`已保存 ${file.name}`);
+        return;
+      }
+      if (!file.source) {
+        report('无法导出此文件。', true);
+        return;
+      }
+      const url = URL.createObjectURL(file.source);
+      const link = element('a');
+      link.href = url;
+      link.download = file.name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      report(`已下载 ${file.name}`);
+    } catch (error) {
+      reportDocumentError(error);
+    }
+  }
+
+  async function replaceLocalFile(target, source) {
+    const detected = detectLocalFileKind(source);
+    if (!detected || detected.kind !== target.kind) {
+      report('原地替换文件时必须选择相同类型的文件。', true);
+      return;
+    }
+    const maxBytes = detected.kind === 'markdown' ? MAX_MARKDOWN_BYTES : MAX_ATTACHMENT_BYTES;
+    if (source.size <= 0 || source.size > maxBytes) {
+      report(detected.kind === 'markdown' ? 'Markdown 文档不能超过 10 MB。' : '单个文件不能超过 100 MB。', true);
+      return;
+    }
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    const checkSlice = detected.kind === 'markdown' ? bytes : bytes.subarray(0, 16);
+    if (!matchesMagic(checkSlice, detected.type, detected.kind)) {
+      report('替换文件内容无效或已损坏。', true);
+      return;
+    }
+    // 先完成桌面端附件写入，持久化成功后再替换内存状态，避免写入失败导致原文件半途损坏。
+    const nextId = desktop ? await desktop.putAttachment(bytes) : target.id;
+    releaseFile(target);
+    target.prepareSeq = ++prepareSeq;
+    target.loading = false;
+    target.document = null;
+    target.frame = null;
+    target.source = source;
+    target.type = detected.type;
+    target.page = 1;
+    target.scrollRatio = 0;
+    target.version = (target.version ?? 1) + 1;
+    target.id = nextId;
+    if (desktop) save();
+    report(`已更新 ${target.name}`);
+    renderFiles();
+    await prepareFile(target, 1);
+  }
+
+  replaceInput.addEventListener('change', () => {
+    const [incoming] = replaceInput.files;
+    const target = replaceTargetFile;
+    replaceInput.value = '';
+    replaceTargetFile = null;
+    if (!incoming || !target || !files.includes(target)) return;
+    fileWrites = fileWrites.then(() => replaceLocalFile(target, incoming)).catch((error) => {
+      renderFiles();
+      reportDocumentError(error);
+    });
+  });
+
+  byId('file-search').addEventListener('input', (event) => {
+    fileSearch = event.target.value;
+    renderFiles();
+  });
+
   function renderFiles() {
+    byId('file-search-wrap').hidden = files.length <= 1 && !fileSearch;
     const list = byId('stage-file-list');
     list.replaceChildren();
-    if (!files.length) list.append(element('li', '无文件', 'empty'));
-    for (const file of files) {
+    const query = fileSearch.trim().toLowerCase();
+    const filtered = query
+      ? files.filter((file) => file.name.toLowerCase().includes(query) || file.type.toLowerCase().includes(query))
+      : files;
+    if (!filtered.length) {
+      list.append(element('li', query ? '无搜索结果' : '无文件', 'empty'));
+      refreshFileControls();
+      return;
+    }
+    for (const file of filtered) {
       const open = actionButton(file.name, `预览 ${file.name}`, () => selectFile(file));
       open.className = 'file-name';
+      const replaceBtn = actionButton('替换', `替换 ${file.name}`, () => {
+        replaceTargetFile = file;
+        replaceInput.accept = file.kind === 'pdf' ? '.pdf,application/pdf'
+          : file.kind === 'markdown' ? '.md,.markdown,text/markdown'
+            : 'image/png,image/jpeg,image/gif,image/webp,image/bmp';
+        replaceInput.click();
+      });
+      const saveBtn = actionButton('保存', `保存 ${file.name}`, () => { void saveOriginalFile(file); });
       const remove = actionButton('移除', `移除 ${file.name}`, () => {
         const index = files.indexOf(file);
         if (index !== -1) files.splice(index, 1);
@@ -1220,7 +1860,7 @@ async function consoleApp() {
         if (desktop) save();
       });
       const actions = element('div', '', 'record-actions');
-      actions.append(remove);
+      actions.append(replaceBtn, saveBtn, remove);
       list.append(recordRow(open, actions, selectedFile === file ? 'current' : ''));
     }
     refreshFileControls();
@@ -1266,7 +1906,12 @@ async function consoleApp() {
         const src = await renderPdfPage(documentProxy, page);
         if (stale()) return;
         file.page = page;
-        file.frame = { name: file.name, src, page, pageCount: documentProxy.numPages };
+        file.frame = { kind: 'pdf', name: file.name, src, page, pageCount: documentProxy.numPages, version: file.version ?? 1 };
+      } else if (file.kind === 'markdown') {
+        const bytes = new Uint8Array(await file.source.arrayBuffer());
+        if (stale()) return;
+        const html = renderSafeMarkdown(decodeMarkdownBytes(bytes));
+        file.frame = { kind: 'markdown', name: file.name, html, scrollRatio: file.scrollRatio ?? 0, version: file.version ?? 1 };
       } else {
         const src = await new Promise((resolve, reject) => {
           const reader = new FileReader();
@@ -1275,7 +1920,7 @@ async function consoleApp() {
           reader.readAsDataURL(file.source);
         });
         if (stale()) return;
-        file.frame = { name: file.name, src };
+        file.frame = { kind: 'image', name: file.name, src, version: file.version ?? 1 };
       }
       if (linked && published?.mode === 'files' && publishedFile === file) {
         published = { ...published, file: file.frame };
@@ -1286,7 +1931,8 @@ async function consoleApp() {
       if (stale()) return;
       console.warn('Unable to prepare projection file:', error);
       file.error = error?.name === 'PasswordException' ? '请先在本地解锁 PDF，再重新选择。'
-        : file.kind === 'pdf' ? '无法显示此 PDF，请检查文件或重新导出。' : '读取图片失败，请重新选择。';
+        : file.kind === 'pdf' ? '无法显示此 PDF，请检查文件或重新导出。'
+          : file.kind === 'markdown' ? '无法读取此 Markdown 文档。' : '读取图片失败，请重新选择。';
     } finally {
       if (file.prepareSeq === seq) file.loading = false;
       if (selectedFile === file) {
@@ -1301,30 +1947,44 @@ async function consoleApp() {
     let skipped = false;
     let tooLarge = false;
     for (const source of incoming) {
-      const isPdf = source.type === 'application/pdf' || /\.pdf$/i.test(source.name);
-      const isImage = /^image\/(png|jpeg|gif|webp|bmp)$/.test(source.type);
-      if (!isPdf && !isImage) {
+      const detected = detectLocalFileKind(source);
+      if (!detected) {
         skipped = true;
         continue;
       }
-      if (source.size <= 0 || source.size > MAX_ATTACHMENT_BYTES) {
+      const maxBytes = detected.kind === 'markdown' ? MAX_MARKDOWN_BYTES : MAX_ATTACHMENT_BYTES;
+      if (source.size <= 0 || source.size > maxBytes) {
         tooLarge = true;
         continue;
       }
-      const header = new Uint8Array(await source.slice(0, 16).arrayBuffer());
-      if (!matchesMagic(header, source.type, isPdf)) {
+      const rawBytes = detected.kind === 'markdown'
+        ? new Uint8Array(await source.arrayBuffer())
+        : new Uint8Array(await source.slice(0, 16).arrayBuffer());
+      if (!matchesMagic(rawBytes, detected.type, detected.kind)) {
         skipped = true;
         continue;
       }
-      const type = isPdf ? 'application/pdf' : source.type;
-      const id = desktop ? await desktop.putAttachment(new Uint8Array(await source.arrayBuffer())) : null;
-      const file = { id, name: source.name, source, type, kind: isPdf ? 'pdf' : 'image', page: 1 };
+      const payload = desktop
+        ? (detected.kind === 'markdown' ? rawBytes : new Uint8Array(await source.arrayBuffer()))
+        : null;
+      const id = desktop ? await desktop.putAttachment(payload) : null;
+      const file = {
+        id,
+        localKey: crypto.randomUUID(),
+        name: source.name,
+        source,
+        type: detected.type,
+        kind: detected.kind,
+        page: 1,
+        scrollRatio: 0,
+        version: 1,
+      };
       files.push(file);
       first ??= file;
       if (desktop) save();
     }
-    if (tooLarge) report('单个文件不能超过 100 MB。', true);
-    else report(skipped ? '请选择有效的 PDF 或支持的图片格式。' : '', skipped);
+    if (tooLarge) report('单个文件不能超过允许上限（PDF/图片 100 MB，Markdown 10 MB）。', true);
+    else report(skipped ? '请选择有效的 PDF、Markdown (.md) 或支持的图片格式。' : '', skipped);
     if (first) selectFile(first);
   }
 
@@ -1346,11 +2006,14 @@ async function consoleApp() {
   filePrevious.addEventListener('click', () => flipPage(-1));
   fileNext.addEventListener('click', () => flipPage(1));
   document.addEventListener('keydown', (event) => {
-    if (mode !== 'files' || !selectedFile?.frame?.page || event.altKey || event.ctrlKey || event.metaKey
+    if (mode !== 'files' || event.altKey || event.ctrlKey || event.metaKey
         || event.isComposing || event.target.closest('input, textarea, select, [contenteditable]')) return;
-    if (event.key === 'PageUp' || event.key === 'PageDown') {
+    if (selectedFile?.frame?.page && (event.key === 'PageUp' || event.key === 'PageDown')) {
       event.preventDefault();
       flipPage(event.key === 'PageUp' ? -1 : 1);
+    } else if (selectedFile?.kind === 'markdown' && (event.key === 'PageUp' || event.key === 'PageDown')) {
+      event.preventDefault();
+      stepLocalMarkdown(event.key === 'PageUp' ? -1 : 1);
     }
   });
 
@@ -1373,11 +2036,13 @@ async function consoleApp() {
   });
 
   function refreshEditor() {
+    syncCompatFields(meeting);
     for (const [id, key] of Object.entries(textFields)) byId(id).value = meeting[key];
-    byId('timer-label').value = meeting.timer.label;
+    byId('timer-label').value = activeTimer(meeting).label;
     setTimerFields();
     setSpeechFields();
     refreshTimerControls();
+    renderTimerList();
     renderHome();
     renderSpeakers();
     renderSeats();
@@ -1403,6 +2068,13 @@ async function consoleApp() {
       meeting = next;
       linked = false;
       viewedRound = undefined;
+      editingSpeakerIndex = null;
+      timerSearch = '';
+      speakerListSearch = '';
+      fileSearch = '';
+      byId('timer-search').value = '';
+      byId('speaker-list-search').value = '';
+      byId('file-search').value = '';
       files.forEach(releaseFile);
       files.splice(0, files.length);
       selectedFile = null;
@@ -1439,11 +2111,22 @@ async function consoleApp() {
     const draft = value?.draft;
     meeting = draft ? readMeeting(draft.meeting) : initialMeeting();
     viewedRound = undefined;
+    editingSpeakerIndex = null;
+    timerSearch = '';
+    speakerListSearch = '';
+    fileSearch = '';
+    byId('timer-search').value = '';
+    byId('speaker-list-search').value = '';
+    byId('file-search').value = '';
     dirty = Boolean(value?.dirty);
     editCount = 0;
     files.forEach(releaseFile);
     const nextFiles = (draft?.files ?? []).map((file) => ({
-      ...file, kind: file.type === 'application/pdf' ? 'pdf' : 'image',
+      ...file,
+      localKey: crypto.randomUUID(),
+      kind: file.type === 'application/pdf' ? 'pdf' : file.type === 'text/markdown' ? 'markdown' : 'image',
+      scrollRatio: 0,
+      version: 1,
     }));
     files.splice(0, files.length, ...nextFiles);
     selectedFile = null;
@@ -1457,13 +2140,13 @@ async function consoleApp() {
   }
 
   async function saveDocument(saveAs = false) {
-    const revision = editCount;
+    const rev = editCount;
     const progress = byId('document-progress');
     progress.textContent = '正在保存会议…';
     try {
       const filename = await desktop.save(snapshot(), saveAs);
       if (!filename) return false;
-      if (editCount === revision) dirty = false;
+      if (editCount === rev) dirty = false;
       report(dirty ? `已保存 ${filename}。还有更改待保存。` : `已保存 ${filename}`);
       return true;
     } finally {
@@ -1495,6 +2178,13 @@ async function consoleApp() {
         if (opened) {
           useDraft(opened);
           report(opened.filename ? `已打开 ${opened.filename}` : '已导入本地版会议');
+        }
+      } else if (command === 'import-legacy-tar' || command === 'import-legacy-dir') {
+        const imported = await desktop.importLegacy(command === 'import-legacy-dir' ? 'dir' : 'tar', path);
+        if (imported) {
+          useDraft(imported);
+          const warn = imported.warnings?.length ? `（${imported.warnings.length} 条提示：${imported.warnings[0]}）` : '';
+          report(`已从旧版数据导入「${meeting.title}」${warn}`);
         }
       } else if (command === 'new') {
         await desktop.clear();
@@ -1536,17 +2226,22 @@ async function consoleApp() {
   }
   byId('console').hidden = false;
   setInterval(() => {
-    if (meeting.timer.deadline !== null && remainingMs(meeting.timer) === 0) {
-      meeting.timer.remainingMs = 0;
-      meeting.timer.deadline = null;
-      timerChanged();
+    for (const timer of meeting.timers) {
+      if (timer.deadline !== null && remainingMs(timer) === 0) {
+        timer.remainingMs = 0;
+        timer.deadline = null;
+        byId('timer-expired-notice').textContent = `计时结束：${timer.label || '计时器'}`;
+        timerChanged(timer);
+      }
     }
-    if (settleSpeech(meeting.speech)) {
-      meetingChanged('speakers');
-      refreshSpeechControls();
+    for (const list of meeting.speakerLists) {
+      if (settleSpeech(list.speech)) {
+        meetingChanged('speakers', true, list.id);
+        if (list.id === meeting.selectedSpeakerListId) refreshSpeechControls();
+      }
     }
     if (mode === 'cover') renderHomeClocks();
-    else if (mode === 'speakers') updateSpeechClocks(byId('speech-clocks'), meeting.speech);
+    else if (mode === 'speakers') updateSpeechClocks(byId('speech-clocks'), activeSpeakerList(meeting).speech);
     else if (mode === 'timer') renderTimerReading();
     updateStageTime(preview, scene);
   }, 150);

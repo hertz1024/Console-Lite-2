@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker, screen } from 'electron';
+import { copyFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Documents } from './documents.mjs';
@@ -35,7 +36,7 @@ function documentArgument(args) {
 
 function command(name, path) {
   if (loaded && controller) controller.webContents.send('controller:command', name, path);
-  else if (name === 'new' || name === 'open') {
+  else if (name === 'new' || name === 'open' || name === 'import-legacy-tar' || name === 'import-legacy-dir') {
     pendingMenuAction = name;
     if (!controller && documents) createController();
   }
@@ -196,6 +197,9 @@ function makeMenu() {
       file('new', '新建会议', 'CmdOrCtrl+N'),
       file('open', '打开会议…', 'CmdOrCtrl+O'),
       { type: 'separator' },
+      file('import-legacy-tar', '导入旧版归档 (.tar)…'),
+      file('import-legacy-dir', '导入旧版数据目录…'),
+      { type: 'separator' },
       file('save', '保存', 'CmdOrCtrl+S'),
       file('save-as', '另存为…', 'CmdOrCtrl+Shift+S'),
       { type: 'separator' },
@@ -273,6 +277,51 @@ controllerHandle('document:confirm-replace', async () => {
 });
 controllerHandle('document:put-attachment', (bytes) => documents.putAttachment(validateAttachmentBytes(bytes)));
 controllerHandle('document:read-attachment', (id) => documents.readAttachment(id));
+controllerHandle('document:export-attachment', async (id, name) => {
+  const sourcePath = documents.attachmentPath(id);
+  const safeName = sanitizeFilename(typeof name === 'string' ? name : '附件', '附件');
+  const { canceled, filePath } = await dialog.showSaveDialog(controller, {
+    title: '保存资料原文件',
+    defaultPath: safeName,
+  });
+  if (canceled || !filePath) return false;
+  await copyFile(sourcePath, filePath);
+  return true;
+});
+controllerHandle('document:import-legacy', async (kind) => {
+  const isDir = kind === 'dir';
+  const { canceled, filePaths } = await dialog.showOpenDialog(controller, {
+    title: isDir ? '选择旧版 Console Lite 数据目录（storage）' : '选择旧版 Console Lite 导出归档 (.tar)',
+    properties: [isDir ? 'openDirectory' : 'openFile'],
+    ...(!isDir ? { filters: [{ name: '旧版 TAR 归档', extensions: ['tar', 'tgz', 'gz'] }] } : {}),
+  });
+  if (canceled || !filePaths.length) return null;
+  const [sourcePath] = filePaths;
+  // 仅读取并解析一次旧版归档/目录，避免大归档双次解析。
+  const conferences = await documents.readLegacyConferences(sourcePath);
+  let chosen = conferences[0];
+  if (conferences.length > 1) {
+    const shown = conferences.slice(0, 8);
+    const buttons = [...shown.map((c) => c.name), '取消'];
+    const lines = shown.map((c) => `${c.name}（${c.seatCount ?? c.seats.length} 席 · ${c.timers.length} 计时 · ${c.speakerLists.length} 名单 · ${c.files.length} 资料）`);
+    if (conferences.length > shown.length) {
+      lines.push(`另有 ${conferences.length - shown.length} 个委员会未列出，可使用命令行 npm run import:legacy 批量导出。`);
+    }
+    const { response } = await dialog.showMessageBox(controller, {
+      type: 'question',
+      title,
+      message: '选择要导入的旧版委员会',
+      detail: lines.join('\n'),
+      buttons,
+      defaultId: 0,
+      cancelId: buttons.length - 1,
+      noLink: true,
+    });
+    if (response === buttons.length - 1) return null;
+    chosen = shown[response];
+  }
+  return documents.importLegacyConference(chosen);
+});
 
 ipcMain.on('projection:open', (event, action) => {
   if (event.sender === controller?.webContents && event.senderFrame === event.sender.mainFrame) openProjection(action);

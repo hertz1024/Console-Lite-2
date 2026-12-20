@@ -70,6 +70,14 @@ try {
   assert.notEqual(frozen, '00:00');
   await projectionAction('解除定格');
   await timer.getByText('00:00', { exact: true }).waitFor();
+  await operator.locator('#timer-expired-notice').getByText(/计时结束/).waitFor();
+  // 验证多独立计时器与搜索过滤
+  await operator.getByRole('button', { name: /新建计时器/ }).click();
+  await operator.getByLabel('计时标题').fill('自由磋商');
+  await operator.getByLabel('搜索计时器').fill('自由');
+  assert.equal(await operator.locator('#timer-list li').count(), 1);
+  await operator.getByLabel('搜索计时器').fill('');
+  assert.equal(await operator.locator('#timer-list li').count(), 2);
   await projector.evaluate(() => document.fullscreenElement && document.exitFullscreen());
   await checkProjectionLayout(projector, '.stage-time', '.stage-footer');
   if (screenshotPath) await projector.screenshot({ path: `${screenshotPath}/projector-timer.png` });
@@ -95,14 +103,35 @@ try {
   await projection.locator('.stage-speaker-context strong').getByText('第一代表团').waitFor();
   await operator.getByRole('button', { name: '暂停发言计时' }).click();
   assert.notEqual(await operator.locator('#speech-clocks [data-speech-clock=total]').textContent(), '00:06');
+  // 验证多发言名单隔离（新建第二份名单并操作，不打断已投影的主发言名单）
+  await operator.getByRole('button', { name: /新建发言名单/ }).click();
+  await operator.getByLabel('名单名称').fill('自由辩论');
+  await operator.getByRole('button', { name: '应用并重置计时' }).click();
+  await operator.getByLabel('搜索发言名单').fill('自由');
+  assert.equal(await operator.locator('#speaker-lists-picker li').count(), 1);
+  await operator.getByLabel('搜索发言名单').fill('');
+  await operator.getByRole('button', { name: '选择发言名单 主发言名单' }).click();
+  await projection.locator('.stage-speaker-context strong').getByText('第一代表团').waitFor();
 
   await selectMode('席位');
   await operator.getByLabel('添加席位').fill('第一代表团');
   await operator.getByRole('button', { name: '添加', exact: true }).click();
   await operator.getByLabel('第一代表团 的出席状态').selectOption('voting');
   await operator.locator('#seat-editor summary').click();
+  await operator.getByLabel('席位名单，每行一个').fill('第四代表团\n第一代表团\n第二代表团\n第三代表团');
+  await operator.getByRole('button', { name: '按拼音排序', exact: true }).click();
+  assert.equal((await operator.getByLabel('席位名单，每行一个').inputValue()).split('\n')[0], '第二代表团');
   await operator.getByLabel('席位名单，每行一个').fill('第一代表团\n第二代表团\n第三代表团\n第四代表团');
   await operator.getByRole('button', { name: '保存席位名单' }).click();
+  // 在发言名单页验证拼音 Trie 补全与行内改名
+  await selectMode('发言名单');
+  const spInput = operator.getByLabel('添加发言席位');
+  await spInput.fill('dsd');
+  await operator.locator('#speaker-ac').getByText('第三代表团', { exact: true }).waitFor();
+  await spInput.press('Tab');
+  assert.equal(await spInput.inputValue(), '第三代表团');
+  await spInput.fill('');
+  await selectMode('席位');
   assert.equal(await operator.getByLabel('第一代表团 的出席状态').inputValue(), 'voting');
   await operator.getByLabel('第二代表团 的出席状态').selectOption('absent');
   await operator.getByRole('button', { name: '未点名设为出席' }).click();
@@ -153,6 +182,9 @@ try {
   await projection.getByText('第 2 轮 · 已封票 · 未通过').waitFor();
   await operator.getByLabel('轮次', { exact: true }).selectOption('1');
   assert.equal(await operator.locator('#vote-list [data-status=pending]').count(), 1);
+  await operator.getByRole('button', { name: '按票态分组排序' }).click();
+  assert.equal(await operator.locator('#vote-list li').first().getAttribute('data-status'), 'pending');
+  await operator.getByRole('button', { name: '当前：按票态分组（未投→赞→反→弃）' }).click();
   assert.equal(await projection.locator('[data-choice=no] strong').textContent(), '1');
   const voteViewport = operator.viewportSize();
   await operator.setViewportSize({ width: 390, height: 844 });
@@ -202,11 +234,29 @@ try {
   await pdfPage(projection, 1).waitFor();
   await operator.getByRole('button', { name: '预览 主席台.png' }).click();
   await pdfPage(projection, 1).waitFor();
+  // 验证 Markdown 安全放映、滚屏同步、原地覆盖替换与原文件保存
+  const mdV1 = Buffer.from('# 本地决议 1.0\n\n<script>window.__localXss=1</script>\n\n' + '条款说明正文段落。\n\n'.repeat(40), 'utf8');
+  await operator.locator('#stage-files').setInputFiles({ name: '本地草案.md', mimeType: 'text/markdown', buffer: mdV1 });
+  await operator.locator('#file-md-preview h1').getByText('本地决议 1.0', { exact: true }).waitFor();
+  await publish();
+  await projection.locator('.stage-file-markdown h1').getByText('本地决议 1.0', { exact: true }).waitFor();
+  assert.equal(await projector.evaluate(() => Boolean(window.__localXss)), false);
+  await operator.getByRole('button', { name: '下一屏' }).click();
+  await projector.waitForFunction(() => (document.querySelector('#projection .stage-file-markdown')?.scrollTop ?? 0) > 0);
+  const mdV2 = Buffer.from('# 本地决议 2.0\n\n已更新的正文。', 'utf8');
+  await operator.getByRole('button', { name: '替换 本地草案.md' }).click();
+  await operator.locator('#replace-file-input').setInputFiles({ name: '本地草案-v2.md', mimeType: 'text/markdown', buffer: mdV2 });
+  await projection.locator('.stage-file-markdown h1').getByText('本地决议 2.0', { exact: true }).waitFor();
+  const [savedMd] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '保存 本地草案.md' }).click(),
+  ]);
+  assert.match(await readFile(await savedMd.path(), 'utf8'), /本地决议 2\.0/);
   await operator.locator('#stage-files').setInputFiles({
     name: '伪造文档.pdf', mimeType: 'application/pdf', buffer: Buffer.from('NOT_A_PDF'),
   });
-  await operator.getByText('请选择有效的 PDF 或支持的图片格式。').waitFor();
-  assert.equal(await operator.locator('#stage-file-list li').count(), 2);
+  await operator.getByText('请选择有效的 PDF、Markdown (.md) 或支持的图片格式。').waitFor();
+  assert.equal(await operator.locator('#stage-file-list li').count(), 3);
   await projectionAction('清除投影');
   await projection.getByText('Console Lite', { exact: true }).waitFor();
   await selectMode('投票');
@@ -219,8 +269,10 @@ try {
     operator.getByRole('button', { name: '导出会议' }).click(),
   ]);
   const meeting = JSON.parse(await readFile(await download.path(), 'utf8'));
-  assert.equal(meeting.version, 3);
+  assert.equal(meeting.version, 4);
   assert.equal(meeting.title, '联合大会');
+  assert.equal(meeting.timers.length, 2);
+  assert.equal(meeting.speakerLists.length, 2);
   assert.equal(meeting.currentSpeaker, '第一代表团');
   assert.equal(meeting.speech.current.deadline, null);
   assert.equal(meeting.speech.total.duration, 6);

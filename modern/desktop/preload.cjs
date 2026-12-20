@@ -21,6 +21,8 @@ if (process.argv.includes('--console-lite-projector')) {
     confirmReplace: () => ipcRenderer.invoke('document:confirm-replace'),
     putAttachment: (data) => ipcRenderer.invoke('document:put-attachment', data),
     readAttachment: (id) => ipcRenderer.invoke('document:read-attachment', id),
+    exportAttachment: (id, name) => ipcRenderer.invoke('document:export-attachment', id, name),
+    importLegacy: (kind) => ipcRenderer.invoke('document:import-legacy', kind),
     onCommand: (callback) => listen('controller:command', callback),
     ready: () => ipcRenderer.send('controller:ready'),
     closeReady: (success) => ipcRenderer.send('controller:close-ready', success),
