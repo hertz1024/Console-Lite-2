@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { constants, createGzip } from 'node:zlib';
@@ -161,14 +162,16 @@ async function main() {
     }
     usedNames.add(filename.toLowerCase());
     const targetPath = join(outDir, filename);
+    const tempPath = join(outDir, `.${filename}.${randomUUID()}.tmp`);
     try {
       await pipeline(
         streamArchiveChunks(meeting, converted.attachments),
         createGzip({ level: constants.Z_BEST_SPEED }),
-        createWriteStream(targetPath),
+        createWriteStream(tempPath, { flags: 'wx' }),
       );
+      await rename(tempPath, targetPath);
     } catch (error) {
-      await rm(targetPath, { force: true });
+      await rm(tempPath, { force: true }).catch(() => {});
       throw error;
     }
     console.log(`已导出：${targetPath}`);

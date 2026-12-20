@@ -102,6 +102,10 @@ async function streamSnapshots(
     sendSnapshot(response, snapshot);
   }
 
+  if (response.destroyed || response.writableEnded) {
+    release();
+    return;
+  }
   const subscription = updates.subscribe(meetingId, {
     token,
     receive,
@@ -110,13 +114,16 @@ async function streamSnapshots(
       else response.destroy();
     },
   });
+  let cleanedUp = false;
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     subscription.unsubscribe();
     clearInterval(heartbeat);
     release();
   };
   response.once('close', cleanup);
-  if (response.destroyed) {
+  if (response.destroyed || response.writableEnded) {
     cleanup();
     return;
   }
@@ -124,12 +131,12 @@ async function streamSnapshots(
   try {
     // Register LISTEN before the first read so a concurrent commit cannot be missed.
     await subscription.ready;
-    if (response.destroyed) {
+    if (response.destroyed || response.writableEnded) {
       cleanup();
       return;
     }
     const initial = await readSnapshot(pool, meetingId, token);
-    if (response.destroyed) {
+    if (response.destroyed || response.writableEnded) {
       cleanup();
       return;
     }
@@ -144,8 +151,27 @@ async function streamSnapshots(
     response.flushHeaders();
     response.write('retry: 1000\n\n');
     receive(latest);
+    if (cleanedUp || response.destroyed || response.writableEnded) {
+      cleanup();
+      return;
+    }
+    let backpressureMisses = 0;
     heartbeat = setInterval(() => {
-      if (!response.writableNeedDrain) response.write(': keepalive\n\n');
+      if (cleanedUp || response.destroyed || response.writableEnded) {
+        cleanup();
+        return;
+      }
+      if (response.writableNeedDrain) {
+        backpressureMisses += 1;
+        // 连续 3 次心跳均无法写空缓冲，视为半开僵尸连接并主动回收
+        if (backpressureMisses >= 3) {
+          response.destroy();
+          cleanup();
+        }
+        return;
+      }
+      backpressureMisses = 0;
+      response.write(': keepalive\n\n');
     }, 15_000);
   } catch (error) {
     cleanup();
@@ -228,24 +254,31 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
 
   app.post(
     '/api/meetings/import-legacy',
-    createLimit,
-    (_request, _response, next) => {
+    (_request, response, next) => {
+      // 在限流与 express.raw() 读体之前占槽，防止多并发 100 MB 上传绕过并发上限耗尽内存，且 503 不扣减用户限流配额。
       if (activeLegacyImports >= maxConcurrentLegacyImports) {
         next(new AppError(503, 'IMPORT_BUSY', '当前正在处理其他旧版归档导入，请稍后重试。'));
         return;
       }
+      activeLegacyImports += 1;
+      let released = false;
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        activeLegacyImports = Math.max(0, activeLegacyImports - 1);
+      };
+      response.once('close', releaseSlot);
+      response.once('finish', releaseSlot);
+      response.locals.releaseLegacyImportSlot = releaseSlot;
       next();
     },
+    createLimit,
     express.raw({ type: '*/*', limit: maxMeetingFileBytes }),
     async (request, response) => {
-      if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
-        throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', '请上传有效的旧版 TAR 导出归档。');
-      }
-      if (activeLegacyImports >= maxConcurrentLegacyImports) {
-        throw new AppError(503, 'IMPORT_BUSY', '当前正在处理其他旧版归档导入，请稍后重试。');
-      }
-      activeLegacyImports += 1;
       try {
+        if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
+          throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', '请上传有效的旧版 TAR 导出归档。');
+        }
         if (request.query.inspect === '1') {
           response.json(await inspectLegacyTar(request.body));
           return;
@@ -262,7 +295,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
           warnings: imported.warnings,
         });
       } finally {
-        activeLegacyImports -= 1;
+        (response.locals.releaseLegacyImportSlot as (() => void) | undefined)?.();
       }
     },
   );

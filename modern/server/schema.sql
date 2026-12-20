@@ -236,3 +236,9 @@ alter table meeting_files
 alter table meeting_files
   add constraint meeting_files_kind_check check (kind in ('pdf', 'image', 'markdown'));
 create index if not exists meeting_files_meeting_id_idx on meeting_files (meeting_id);
+
+create index if not exists invitations_cleanup_revoked_idx on invitations (revoked_at) where revoked_at is not null;
+create index if not exists invitations_cleanup_used_idx on invitations (used_at) where used_at is not null;
+create index if not exists invitations_cleanup_expires_idx on invitations (expires_at) where used_at is null;
+create index if not exists meetings_cleanup_archived_idx on meetings (archived_at) where archived_at is not null;
+create index if not exists meetings_cleanup_updated_idx on meetings (updated_at) where archived_at is null;

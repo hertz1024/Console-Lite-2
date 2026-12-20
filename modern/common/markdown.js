@@ -1,7 +1,8 @@
 import MarkdownIt from 'markdown-it';
 export { decodeMarkdownBytes, isValidMarkdownBytes } from './markdown-bytes.js';
 
-const ALLOWED_LINK_PROTOCOL = /^(?:https?:\/\/|mailto:|#)/i;
+// 仅放行显式外部 http(s) 与 mailto 链接；禁止 # 页内锚点，避免覆盖 SPA/Electron 窗口的 location.hash 路由状态。
+const ALLOWED_LINK_PROTOCOL = /^(?:https?:\/\/|mailto:)/i;
 
 const md = new MarkdownIt({
   html: false,
@@ -17,10 +18,11 @@ const defaultLinkOpen = md.renderer.rules.link_open
 
 md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
-  const href = token.attrGet('href') ?? '';
-  if (!ALLOWED_LINK_PROTOCOL.test(href.trim())) {
-    token.attrSet('href', '#');
-  } else if (/^https?:\/\//i.test(href.trim())) {
+  const href = (token.attrGet('href') ?? '').trim();
+  if (!ALLOWED_LINK_PROTOCOL.test(href)) {
+    const hrefIndex = token.attrIndex('href');
+    if (hrefIndex >= 0 && token.attrs) token.attrs.splice(hrefIndex, 1);
+  } else if (/^https?:\/\//i.test(href)) {
     token.attrSet('target', '_blank');
     token.attrSet('rel', 'noopener noreferrer');
   }

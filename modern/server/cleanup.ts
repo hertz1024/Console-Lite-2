@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
 import { openDatabase } from './database.js';
@@ -21,6 +22,7 @@ export type CleanupResult = {
 };
 
 const batchSize = 1_000;
+const maxBatches = 10_000;
 
 function positiveDays(value: number | undefined): number | undefined {
   if (value === undefined) return undefined;
@@ -30,11 +32,11 @@ function positiveDays(value: number | undefined): number | undefined {
 
 async function deleteInBatches(pool: Pool, sql: string, params: unknown[]): Promise<number> {
   let total = 0;
-  for (;;) {
+  for (let round = 0; round < maxBatches; round += 1) {
     const { rowCount } = await pool.query(sql, params);
     const removed = rowCount ?? 0;
     total += removed;
-    if (removed < batchSize) break;
+    if (removed === 0) break;
   }
   return total;
 }
@@ -62,6 +64,7 @@ export async function cleanupDatabase(pool: Pool, options: CleanupOptions = {}):
     expiredInvites = await count(
       `select count(*) as total from invitations
        where (revoked_at is not null and revoked_at < clock_timestamp() - make_interval(days => $1))
+          or (used_at is not null and used_at < clock_timestamp() - make_interval(days => $1))
           or (used_at is null and expires_at < clock_timestamp() - make_interval(days => $1))`,
       [inviteGraceDays],
     );
@@ -101,6 +104,7 @@ export async function cleanupDatabase(pool: Pool, options: CleanupOptions = {}):
      where ctid in (
        select ctid from invitations
        where (revoked_at is not null and revoked_at < clock_timestamp() - make_interval(days => $1))
+          or (used_at is not null and used_at < clock_timestamp() - make_interval(days => $1))
           or (used_at is null and expires_at < clock_timestamp() - make_interval(days => $1))
        limit ${batchSize}
      )`,
@@ -183,7 +187,15 @@ export function parseCleanupArgs(argv: string[]): CleanupOptions {
   return options;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isDirectRun(): boolean {
+  if (!process.argv[1]) return false;
+  const entry = pathToFileURL(resolve(process.argv[1])).href;
+  return process.platform === 'win32'
+    ? import.meta.url.toLowerCase() === entry.toLowerCase()
+    : import.meta.url === entry;
+}
+
+if (isDirectRun()) {
   const options = parseCleanupArgs(process.argv.slice(2));
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) throw new Error('Set DATABASE_URL before running cleanup.');

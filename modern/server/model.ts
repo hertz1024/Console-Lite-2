@@ -372,7 +372,7 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
   }
 
   if (command.type === 'votes.create' || command.type === 'votes.start' || command.type === 'votes.record' || command.type === 'votes.close') {
-    next.votes = applyVoteCommand(snapshot.votes, command, commandId, seats.filter((seat) => seat.status === 'present'));
+    next.votes = applyVoteCommand(snapshot.votes, command, commandId, seats.filter((seat) => seat.status === 'present'), seats);
     if (next.votes !== snapshot.votes && (command.type === 'votes.record' || command.type === 'votes.close')
         && snapshot.publishedVote?.voteId === command.voteId && snapshot.publishedVote.round === command.round) {
       next.publishedVote = getVoteFrame(getVote(next.votes, command.voteId), command.round);

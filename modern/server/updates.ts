@@ -20,6 +20,7 @@ type Listener = {
   client?: PoolClient;
   backoffTimer?: NodeJS.Timeout;
   abortBackoff?: () => void;
+  releasedByIdle?: boolean;
 };
 
 export class MeetingUpdates {
@@ -51,7 +52,10 @@ export class MeetingUpdates {
         if (!subscribers.delete(subscriber) || subscribers.size) return;
         clearTimeout(meeting.timer);
         this.meetings.delete(meetingId);
-        if (!this.meetings.size && this.listener) this.release(this.listener);
+        if (!this.meetings.size && this.listener) {
+          this.listener.releasedByIdle = true;
+          this.release(this.listener);
+        }
       },
     };
   }
@@ -61,8 +65,8 @@ export class MeetingUpdates {
     const listener: Listener = { ready: Promise.resolve() };
     this.listener = listener;
     listener.ready = this.connect(listener).catch((error) => {
-      if (this.listener === listener) {
-        // 仅在建连或 LISTEN 失败后触发指数退避与随机抖动（初始 200ms，上限 10s）。
+      // 除无订阅者主动释放外，所有建连/LISTEN 失败（含握手期断连）均推进指数退避。
+      if (!listener.releasedByIdle) {
         this.failureCount += 1;
         const exp = Math.min(10_000, 200 * 2 ** Math.min(this.failureCount - 1, 6));
         const jitter = Math.floor(Math.random() * Math.min(200, exp * 0.25));
@@ -71,6 +75,8 @@ export class MeetingUpdates {
       }
       throw error;
     });
+    // 防止在订阅者提前退订未 await ready 时触发进程级 unhandledRejection
+    listener.ready.catch(() => {});
     return listener.ready;
   }
 
@@ -100,10 +106,7 @@ export class MeetingUpdates {
     client.once('error', () => this.disconnect(listener));
     client.once('end', () => this.disconnect(listener));
     await client.query('listen console_lite_updates');
-    if (this.listener !== listener) {
-      this.release(listener);
-      return;
-    }
+    if (this.listener !== listener) return;
     this.failureCount = 0;
     this.nextConnectAt = 0;
   }
@@ -159,7 +162,9 @@ export class MeetingUpdates {
         if (meeting.subscribers.has(subscriber)) subscriber.receive(snapshots.get(subscriber.token) ?? null);
       }
     } catch {
-      for (const subscriber of subscribers) subscriber.disconnect();
+      for (const subscriber of subscribers) {
+        if (meeting.subscribers.has(subscriber)) subscriber.disconnect();
+      }
     } finally {
       meeting.reading = false;
       if (meeting.pending && meeting.subscribers.size) this.schedule(meetingId, meeting);

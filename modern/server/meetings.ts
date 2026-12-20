@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { Pool, PoolClient } from 'pg';
 import { estimatePdfPageCount, readLegacyTarBytesAsync } from '../common/legacy-import/index.js';
 import { transaction } from './database.js';
-import { maxMeetingFileBytes, maxMeetingFileCount, validateUpload } from './files.js';
+import { maxMeetingFileBytes, maxMeetingFileCount, maxPdfPages, validateUpload } from './files.js';
 import {
   accessRequired, AppError, applyCommand, defaultTimer, getAttendance, normalizeSeats, normalizeTimers,
   pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
@@ -236,6 +236,7 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
     participants.forEach((name, index) => bySeatName.set(name, index));
   }
 
+  const normalizedTimers = normalizeTimers(row.timers, row.draft);
   return new Map<string, Snapshot>(row.grants.map((grant) => {
     const token = requested.get(grant.token_hash)!;
     if (grant.role === 'voter') {
@@ -276,7 +277,7 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
     }
     return [token, {
       ...base, ...archive, role: grant.role, grantId: grant.id, revision: row.revision, draft: row.draft,
-      timers: normalizeTimers(row.timers, row.draft),
+      timers: normalizedTimers,
       seats, rosterRevision: row.roster_revision,
       speakerLists: row.speaker_lists, votes: voteSummaries!, files: row.files ?? [],
     }];
@@ -1058,7 +1059,7 @@ export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferen
       new Uint8Array(tarBytes.buffer, tarBytes.byteOffset, tarBytes.byteLength),
       {
         ...legacyParseOptions,
-        ...(conferenceId ? { targetConferenceId: conferenceId } : {}),
+        ...(conferenceId ? { targetConferenceId: conferenceId } : { maxConferences: 1 }),
       },
     );
   } catch (error) {
@@ -1166,9 +1167,14 @@ export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferen
       const { kind, mimeType } = validateUpload(buffer, rawFile.mimeType);
       let pageCount = 1;
       if (kind === 'pdf') {
-        const estimated = estimatePdfPageCount(rawFile.bytes);
+        const estimated = estimatePdfPageCount(rawFile.bytes, maxPdfPages + 1);
         if (estimated !== null) {
-          pageCount = estimated;
+          if (estimated > maxPdfPages) {
+            pageCount = maxPdfPages;
+            warnings.push(`PDF 资料「${rawFile.name}」页数超过云端上限（${maxPdfPages} 页），翻页范围已限制在前 ${maxPdfPages} 页。`);
+          } else {
+            pageCount = estimated;
+          }
         } else {
           warnings.push(`PDF 资料「${rawFile.name}」未能自动识别总页数，暂按 1 页导入；如需多页翻页请原地替换一次文件。`);
         }

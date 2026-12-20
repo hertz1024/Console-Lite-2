@@ -63,7 +63,7 @@ export interface LegacyReadOptions {
   maxDbDecompressedBytes?: number;
 }
 
-export function estimatePdfPageCount(bytes: Uint8Array): number | null;
+export function estimatePdfPageCount(bytes: Uint8Array, maxPages?: number): number | null;
 export function readLegacyStorageDirectory(storageDir: string, options?: LegacyReadOptions): Promise<Map<string, Uint8Array>>;
 export function readLegacySource(sourcePath: string, options?: LegacyReadOptions): Promise<LegacyStorageResult>;
 export function readLegacyTarBytes(tarBytes: Uint8Array, options?: LegacyReadOptions): LegacyStorageResult;

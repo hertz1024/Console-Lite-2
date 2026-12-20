@@ -80,7 +80,8 @@ function summarize(vote: Vote, round: Round, number: number): VoteRoundSummary {
   const tally = { yes: 0, no: 0, abstain: 0, pending: 0 };
   for (const ballot of round.ballots) tally[ballot ?? 'pending'] += 1;
   const participants = roundParticipants(vote, round);
-  let target = vote.target === -1 ? Math.ceil((participants.length - tally.abstain) * 2 / 3) : vote.target || null;
+  const effective = participants.length - tally.abstain;
+  let target = vote.target === -1 ? (effective > 0 ? Math.ceil(effective * 2 / 3) : null) : vote.target || null;
   if (vote.majority) {
     const counted = tally.yes + tally.no;
     target = counted === 0 ? null : vote.majority === 'simple' ? Math.floor(counted / 2) + 1 : Math.ceil(counted * 2 / 3);
@@ -199,6 +200,7 @@ export function applyVoteCommand(
   command: VoteCommand,
   commandId: string,
   presentSeats: { id: string; name: string }[],
+  allSeats?: { id: string; name: string }[],
 ): Vote[] {
   if (command.type === 'votes.create') {
     return [...votes, {
@@ -219,8 +221,16 @@ export function applyVoteCommand(
     if (electronic && openElectronicVote(votes)) {
       throw new AppError(409, 'ELECTRONIC_VOTE_OPEN', '请先结束正在进行的电子表决。');
     }
-    const participants = latest ? roundParticipants(vote, latest).slice() : presentSeats.map((seat) => seat.name);
+    const previousNames = latest ? roundParticipants(vote, latest) : [];
     const participantIds = latest ? roundParticipantIds(vote, latest)?.slice() : presentSeats.map((seat) => seat.id);
+    const nameById = allSeats ? new Map(allSeats.map((seat) => [seat.id, seat.name])) : null;
+    // 续开后续轮次时，沿用上一轮席位列表并按稳定 ID 同步最新改名（历史已结束轮次仍保持原名不变）。
+    const participants = latest
+      ? previousNames.map((name, index) => {
+        const seatId = participantIds?.[index];
+        return (seatId && nameById?.get(seatId)) || name;
+      })
+      : presentSeats.map((seat) => seat.name);
     if (!participants.length) throw new AppError(409, 'VOTE_NO_ATTENDEES', '请先在席位页完成点名。');
     // 懒回填旧版本未记录轮次快照的历史轮次，防止后续轮次改名回溯污染历史。
     const backfilledRounds = vote.rounds.map((round) =>

@@ -168,17 +168,17 @@ function parseTarBuffer(bytes, maxBytes, maxEntries) {
     rawFiles.set(safePath, payload.slice());
   }
 
-  // 若不存在顶层 main.db/ 而存在 storage/main.db/，则自动剥离并仅保留 storage/ 前缀条目（兼容顶层 .DS_Store 等杂项）
+  // 若不存在顶层 main.db/ 而存在 storage/main.db/（忽略大小写），则自动剥离并仅保留 storage/ 前缀条目
   const entries = [...rawFiles.entries()];
   const hasRootMain = entries.some(([path]) => /^main\.db\//i.test(path));
   const hasStorageMain = entries.some(([path]) => /^storage\/main\.db\//i.test(path));
-  const allStoragePrefix = entries.length > 0 && entries.every(([path]) => path.startsWith('storage/'));
+  const allStoragePrefix = entries.length > 0 && entries.every(([path]) => /^storage\//i.test(path));
   if (!allStoragePrefix && (hasRootMain || !hasStorageMain)) return rawFiles;
 
   /** @type {Map<string, Uint8Array>} */
   const stripped = new Map();
   for (const [path, data] of entries) {
-    if (path.startsWith('storage/')) {
+    if (/^storage\//i.test(path)) {
       stripped.set(path.slice('storage/'.length), data);
     }
   }
@@ -193,7 +193,7 @@ function parseTarBuffer(bytes, maxBytes, maxEntries) {
  */
 function gunzipBoundedAsync(input, maxBytes) {
   return new Promise((resolve, reject) => {
-    const gunzip = createGunzip();
+    const gunzip = createGunzip({ maxOutputLength: maxBytes });
     /** @type {Buffer[]} */
     const chunks = [];
     let total = 0;
@@ -202,6 +202,7 @@ function gunzipBoundedAsync(input, maxBytes) {
     const fail = (message) => {
       if (settled) return;
       settled = true;
+      chunks.length = 0;
       gunzip.destroy();
       reject(new Error(message));
     };
@@ -219,6 +220,7 @@ function gunzipBoundedAsync(input, maxBytes) {
       if (settled) return;
       settled = true;
       const merged = Buffer.concat(chunks, total);
+      chunks.length = 0;
       resolve(new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength));
     });
     gunzip.end(input);

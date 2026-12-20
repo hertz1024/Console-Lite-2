@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { isValidMarkdownBytes } from '../markdown-bytes.js';
-import { readLevelDbJson } from './leveldb.js';
+import { createLevelDbBudget, readLevelDbJson } from './leveldb.js';
 import { extractTarToMap, extractTarToMapAsync } from './tar.js';
 
 const MAX_TIMER_SECONDS = 24 * 60 * 60 - 1;
@@ -68,22 +68,68 @@ function detectLegacyFileType(bytes, name, declaredType) {
 }
 
 /**
- * 轻量识别未加密 PDF 文档中的页数；无法可靠判定时返回 null（调用方安全回退至 1 页并提示用户）。
+ * 零拷贝轻量识别未加密 PDF 文档页数：优先从 `/Type /Pages` 目录中提取最大 `/Count`，
+ * 无法识别时回退扫描 `/Type /Page` 词典；无法可靠判定时返回 null。
  * @param {Uint8Array} bytes
+ * @param {number} [maxPages=5000]
  * @returns {number | null}
  */
-export function estimatePdfPageCount(bytes) {
+export function estimatePdfPageCount(bytes, maxPages = 5000) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < 8) return null;
-  const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
-  // 若存在加密词典则无法靠文本正则准确扫描，直接返回 null
-  if (/\/Encrypt\b/.test(text)) return null;
-  const matches = text.match(/\/Type\s*\/Page(?![A-Za-z0-9_])/g);
-  if (!matches || matches.length < 1) return null;
-  return Math.min(matches.length, 5000);
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // 若存在加密词典则无法在字节层可靠扫描
+  if (buf.indexOf('/Encrypt') !== -1) return null;
+
+  const isDelim = (code) => code === undefined || code <= 32
+    || code === 0x2f || code === 0x3c || code === 0x3e || code === 0x5b || code === 0x5d || code === 0x28 || code === 0x29;
+
+  // 1. 优先寻找 /Type /Pages 附近的 /Count <n>（避免增量更新重复计页，且兼容对象流）
+  let maxTreeCount = 0;
+  let searchPos = 0;
+  while (searchPos < buf.length) {
+    const idx = buf.indexOf('/Pages', searchPos);
+    if (idx === -1) break;
+    searchPos = idx + 6;
+    if (!isDelim(buf[idx + 6])) continue;
+    const winStart = Math.max(0, idx - 256);
+    const winEnd = Math.min(buf.length, idx + 512);
+    const snippet = buf.subarray(winStart, winEnd).toString('latin1');
+    if (!/\/Type\s*\/Pages(?![A-Za-z0-9_])/.test(snippet)) continue;
+    const countMatch = snippet.match(/\/Count\s+(\d{1,6})\b/);
+    if (countMatch) {
+      const value = Number.parseInt(countMatch[1], 10);
+      if (Number.isSafeInteger(value) && value >= 1 && value > maxTreeCount) {
+        maxTreeCount = value;
+      }
+    }
+  }
+  if (maxTreeCount >= 1) {
+    return maxPages > 0 ? Math.min(maxTreeCount, maxPages) : maxTreeCount;
+  }
+
+  // 2. 回退：零拷贝计数独立的 /Type /Page 词典
+  let pageCount = 0;
+  searchPos = 0;
+  while (searchPos < buf.length) {
+    const idx = buf.indexOf('/Type', searchPos);
+    if (idx === -1) break;
+    let p = idx + 5;
+    while (p < buf.length && (buf[p] === 0x20 || buf[p] === 0x09 || buf[p] === 0x0a || buf[p] === 0x0d)) p += 1;
+    if (p + 5 <= buf.length
+        && buf[p] === 0x2f && buf[p + 1] === 0x50 && buf[p + 2] === 0x61 && buf[p + 3] === 0x67 && buf[p + 4] === 0x65
+        && isDelim(buf[p + 5])) {
+      pageCount += 1;
+      if (maxPages > 0 && pageCount >= maxPages) return maxPages;
+      searchPos = p + 5;
+    } else {
+      searchPos = idx + 5;
+    }
+  }
+  return pageCount >= 1 ? pageCount : null;
 }
 
 /**
- * 清洗文本：移除控制字符与孤立代理项，按 Unicode 码点截断防止劈断代理对。
+ * 清洗文本：移除控制字符与孤立代理项，按 Unicode 码点截断防止劈断代理对，同时保证 UTF-16 length 不超过 maxLen。
  * @param {unknown} value
  * @param {string} fallback
  * @param {number} [maxLen]
@@ -95,9 +141,14 @@ function cleanText(value, fallback, maxLen = 120) {
   const stripped = wellFormed
     .replace(/[\u0000-\u001F\u007F\uD800-\uDFFF\uFFFD]/g, '')
     .trim();
-  const points = Array.from(stripped);
-  const cleaned = (points.length > maxLen ? points.slice(0, maxLen).join('') : stripped).trim();
-  return cleaned || fallback;
+  if (!stripped) return fallback;
+  if (stripped.length <= maxLen) return stripped;
+  let out = '';
+  for (const ch of stripped) {
+    if (out.length + ch.length > maxLen) break;
+    out += ch;
+  }
+  return out.trim() || fallback;
 }
 
 function cleanFileName(value, fallback = '未命名文件', maxLen = 120) {
@@ -176,6 +227,9 @@ export async function readLegacySource(sourcePath, options = {}) {
   if (info.isDirectory()) {
     return parseLegacyStorage(await readLegacyStorageDirectory(sourcePath, options), options);
   }
+  if (!info.isFile()) {
+    throw new Error('请选择常规旧版归档文件或旧版 storage 目录。');
+  }
   if (info.size > maxBytes) {
     throw new Error('旧版归档文件超出允许体积上限。');
   }
@@ -213,9 +267,12 @@ export function parseLegacyStorage(filesMap, options = {}) {
   const targetConferenceId = typeof options.targetConferenceId === 'string' && options.targetConferenceId.trim()
     ? options.targetConferenceId.trim()
     : null;
-  const dbBudgetOptions = options.maxDbDecompressedBytes
-    ? { maxDecompressedBytes: options.maxDbDecompressedBytes, maxKeyValueBytes: options.maxDbDecompressedBytes }
-    : undefined;
+  const sharedBudget = createLevelDbBudget(
+    options.maxDbDecompressedBytes
+      ? { maxDecompressedBytes: options.maxDbDecompressedBytes, maxKeyValueBytes: options.maxDbDecompressedBytes }
+      : undefined,
+  );
+  const dbBudgetOptions = { budget: sharedBudget };
 
   /** @type {Map<string, Map<string, Uint8Array>>} */
   const dbGroups = new Map();

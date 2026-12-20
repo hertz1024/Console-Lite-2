@@ -14,7 +14,7 @@ const DEFAULT_MAX_BLOCKS_PER_TABLE = 16_384;
 
 const decoder = new TextDecoder('utf-8');
 
-function createBudget(options = {}) {
+export function createLevelDbBudget(options = {}) {
   return {
     maxDecompressedBytes: options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES,
     maxKeyValueBytes: options.maxKeyValueBytes ?? DEFAULT_MAX_KEY_VALUE_BYTES,
@@ -466,7 +466,7 @@ function parseFileNumber(filename) {
  * @returns {Map<string, Uint8Array>}
  */
 export function readLevelDb(dbFiles, options) {
-  const budget = createBudget(options);
+  const budget = options?.budget ?? createLevelDbBudget(options);
   /** @type {Map<string, { seq: bigint, type: number, value: Uint8Array }>} */
   const merged = new Map();
 

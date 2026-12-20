@@ -2368,3 +2368,47 @@ test('review regressions: timer isolation, last timer guard, scroll/file securit
     body: Buffer.from('not-a-tar'),
   }), 400, 'LEGACY_ARCHIVE_INVALID');
 });
+
+test('quality hardening regressions: legacy abstain target null, next round renamed seat, used invite cleanup', { timeout: 20_000 }, async (t) => {
+  const { api, pool } = await testApis(t);
+  const created = await request(api, '/meetings', { json: { title: '质量加固回归' } });
+  const owner = cookie(created);
+  let snap = (await json<OwnerAccess>(created, 201)).snapshot;
+  const meetingId = snap.meetingId;
+  const cmd = async (c: CommandRequest['command']) => {
+    const res = await request(api, `/meetings/${meetingId}/commands`, {
+      cookie: owner,
+      json: { commandId: randomUUID(), expectedRevision: snap.revision, command: c },
+    });
+    assert.equal(res.status, 200);
+    snap = (await json<{ snapshot: ControlSnapshot }>(res, 200)).snapshot;
+    return snap;
+  };
+
+  // 1. 设席位并点名，创建旧规则（target = -1）表决，全员弃权时 target 应为 null（非 0）
+  await cmd({ type: 'seats.replace', names: ['甲国'], rosterRevision: snap.rosterRevision });
+  const seatId = snap.seats[0]!.id;
+  await cmd({ type: 'seats.set', seatId, status: 'present' });
+  await cmd({ type: 'votes.create', title: '实质议题', roundLimit: 2, target: -1, method: 'roll-call' });
+  const voteId = snap.votes[0]!.id;
+  await cmd({ type: 'votes.start', voteId });
+  await cmd({ type: 'votes.record', voteId, round: 1, seat: '甲国', ballot: 'abstain' });
+  assert.equal(snap.votes[0]!.active?.target, null);
+  await cmd({ type: 'votes.close', voteId, round: 1 });
+
+  // 2. 第 1 轮结束后将席位改名，开启第 2 轮应沿用最新名称，而第 1 轮历史保留原名
+  await cmd({ type: 'seats.rename', seatId, name: '新甲国' });
+  await cmd({ type: 'votes.start', voteId });
+  assert.equal(snap.votes[0]!.active?.records[0]?.name, '新甲国');
+  const round1 = await json<VoteFrame>(await request(api, `/meetings/${meetingId}/votes/${voteId}/rounds/1`, { cookie: owner }), 200);
+  assert.equal(round1.records[0]?.name, '甲国');
+
+  // 3. 已兑换邀请超过保留天数会被 cleanupDatabase 清理
+  const inv = await json<{ token: string }>(await request(api, `/meetings/${meetingId}/invites`, { cookie: owner, json: { role: 'editor' } }), 201);
+  await json(await request(api, '/invites/redeem', { json: { token: inv.token } }), 200);
+  await pool.query("update invitations set used_at = clock_timestamp() - interval '10 days' where meeting_id = $1", [meetingId]);
+  const dry = await cleanupDatabase(pool, { dryRun: true, inviteGraceDays: 7 });
+  assert.equal(dry.expiredInvites, 1);
+  const cleaned = await cleanupDatabase(pool, { inviteGraceDays: 7 });
+  assert.equal(cleaned.expiredInvites, 1);
+});

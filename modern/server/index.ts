@@ -6,6 +6,7 @@ import { openDatabase } from './database.js';
 const {
   DATABASE_URL, HOST = '127.0.0.1', PORT = '3000', WEB_ORIGIN, SECURE_COOKIES, STATIC_DIR,
   TRUST_PROXY, RATE_LIMIT_WINDOW_MS, RATE_LIMIT_CREATE_MAX, RATE_LIMIT_RECOVER_MAX, RATE_LIMIT_REDEEM_MAX,
+  SSE_LIMIT_PER_IP, SSE_LIMIT_PER_MEETING, SSE_LIMIT_TOTAL,
 } = process.env;
 if (!DATABASE_URL) throw new Error('Set DATABASE_URL before starting the server.');
 const port = Number(PORT);
@@ -17,13 +18,14 @@ function optionalInt(value: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-const trustProxy = TRUST_PROXY === undefined || TRUST_PROXY === '' ? undefined
-  : TRUST_PROXY === 'true' ? true
-  : TRUST_PROXY === 'false' ? false
-  : /^\d+$/.test(TRUST_PROXY) ? Number(TRUST_PROXY)
-  : TRUST_PROXY;
+const trimmedTrustProxy = TRUST_PROXY?.trim();
+const trustProxy = !trimmedTrustProxy ? undefined
+  : trimmedTrustProxy === 'true' ? true
+  : trimmedTrustProxy === 'false' ? false
+  : /^\d+$/.test(trimmedTrustProxy) ? Number(trimmedTrustProxy)
+  : trimmedTrustProxy;
 
-if (TRUST_PROXY === 'true') {
+if (trimmedTrustProxy === 'true') {
   console.warn('Warning: TRUST_PROXY=true trusts arbitrary X-Forwarded-For headers; prefer a hop count (e.g. 1) or loopback.');
 }
 
@@ -47,7 +49,10 @@ const secureCookies = SECURE_COOKIES === 'true'
   || (SECURE_COOKIES !== 'false' && Boolean(webOrigin?.startsWith('https://')));
 
 const bundle = new URL('../dist/cloud/', import.meta.url);
-const staticDir = STATIC_DIR ?? (existsSync(new URL('index.html', bundle)) ? fileURLToPath(bundle) : undefined);
+const trimmedStaticDir = STATIC_DIR?.trim();
+const staticDir = trimmedStaticDir
+  ? trimmedStaticDir
+  : (existsSync(new URL('index.html', bundle)) ? fileURLToPath(bundle) : undefined);
 const pool = openDatabase(DATABASE_URL);
 const app = createApp(pool, {
   secureCookies,
@@ -60,15 +65,29 @@ const app = createApp(pool, {
     recover: optionalInt(RATE_LIMIT_RECOVER_MAX),
     redeem: optionalInt(RATE_LIMIT_REDEEM_MAX),
   },
+  sseLimits: {
+    perIp: optionalInt(SSE_LIMIT_PER_IP),
+    perMeeting: optionalInt(SSE_LIMIT_PER_MEETING),
+    total: optionalInt(SSE_LIMIT_TOTAL),
+  },
 });
 const server = app.listen(port, HOST, () => {
   console.log(`Console-Lite API listening on ${HOST}:${port}`);
 });
 
+let shuttingDown = false;
 async function shutdown() {
-  server.close();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+  // 先关闭空闲连接，给在途短事务（如返回恢复密钥的建会请求）留出排空窗口后再兜底强制断开长连接
+  server.closeIdleConnections();
+  const forceTimer = setTimeout(() => server.closeAllConnections(), 3_000);
+  forceTimer.unref();
+  await Promise.race([closed, new Promise<void>((resolve) => setTimeout(resolve, 3_500))]);
+  clearTimeout(forceTimer);
   server.closeAllConnections();
   await pool.end();
 }
-process.once('SIGINT', shutdown);
-process.once('SIGTERM', shutdown);
+process.once('SIGINT', () => void shutdown());
+process.once('SIGTERM', () => void shutdown());

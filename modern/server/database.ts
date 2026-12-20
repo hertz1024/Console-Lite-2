@@ -17,7 +17,10 @@ export function openDatabase(connectionString: string): Pool {
     max: poolMax(),
     keepAlive: true,
   });
-  pool.on('error', () => console.error('An idle PostgreSQL connection closed unexpectedly.'));
+  pool.on('error', (error: unknown) => {
+    const code = (error as { code?: string } | null)?.code;
+    console.error('An idle PostgreSQL connection closed unexpectedly.', code ?? '');
+  });
   return pool;
 }
 

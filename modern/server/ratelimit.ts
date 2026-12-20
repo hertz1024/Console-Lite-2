@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
 import { AppError } from './errors.js';
 
@@ -8,6 +9,27 @@ export type RateLimitOptions = {
 
 const maxBuckets = 5_000;
 const sweepIntervalMs = 1_000;
+
+/**
+ * 规范化限流键：解包 IPv4-mapped IPv6，并将原生 IPv6 归并到 /64 前缀以防单客户端刷桶绕过。
+ */
+function normalizeRateKey(raw: string | undefined): string {
+  if (!raw) return 'unknown';
+  const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  if (!trimmed) return 'unknown';
+  if (trimmed.startsWith('::ffff:')) {
+    const mapped = trimmed.slice('::ffff:'.length);
+    if (isIP(mapped) === 4) return mapped;
+  }
+  if (isIP(trimmed) !== 6) return trimmed;
+  const [head = '', tail = ''] = trimmed.split('::');
+  const headParts = head ? head.split(':').filter(Boolean) : [];
+  const tailParts = tail ? tail.split(':').filter(Boolean) : [];
+  const missing = trimmed.includes('::') ? Math.max(0, 8 - headParts.length - tailParts.length) : 0;
+  const full = [...headParts, ...Array<string>(missing).fill('0'), ...tailParts].slice(0, 8);
+  if (full.length < 4) return trimmed;
+  return `${full.slice(0, 4).map((part) => part.padStart(4, '0')).join(':')}::/64`;
+}
 
 export function createRateLimiter({ windowMs, max }: RateLimitOptions) {
   const buckets = new Map<string, number[]>();
@@ -28,7 +50,7 @@ export function createRateLimiter({ windowMs, max }: RateLimitOptions) {
     }
     const now = Date.now();
     const cutoff = now - windowMs;
-    const key = request.ip || request.socket.remoteAddress || 'unknown';
+    const key = normalizeRateKey(request.ip || request.socket.remoteAddress);
     const existing = buckets.get(key);
     if (existing !== undefined) {
       // 维持 Map 访问序，便于满容量时 O(1) 淘汰最久未访问桶。

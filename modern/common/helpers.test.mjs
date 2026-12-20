@@ -41,6 +41,7 @@ test('renderSafeMarkdown strips raw HTML and blocks unsafe links or external ima
     '[安全链接](https://example.org/doc)',
     '[危险链接](javascript:alert(3))',
     '[异常协议](https:foo)',
+    '[锚点链接](#section)',
     '![外链图片](https://evil.test/track.png)',
     '',
     '- 条款 **一**',
@@ -54,6 +55,7 @@ test('renderSafeMarkdown strips raw HTML and blocks unsafe links or external ima
   assert.match(html, /rel="noopener noreferrer"/);
   assert.doesNotMatch(html, /href="javascript:/i);
   assert.doesNotMatch(html, /href="https:foo"/i);
+  assert.doesNotMatch(html, /href="#/i);
   assert.match(html, /\[外链图片\]/);
   assert.match(html, /<strong>一<\/strong>/);
 });
