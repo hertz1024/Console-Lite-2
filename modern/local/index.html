@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; style-src 'unsafe-inline'; font-src data: blob:; img-src data:; base-uri 'none'; form-action 'none'">
+  <title>Console Lite · 本地会议演示</title>
+  <!-- INLINE_STYLES -->
+</head>
+<body>
+  <div id="console" hidden>
+    <main class="view" aria-labelledby="editor-label">
+      <header class="view-heading">
+        <h1 class="view-title" id="editor-label">未命名会议</h1>
+        <button id="edit-cover" class="embedded" type="button">编辑<i class="material-icons" aria-hidden="true">edit</i></button>
+        <div class="view-tools">
+          <span id="on-air" class="status" role="status"></span>
+          <button id="publish" class="light" type="button" aria-label="投影当前页面" title="投影当前页面"><i class="material-icons" aria-hidden="true">cast</i></button>
+          <details class="tool-menu" id="projection-tools">
+            <summary aria-label="更多投影操作" title="更多投影操作"><i class="material-icons" aria-hidden="true">more_vert</i></summary>
+            <div class="tool-items">
+              <span id="connection" class="status" role="status">投影窗口未打开</span>
+              <button id="show-preview" type="button">投影预览</button>
+              <button id="freeze" type="button" aria-pressed="false" disabled>定格</button>
+              <button id="blackout" type="button" aria-pressed="false">黑屏</button>
+              <button id="clear-projector" type="button" disabled>清除投影</button>
+            </div>
+          </details>
+          <details class="tool-menu browser-files" id="browser-files">
+            <summary aria-label="会议文件" title="会议文件"><i class="material-icons" aria-hidden="true">save</i></summary>
+            <div class="tool-items">
+              <button id="import" type="button">导入会议</button>
+              <button id="export" type="button">导出会议</button>
+              <span id="save-status" class="status" role="status">保存在此浏览器</span>
+              <input id="import-file" type="file" accept=".json,application/json" hidden>
+            </div>
+          </details>
+        </div>
+      </header>
+      <p id="document-progress" class="feedback" role="status"></p>
+      <p id="feedback" class="feedback" role="status"></p>
+
+        <section data-editor="cover">
+          <div class="home-summary">
+            <button class="view-pagetitle clickable" type="button" data-navigate="speakers">活跃发言名单</button>
+            <div class="list inline"><div id="home-speaker" class="summary-record"></div></div>
+            <button class="view-pagetitle clickable" type="button" data-navigate="timer">活跃计时器</button>
+            <div class="list inline"><div id="home-timer" class="summary-record"></div></div>
+            <button class="view-pagetitle clickable" type="button" data-navigate="vote">活跃投票</button>
+            <div class="list inline"><div id="home-vote" class="summary-record"></div></div>
+          </div>
+        </section>
+
+        <section data-editor="timer" hidden>
+          <div class="timer-readout">
+            <strong id="timer-reading" class="timer-reading">01:30</strong>
+            <div class="timer-actions">
+              <button id="timer-toggle" type="button" aria-label="开始" title="开始"><i class="material-icons" aria-hidden="true">play_arrow</i></button>
+              <button id="timer-reset" type="button" aria-label="重置" title="重置"><i class="material-icons" aria-hidden="true">replay</i></button>
+            </div>
+          </div>
+          <label class="plain-field">计时标题<input id="timer-label" maxlength="80" placeholder="发言时间"></label>
+          <form id="timer-form">
+            <div class="timer-fields">
+              <label>分钟<input id="timer-minutes" type="number" inputmode="numeric" min="0" max="1439" required></label>
+              <label>秒<input id="timer-seconds" type="number" inputmode="numeric" min="0" max="59" required></label>
+              <button type="submit">设定</button>
+            </div>
+          </form>
+          <div class="timer-presets" aria-label="计时预设">
+            <button type="button" data-duration="30">30 秒</button>
+            <button type="button" data-duration="60">1 分钟</button>
+            <button type="button" data-duration="90">1 分 30 秒</button>
+          </div>
+        </section>
+
+        <section data-editor="speakers" hidden>
+          <div class="speaker-desk">
+            <div id="speech-clocks" class="speech-clocks">
+              <span title="个人剩余"><i class="material-icons" aria-hidden="true">person</i><strong data-speech-clock="current">01:30</strong></span>
+              <span title="全组剩余"><i class="material-icons" aria-hidden="true">access_time</i><strong data-speech-clock="total">不限</strong></span>
+            </div>
+            <div class="speaker-actions">
+              <button type="button" id="speaker-toggle" aria-label="开始发言计时" title="开始发言计时"><i class="material-icons" aria-hidden="true">play_arrow</i></button>
+              <button type="button" id="speaker-next" aria-label="下一位" title="下一位"><i class="material-icons" aria-hidden="true">skip_next</i></button>
+              <button type="button" id="speaker-next-timed" class="embedded">下一位并计时</button>
+            </div>
+          </div>
+          <p id="speech-status" class="field-hint" role="status"></p>
+          <details id="speech-settings">
+            <summary><i class="material-icons" aria-hidden="true">edit</i>设置发言时长</summary>
+            <form id="speech-form" class="timer-fields">
+              <label>每位发言（秒）<input id="speech-each" type="number" inputmode="numeric" min="1" max="86399" required></label>
+              <label>全组时长（分:秒）<input id="speech-total" inputmode="text" placeholder="00:00 表示不限" required pattern="[0-9]{1,4}:[0-5][0-9]"></label>
+              <button type="submit">应用并重置计时</button>
+            </form>
+          </details>
+          <ol id="speaker-list" class="list record-list"></ol>
+          <form id="speaker-form" class="inline-form">
+            <input id="speaker-name" maxlength="100" required list="seat-names" placeholder="添加发言席位" aria-label="添加发言席位">
+            <button class="embedded" type="submit">添加<i class="material-icons" aria-hidden="true">add</i></button>
+          </form>
+          <datalist id="seat-names"></datalist>
+        </section>
+
+        <section data-editor="seats" hidden>
+          <details id="seat-editor">
+            <summary><i class="material-icons" aria-hidden="true">edit</i>编辑全部席位</summary>
+            <form id="seat-bulk-form">
+              <label>席位名单，每行一个<textarea id="seat-bulk-names" rows="6"></textarea></label>
+              <button type="submit">保存席位名单</button>
+            </form>
+          </details>
+          <div class="row-tools"><span id="seat-total">0 个席位</span><button class="embedded" id="present-all" type="button">未点名设为出席</button></div>
+          <ul id="seat-list" class="list record-list"></ul>
+          <form id="seat-form" class="inline-form">
+            <input id="seat-name" maxlength="100" required placeholder="添加席位" aria-label="添加席位">
+            <button class="embedded" type="submit">添加<i class="material-icons" aria-hidden="true">add</i></button>
+          </form>
+        </section>
+
+        <section data-editor="files" hidden>
+          <label class="drop-files" id="file-drop" for="stage-files">
+            <i class="material-icons" aria-hidden="true">add</i>添加文件
+          </label>
+          <input id="stage-files" class="file-picker" aria-label="选择投影文件" type="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple>
+          <div id="file-pager" class="file-pager" hidden>
+            <div class="row-tools">
+              <strong id="file-page-number"></strong>
+              <div class="record-actions">
+                <button type="button" id="file-prev">上一页</button>
+                <button type="button" id="file-next">下一页</button>
+              </div>
+            </div>
+          </div>
+          <p id="file-status" role="status" class="field-hint"></p>
+          <ul id="stage-file-list" class="list record-list"></ul>
+        </section>
+
+        <section class="vote-workspace" data-editor="vote" hidden>
+          <div class="vote-index">
+            <div class="vote-index-heading">
+              <h2>表决议题</h2>
+              <button class="vote-action" id="new-vote" type="button"><i class="material-icons" aria-hidden="true">add</i>新建表决</button>
+            </div>
+            <ul id="vote-picker" class="list vote-agenda" aria-label="表决议题"></ul>
+          </div>
+          <p id="vote-empty" class="field-hint">添加一项表决，完成点名后即可开票。</p>
+          <div class="vote-detail" id="vote-panel" hidden>
+            <div class="vote-heading">
+              <div>
+                <h2 id="vote-name" class="vote-name"></h2>
+                <p id="vote-rule-summary" class="field-hint"></p>
+              </div>
+              <button class="vote-action" id="edit-vote" type="button">编辑表决</button>
+            </div>
+            <div class="vote-round-bar">
+              <label id="vote-round-label" hidden>轮次<select id="vote-round-picker" aria-label="轮次"></select></label>
+              <span id="vote-round-state" class="vote-round-state" hidden></span>
+              <div class="vote-actions">
+                <button class="vote-action" id="roll-call-start" type="button" hidden>逐席计票</button>
+                <button class="vote-action" id="carry-vote-round" type="button" hidden>补录上一轮</button>
+                <button class="vote-action vote-action-primary" id="start-vote-round" type="button">开始第 1 轮</button>
+                <button class="vote-action vote-action-primary" id="close-vote-round" type="button" hidden>封票</button>
+              </div>
+            </div>
+            <p id="vote-need-attendance" class="field-hint" hidden>请先在席位页点名。</p>
+            <div id="vote-round-panel" hidden>
+              <div id="vote-tally" class="desk-tally" aria-label="票数" aria-live="polite"></div>
+              <div id="roll-call" class="roll-call" tabindex="0" role="group" aria-label="逐席计票" hidden>
+                <div class="row-tools">
+                  <div><span>请唱票</span> <strong id="roll-call-seat" aria-live="polite"></strong></div>
+                  <button id="roll-call-stop" type="button">退出逐席计票</button>
+                </div>
+                <div class="vote-choices">
+                  <button type="button" data-ballot="yes" data-key="1" class="choice-yes">赞成 <kbd>1</kbd></button>
+                  <button type="button" data-ballot="no" data-key="2" class="choice-no">反对 <kbd>2</kbd></button>
+                  <button type="button" data-ballot="abstain" data-key="3">弃权 <kbd>3</kbd></button>
+                  <button type="button" data-ballot="skip" data-key="0">暂过 <kbd>0</kbd></button>
+                </div>
+              </div>
+              <ul id="vote-list" class="list record-list" aria-label="逐席结果"></ul>
+            </div>
+          </div>
+        </section>
+    </main>
+
+    <footer class="action-bar">
+      <div id="quorum" class="counter-group quorum" aria-label="出席统计"></div>
+      <nav class="actions" aria-label="会议控制">
+        <div id="modes" class="actions"></div>
+        <button id="open-projector" class="action" type="button" aria-label="打开投影窗口" title="打开投影窗口">
+          <i class="material-icons" aria-hidden="true">cast</i>
+        </button>
+      </nav>
+    </footer>
+
+    <dialog id="meeting-details" aria-labelledby="meeting-details-title">
+      <h2 id="meeting-details-title" class="dialog-title">委员会</h2>
+      <label>会议名称<input id="meeting-title" maxlength="100" placeholder="输入会议名称"></label>
+      <label>副标题<input id="meeting-subtitle" maxlength="120"></label>
+      <label>会期或会场<textarea id="meeting-detail" maxlength="180" rows="2"></textarea></label>
+      <form method="dialog"><button type="submit">完成<i class="material-icons" aria-hidden="true">keyboard_arrow_right</i></button></form>
+    </dialog>
+
+    <dialog id="vote-dialog" aria-labelledby="vote-dialog-label">
+      <h2 id="vote-dialog-label" class="dialog-title">新建表决</h2>
+      <form id="vote-form">
+        <label>表决议题<input id="vote-title" maxlength="120" required></label>
+        <label>通过门槛<select id="vote-rule"></select></label>
+        <label id="vote-target-label" hidden>指定赞成票数<input id="vote-target" type="number" min="1" max="500" disabled required></label>
+        <div class="vote-actions">
+          <button class="vote-action" id="cancel-vote" type="button">取消</button>
+          <button class="vote-action vote-action-primary" id="save-vote" type="submit">创建表决<i class="material-icons" aria-hidden="true">keyboard_arrow_right</i></button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-label">
+      <div class="row-tools">
+        <h2 id="preview-label" class="dialog-title">投影预览</h2>
+        <form method="dialog"><button type="submit" aria-label="关闭预览"><i class="material-icons" aria-hidden="true">close</i></button></form>
+      </div>
+      <div id="preview" class="stage"></div>
+    </dialog>
+  </div>
+
+  <main id="projector" class="projector" hidden>
+    <div id="projection" class="stage"></div>
+    <div class="projector-controls" id="projector-controls">
+      <span id="projector-connection" aria-live="polite">正在等待控制台</span>
+      <button id="fullscreen" type="button">全屏</button>
+    </div>
+  </main>
+  <!-- INLINE_PDF -->
+  <!-- INLINE_APP -->
+</body>
+</html>

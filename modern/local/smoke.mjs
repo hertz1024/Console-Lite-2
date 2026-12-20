@@ -1,0 +1,268 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { chromium } from 'playwright';
+import { testPdf } from './test-pdf.mjs';
+import { checkAdaptiveLayout, checkProjectionLayout } from '../common/layout-smoke.mjs';
+
+const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const executablePath = process.env.CONSOLE_LITE_BROWSER || (existsSync(edge) ? edge : undefined);
+const url = new URL('../dist/local/Console-Lite-Local.html', import.meta.url).href;
+// Fullscreen in a popup relies on the regular browser, not Chromium's reduced headless shell.
+const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chromium' });
+const context = await browser.newContext({ offline: true, viewport: { width: 1440, height: 900 } });
+context.setDefaultTimeout(6_000);
+const errors = [];
+const remoteRequests = [];
+context.on('page', (page) => {
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('console', (message) => {
+    if (['warning', 'error'].includes(message.type())) errors.push(message.text());
+  });
+});
+context.on('request', (request) => {
+  if (/^(https?|wss?):/.test(request.url())) remoteRequests.push(request.url());
+});
+
+try {
+  const operator = await context.newPage();
+  await operator.goto(url);
+  assert.match(await operator.title(), /本地会议演示/);
+  const selectMode = (name) => operator.getByRole('navigation', { name: '会议控制' }).getByRole('button', { name, exact: true }).click();
+  const publish = () => operator.getByRole('button', { name: '投影当前页面' }).click();
+  const projectionAction = async (name) => {
+    const menu = operator.locator('#projection-tools');
+    if (!await menu.evaluate((details) => details.open)) await menu.locator('summary').click();
+    await menu.getByRole('button', { name, exact: true }).click();
+  };
+  const connected = () => operator.locator('#connection').getByText('投影窗口已连接').waitFor({ state: 'attached' });
+
+  await operator.getByRole('button', { name: '编辑', exact: true }).click();
+  await operator.getByLabel('会议名称').fill('联合大会');
+  await operator.getByLabel('副标题').fill('全体会议');
+  await operator.getByRole('button', { name: '完成' }).click();
+  const [projector] = await Promise.all([operator.waitForEvent('popup'), publish()]);
+  const projection = projector.locator('#projection');
+  await projection.getByRole('heading', { name: '联合大会' }).waitFor();
+  await connected();
+  await projector.getByRole('button', { name: '全屏' }).click();
+  await projector.waitForFunction(() => Boolean(document.fullscreenElement));
+
+  const screenshotPath = process.env.CONSOLE_LITE_QA_DIR;
+  if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-desktop.png` });
+
+  await selectMode('计时器');
+  await operator.getByLabel('分钟', { exact: true }).fill('0');
+  await operator.getByLabel('秒', { exact: true }).fill('4');
+  await operator.getByRole('button', { name: '设定' }).click();
+  await publish();
+  const timer = projection.locator('.stage-time');
+  await timer.getByText('00:04', { exact: true }).waitFor();
+  await operator.getByRole('button', { name: '开始', exact: true }).click();
+  await projectionAction('定格');
+  const frozen = await timer.textContent();
+  await projectionAction('黑屏');
+  await projector.locator('#projection[data-mode="dark"]').waitFor();
+  await operator.locator('#timer-reading').getByText('00:00', { exact: true }).waitFor();
+  await projectionAction('取消黑屏');
+  await timer.waitFor();
+  assert.equal(await timer.textContent(), frozen);
+  assert.notEqual(frozen, '00:00');
+  await projectionAction('解除定格');
+  await timer.getByText('00:00', { exact: true }).waitFor();
+  await projector.evaluate(() => document.fullscreenElement && document.exitFullscreen());
+  await checkProjectionLayout(projector, '.stage-time', '.stage-footer');
+  if (screenshotPath) await projector.screenshot({ path: `${screenshotPath}/projector-timer.png` });
+
+  await selectMode('发言名单');
+  await operator.locator('#speech-settings summary').click();
+  await operator.getByLabel('每位发言（秒）').fill('3');
+  await operator.getByLabel('全组时长（分:秒）').fill('00:06');
+  await operator.getByRole('button', { name: '应用并重置计时' }).click();
+  for (const name of ['第一代表团', '第二代表团']) {
+    await operator.getByLabel('添加发言席位').fill(name);
+    await operator.getByRole('button', { name: '添加', exact: true }).click();
+  }
+  await operator.getByRole('button', { name: '上移 第二代表团' }).click();
+  await publish();
+  await operator.getByRole('button', { name: '下一位并计时' }).click();
+  await projection.locator('.stage-speaker-context strong').getByText('第二代表团').waitFor();
+  await projection.locator('.stage-records').getByText('第一代表团', { exact: true }).waitFor();
+  if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-speakers.png` });
+  await operator.getByText('个人时间到。请选择下一位。').waitFor();
+  await projection.locator('[data-speech-clock=total]').getByText('00:03', { exact: true }).waitFor();
+  await operator.getByRole('button', { name: '下一位并计时' }).click();
+  await projection.locator('.stage-speaker-context strong').getByText('第一代表团').waitFor();
+  await operator.getByRole('button', { name: '暂停发言计时' }).click();
+  assert.notEqual(await operator.locator('#speech-clocks [data-speech-clock=total]').textContent(), '00:06');
+
+  await selectMode('席位');
+  await operator.getByLabel('添加席位').fill('第一代表团');
+  await operator.getByRole('button', { name: '添加', exact: true }).click();
+  await operator.getByLabel('第一代表团 的出席状态').selectOption('voting');
+  await operator.locator('#seat-editor summary').click();
+  await operator.getByLabel('席位名单，每行一个').fill('第一代表团\n第二代表团\n第三代表团\n第四代表团');
+  await operator.getByRole('button', { name: '保存席位名单' }).click();
+  assert.equal(await operator.getByLabel('第一代表团 的出席状态').inputValue(), 'voting');
+  await operator.getByLabel('第二代表团 的出席状态').selectOption('absent');
+  await operator.getByRole('button', { name: '未点名设为出席' }).click();
+  assert.equal(await operator.locator('#quorum .counter').textContent(), '3/4');
+  await publish();
+  await projection.getByRole('heading', { name: '点名结果' }).waitFor();
+  assert.equal(await projection.locator('[data-choice=voting] strong').textContent(), '1');
+  assert.equal(await projection.locator('[data-choice=absent] strong').textContent(), '1');
+
+  await selectMode('投票');
+  await operator.getByRole('button', { name: '新建表决', exact: true }).click();
+  await operator.getByRole('textbox', { name: '表决议题' }).fill('审议动议');
+  await operator.getByLabel('通过门槛').selectOption('voting-two-thirds');
+  await operator.getByRole('button', { name: '创建表决', exact: true }).click();
+  assert.equal(await operator.getByRole('button', { name: '投影当前页面' }).isDisabled(), true);
+  await operator.getByRole('button', { name: '开始第 1 轮', exact: true }).click();
+  assert.equal(await operator.getByLabel('第二代表团 的投票').count(), 0);
+  await publish();
+  await projection.getByRole('heading', { name: '审议动议' }).waitFor();
+  await operator.getByRole('button', { name: '逐席计票', exact: true }).click();
+  assert.equal(await operator.locator('#roll-call-seat').textContent(), '第一代表团');
+  await operator.keyboard.press('1');
+  assert.equal(await operator.locator('#roll-call-seat').textContent(), '第三代表团');
+  await operator.keyboard.press('0');
+  assert.equal(await operator.locator('#roll-call-seat').textContent(), '第四代表团');
+  await operator.keyboard.press('3');
+  await operator.getByText('已唱至名单末尾，还有 1 席未投，可继续逐席计票。').waitFor();
+  operator.once('dialog', (dialog) => dialog.accept());
+  await operator.getByRole('button', { name: '封票', exact: true }).click();
+  await projection.getByText('第 1 轮 · 已封票 · 通过').waitFor();
+  assert.equal(await operator.getByLabel('第一代表团 的投票').count(), 0);
+  await operator.getByRole('button', { name: '补录上一轮', exact: true }).click();
+  await operator.getByRole('button', { name: '逐席计票', exact: true }).click();
+  assert.equal(await operator.locator('#roll-call-seat').textContent(), '第三代表团');
+  if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-roll-call.png` });
+  await operator.keyboard.press('2');
+  await operator.getByText('出席席位已全部计票。').waitFor();
+  assert.equal(await projection.locator('[data-choice=no] strong').textContent(), '0');
+  assert.equal(await projection.locator('[data-choice=pending] strong').textContent(), '1');
+  await publish();
+  await projection.getByText('第 2 轮 · 进行中').waitFor();
+  assert.equal(await projection.locator('[data-choice=yes] strong').textContent(), '1');
+  assert.equal(await projection.locator('[data-choice=no] strong').textContent(), '1');
+  assert.equal(await projection.locator('[data-choice=abstain] strong').textContent(), '1');
+  assert.equal(await projection.locator('[data-choice=target] strong').textContent(), '2');
+  operator.once('dialog', (dialog) => dialog.accept());
+  await operator.getByRole('button', { name: '封票', exact: true }).click();
+  await projection.getByText('第 2 轮 · 已封票 · 未通过').waitFor();
+  await operator.getByLabel('轮次', { exact: true }).selectOption('1');
+  assert.equal(await operator.locator('#vote-list [data-status=pending]').count(), 1);
+  assert.equal(await projection.locator('[data-choice=no] strong').textContent(), '1');
+  const voteViewport = operator.viewportSize();
+  await operator.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await operator.locator('.vote-workspace').evaluate((desk) => desk.scrollWidth <= desk.clientWidth + 1), true);
+  if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-vote-narrow.png` });
+  await operator.setViewportSize(voteViewport);
+  await checkProjectionLayout(projector, '.stage-vote-progress', '.stage-footer');
+  await operator.getByLabel('轮次', { exact: true }).selectOption('2');
+  if (screenshotPath) await projector.screenshot({ path: `${screenshotPath}/projector-vote.png` });
+
+  await selectMode('文件');
+  assert.equal(await operator.getByRole('button', { name: '投影当前页面' }).isDisabled(), true);
+  await operator.locator('#stage-files').setInputFiles({
+    name: '主席台.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/av07pEAAAAASUVORK5CYII=', 'base64'),
+  });
+  await projectionAction('投影预览');
+  await operator.locator('#preview img').waitFor();
+  await operator.getByRole('button', { name: '关闭预览' }).click();
+  await publish();
+  await projection.getByRole('img', { name: '主席台.png' }).waitFor();
+  await projector.waitForFunction(() => document.querySelector('#projection img')?.naturalWidth > 0);
+
+  await operator.locator('#stage-files').setInputFiles({ name: '委员会资料.pdf', mimeType: 'application/pdf', buffer: testPdf() });
+  const pdfPage = (container, page) => container.getByRole('img', { name: `委员会资料.pdf 第 ${page} 页` });
+  await operator.getByText('第 1 / 2 页', { exact: true }).waitFor();
+  await projection.getByRole('img', { name: '主席台.png' }).waitFor();
+  await publish();
+  await pdfPage(projection, 1).waitFor();
+  await operator.keyboard.press('PageDown');
+  await pdfPage(projection, 2).waitFor();
+  const pixel = await pdfPage(projection, 2).evaluate(async (image) => {
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    context.drawImage(image, image.naturalWidth * .15, image.naturalHeight * .25, 1, 1, 0, 0, 1, 1);
+    return [...context.getImageData(0, 0, 1, 1).data];
+  });
+  assert.ok(pixel[0] > 150 && pixel[1] < 80 && pixel[2] < 70, 'the second page actually rendered its red content');
+  if (screenshotPath) await projector.screenshot({ path: `${screenshotPath}/projector-pdf.png` });
+  await projectionAction('定格');
+  await operator.getByRole('button', { name: '上一页' }).click();
+  await operator.getByText('第 1 / 2 页', { exact: true }).waitFor();
+  await pdfPage(projection, 2).waitFor();
+  await projectionAction('解除定格');
+  await pdfPage(projection, 1).waitFor();
+  await operator.getByRole('button', { name: '预览 主席台.png' }).click();
+  await pdfPage(projection, 1).waitFor();
+  await operator.locator('#stage-files').setInputFiles({
+    name: '伪造文档.pdf', mimeType: 'application/pdf', buffer: Buffer.from('NOT_A_PDF'),
+  });
+  await operator.getByText('请选择有效的 PDF 或支持的图片格式。').waitFor();
+  assert.equal(await operator.locator('#stage-file-list li').count(), 2);
+  await projectionAction('清除投影');
+  await projection.getByText('Console Lite', { exact: true }).waitFor();
+  await selectMode('投票');
+  await publish();
+  await projection.getByRole('heading', { name: '审议动议' }).waitFor();
+
+  await operator.locator('#browser-files summary').click();
+  const [download] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '导出会议' }).click(),
+  ]);
+  const meeting = JSON.parse(await readFile(await download.path(), 'utf8'));
+  assert.equal(meeting.version, 3);
+  assert.equal(meeting.title, '联合大会');
+  assert.equal(meeting.currentSpeaker, '第一代表团');
+  assert.equal(meeting.speech.current.deadline, null);
+  assert.equal(meeting.speech.total.duration, 6);
+  assert.equal(meeting.votes[0].rounds[0].records[0].status, 'yes');
+  assert.equal(meeting.votes[0].rounds[1].closed, true);
+  assert.equal(meeting.votes[0].rule, 'voting-two-thirds');
+
+  const fileInput = operator.locator('#import-file');
+  await fileInput.setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{}') });
+  await operator.getByText('无法导入会议，请选择本地版导出的 JSON 文件。').waitFor();
+  assert.equal(await operator.locator('#vote-name').textContent(), '审议动议');
+  operator.once('dialog', (dialog) => dialog.accept());
+  await fileInput.setInputFiles({
+    name: 'meeting.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ ...meeting, title: '复会记录' })),
+  });
+  await operator.getByText('已导入会议').waitFor();
+  await selectMode('文件');
+  await operator.locator('#stage-file-list li.empty').getByText('无文件', { exact: true }).waitFor();
+  await operator.reload();
+  await operator.getByRole('heading', { name: '复会记录' }).waitFor();
+  await connected();
+  await projection.getByRole('heading', { name: '审议动议' }).waitFor();
+  await publish();
+  await projection.getByRole('heading', { name: '复会记录' }).waitFor();
+  await projector.close();
+  const [reopened] = await Promise.all([
+    operator.waitForEvent('popup'),
+    operator.locator('#open-projector').click(),
+  ]);
+  await reopened.locator('#projection').getByRole('heading', { name: '复会记录' }).waitFor();
+
+  await operator.setViewportSize({ width: 390, height: 844 });
+  await selectMode('发言名单');
+  await operator.locator('#speech-settings summary').click();
+  if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-mobile.png` });
+  assert.equal(await operator.evaluate(() => document.documentElement.scrollWidth), 390);
+  await checkAdaptiveLayout(operator, '#editor-label', '.action-bar button');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(remoteRequests, []);
+  console.log('Local conference smoke passed (offline file://, projector windows, timer, linked clocks, attendance, roll call, PDF page sync, images, JSON, reload).');
+} finally {
+  await browser.close();
+}

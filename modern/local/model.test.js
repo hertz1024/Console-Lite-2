@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildScene, canStartSpeech, createClock, createSpeech, exportMeeting, freezeScene, initialMeeting, readMeeting, settleSpeech, startSpeech } from './model.js';
+import { startVoteRound, summarizeVoteRound } from './votes.js';
+
+test('each speaker uses only their actual speaking time from the group budget', () => {
+  const speech = createSpeech(4, 10);
+  startSpeech(speech, 1000);
+  // A throttled tab can notice expiration late; the group clock still stops at the individual deadline.
+  assert.equal(settleSpeech(speech, 20_000), true);
+  assert.equal(speech.current.remainingMs, 0);
+  assert.equal(speech.total.remainingMs, 6000);
+
+  speech.current = createClock(9);
+  startSpeech(speech, 30_000);
+  assert.equal(settleSpeech(speech, 36_000), true);
+  assert.equal(speech.current.remainingMs, 3000);
+  assert.equal(speech.total.remainingMs, 0);
+  assert.equal(canStartSpeech(speech), false);
+});
+
+test('previous meeting files upgrade without changing the roster, votes or timer', () => {
+  const { speech: _omitted, ...previous } = initialMeeting();
+  const file = {
+    ...previous, version: 1, currentSpeaker: '中国', voteTitle: '旧版议题', voteTarget: -1,
+    seats: [{ name: '中国', status: 'present', vote: 'yes' }, { name: '法国', status: 'absent', vote: 'pending' }],
+  };
+  const meeting = readMeeting(file);
+  assert.equal(meeting.version, 3);
+  assert.equal(meeting.currentSpeaker, '中国');
+  assert.deepEqual(meeting.seats, file.seats.map(({ name, status }) => ({ name, status })));
+  assert.deepEqual(meeting.timer, file.timer);
+  assert.deepEqual(meeting.speech, createSpeech());
+  assert.equal(meeting.votes[0].rule, 'legacy-two-thirds');
+  assert.equal(meeting.votes[0].rounds[0].closed, false);
+  assert.deepEqual(buildScene(meeting, 'vote').records, [{ name: '中国', status: 'yes' }]);
+  const newer = readMeeting({ ...file, version: 2, speech: createSpeech(60, 240), voteTarget: 3 });
+  assert.equal(newer.votes[0].rule, 'fixed');
+  assert.equal(buildScene(newer, 'vote').target, 3);
+  assert.equal(newer.speech.total.duration, 240);
+});
+
+test('a carry round preserves the sealed history and a fresh vote adopts the new roster', () => {
+  const meeting = initialMeeting();
+  const vote = { id: 'motion', title: '议程动议', rule: 'voting-two-thirds', target: null, rounds: [] };
+  meeting.votes.push(vote);
+  meeting.selectedVoteId = vote.id;
+  assert.equal(startVoteRound(vote, [], 'fresh'), false);
+  assert.equal(startVoteRound(vote, ['甲', '乙', '丙', '丁'], 'fresh'), true);
+  assert.equal(startVoteRound(vote, ['戊'], 'fresh'), false);
+  const [first] = vote.rounds;
+  first.records[0].status = 'yes';
+  first.records[1].status = 'abstain';
+  first.closed = true;
+  assert.deepEqual(summarizeVoteRound(vote, first), { tally: { pending: 2, yes: 1, no: 0, abstain: 1 }, target: 1, result: '通过' });
+  assert.equal(startVoteRound(vote, ['戊'], 'carry'), true);
+  const second = vote.rounds[1];
+  second.records[2].status = 'no';
+  second.closed = true;
+  assert.equal(first.records[2].status, 'pending');
+  assert.equal(summarizeVoteRound(vote, second).result, '未通过');
+  assert.equal(startVoteRound(vote, ['戊'], 'fresh'), true);
+  assert.deepEqual(buildScene(meeting, 'vote').records, [{ name: '戊', status: 'pending' }]);
+  assert.deepEqual(readMeeting(exportMeeting(meeting)).votes, meeting.votes);
+});
+
+test('freezing projection or exporting a meeting preserves a point-in-time snapshot', () => {
+  const meeting = initialMeeting();
+  meeting.speech = createSpeech(30, 120);
+  startSpeech(meeting.speech, 1000);
+  const live = buildScene(meeting, 'speakers');
+  const frozen = freezeScene(live, 6000);
+  const saved = exportMeeting(meeting, 6000);
+  assert.deepEqual(saved.speech, frozen.speech);
+  assert.deepEqual(readMeeting(saved).speech, saved.speech);
+  assert.equal(frozen.speech.current.remainingMs, 25_000);
+  assert.equal(frozen.speech.total.remainingMs, 115_000);
+  assert.equal(frozen.speech.total.deadline, null);
+  assert.equal(live.speech.total.deadline, 121_000);
+  assert.equal(meeting.speech.current.deadline, 31_000);
+});
