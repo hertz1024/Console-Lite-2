@@ -11,7 +11,9 @@
     "start": "node --env-file-if-exists=.env --import tsx server/index.ts",
     "db:migrate": "node --env-file-if-exists=.env --import tsx server/migrate.ts",
     "db:cleanup": "node --env-file-if-exists=.env --import tsx server/cleanup.ts",
+    "import:legacy": "node common/legacy-import/cli.mjs",
     "check": "vue-tsc --noEmit",
+    "test:common": "node --test common/helpers.test.mjs common/legacy-import/legacy-import.test.mjs",
     "test": "node --env-file-if-exists=.env --import tsx --test server/*.test.ts",
     "test:cloud": "node --test cloud-desktop/helpers.test.mjs && node --env-file-if-exists=.env --import tsx web/smoke.mjs",
     "test:local": "node --test local/model.test.js && node local/smoke.mjs",
@@ -27,13 +29,16 @@
   },
   "dependencies": {
     "express": "^5.3.0",
+    "markdown-it": "^15.1.1",
     "pg": "^8.23.1",
+    "pinyin-pro": "^3.29.5",
     "tsx": "^4.23.15",
     "vue": "^3.5.45",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
+    "@types/markdown-it": "^14.2.0",
     "@types/node": "^24.19.2",
     "@types/pg": "^8.23.1",
     "@vitejs/plugin-vue": "^6.0.11",
