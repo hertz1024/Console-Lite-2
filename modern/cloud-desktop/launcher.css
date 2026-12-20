@@ -1,0 +1,22 @@
+@import '../common/viewport.css';
+
+@font-face {
+  font-family: Roboto;
+  src: url('../web/src/assets/roboto-thin.woff2') format('woff2');
+  font-weight: 100;
+}
+
+:root { font: var(--console-ui-font)/1.5 Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif; color: #202020; background: white; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { min-height: 100dvh; display: grid; align-content: center; justify-items: center; padding: 2rem; }
+h1 { margin: 0 0 1.7rem; font-size: clamp(2rem, 8vw, 3.4rem); font-weight: 100; }
+h2 { margin: 0 0 .9rem; font-size: 1.1rem; font-weight: 400; }
+form { width: min(100%, 23rem); }
+label { display: block; font-size: .82rem; color: #686868; }
+input { width: 100%; font: inherit; border: 0; border-bottom: 1px solid #b3b3b3; padding: .35rem 0; }
+input:focus { outline: 0; border-color: #313131; }
+button { display: block; margin: 1rem 0 0 auto; padding: .4rem 0 .4rem .7rem; border: 0; font: inherit; background: white; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+#status { margin: .45rem 0 0; font-size: .82rem; color: #864333; }
+#status:empty { display: none; }

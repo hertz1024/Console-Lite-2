@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; font-src 'self' file:; form-action 'none'; base-uri 'none'">
+    <title>Console Lite Cloud</title>
+    <link rel="stylesheet" href="launcher.css">
+    <script src="launcher.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Console Lite</h1>
+      <form id="connect">
+        <h2>云端联机</h2>
+        <label for="address">服务器地址或邀请链接</label>
+        <input id="address" type="url" spellcheck="false" required autocomplete="off" placeholder="https://">
+        <p id="status" role="status"></p>
+        <button id="submit" type="submit">连接</button>
+      </form>
+    </main>
+  </body>
+</html>

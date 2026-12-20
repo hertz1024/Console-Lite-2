@@ -1,0 +1,262 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, screen } from 'electron';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isAllowedNavigation, isLauncherFrameUrl, validateRecordContents } from './helpers.mjs';
+
+const title = 'Console Lite Cloud';
+const launcher = fileURLToPath(new URL('./launcher.html', import.meta.url));
+const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
+const icon = fileURLToPath(new URL(app.isPackaged ? '../images/icon_256x256.png' : '../../images/icon_256x256.png', import.meta.url));
+const isMac = process.platform === 'darwin';
+app.setName(title);
+if (!isMac) app.setAppUserModelId('org.consolelite.cloud');
+
+const settingsPath = join(app.getPath('userData'), 'connection.json');
+const settings = {};
+let settingsWrites = Promise.resolve();
+let controller;
+let projector;
+let origin;
+let problem;
+
+function connectionUrl(value) {
+  const url = new URL(value.trim());
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.username || url.password || url.pathname !== '/' || url.search
+      || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
+      || (url.hash && !/^#(?:invite=[A-Za-z0-9_-]{43}|meeting=[a-f\d-]{36})$/i.test(url.hash))) {
+    throw new Error('请使用 HTTPS 服务器地址或有效的会议邀请链接。');
+  }
+  return url;
+}
+
+function remember(key, value) {
+  if (settings[key] === value) return;
+  settings[key] = value;
+  const data = JSON.stringify(settings);
+  settingsWrites = settingsWrites.catch(() => {}).then(() => writeFile(settingsPath, data));
+  settingsWrites.catch(() => {});
+}
+
+function rememberMeeting(key, value) {
+  const url = new URL(value);
+  if (url.origin === origin && /^#meeting=[a-f\d-]{36}$/i.test(url.hash)) remember(key, url.href);
+}
+
+function windowOn(display, options = {}) {
+  const { workArea } = display;
+  const width = Math.min(900, workArea.width);
+  const height = Math.min(640, workArea.height);
+  return {
+    width, height, x: workArea.x + Math.round((workArea.width - width) / 2),
+    y: workArea.y + Math.round((workArea.height - height) / 2), show: false,
+    title, backgroundColor: '#fff', icon, ...options,
+  };
+}
+
+function restrictNavigation(win) {
+  const check = (event, destination) => {
+    if (!isAllowedNavigation(destination, origin)) event.preventDefault();
+  };
+  win.webContents.on('will-navigate', check);
+  win.webContents.on('will-redirect', check);
+}
+
+function createController() {
+  controller = new BrowserWindow(windowOn(screen.getPrimaryDisplay(), {
+    webPreferences: { preload, sandbox: true, contextIsolation: true, nodeIntegration: false, partition: 'persist:cloud-controller' },
+  }));
+  restrictNavigation(controller);
+  controller.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (frameName === 'console-lite-projector') {
+      try {
+        const invitation = connectionUrl(url);
+        if (invitation.origin === origin && invitation.hash.startsWith('#invite=')) void openProjector(invitation);
+      } catch {
+        // An unrelated popup has no native window.
+      }
+    }
+    return { action: 'deny' };
+  });
+  controller.webContents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    if (isMainFrame) rememberMeeting('controller', url);
+  });
+  controller.on('page-title-updated', (event) => event.preventDefault());
+  controller.once('ready-to-show', () => controller?.show());
+  controller.on('closed', () => {
+    controller = null;
+    projector?.close();
+  });
+}
+
+async function connect(value) {
+  let url;
+  try {
+    url = connectionUrl(value);
+  } catch {
+    return '请使用 HTTPS 服务器地址或有效的会议邀请链接。';
+  }
+  try {
+    const health = await net.fetch(new URL('/api/health', url).href, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    if (!health.ok || (await health.json()).status !== 'ok') throw new Error('Service unavailable');
+    if (origin !== url.origin) projector?.close();
+    if (settings.endpoint && new URL(settings.endpoint).origin !== url.origin) {
+      remember('controller', undefined);
+      remember('projector', undefined);
+    }
+    origin = url.origin;
+    remember('endpoint', url.origin + '/');
+    await controller.loadURL(url.href);
+    rememberMeeting('controller', url.href);
+    return null;
+  } catch {
+    return '无法连接 Console Lite 云端服务，请检查地址和网络。';
+  }
+}
+
+function betweenDisplays(win, display) {
+  const move = () => {
+    win.setPosition(display.bounds.x + 24, display.bounds.y + 24);
+    win.setFullScreen(true);
+  };
+  if (win.isFullScreen()) {
+    win.once('leave-full-screen', move);
+    win.setFullScreen(false);
+  } else move();
+}
+
+async function openProjector(destination, display) {
+  const url = destination ?? (settings.projector ? new URL(settings.projector) : null);
+  if (!controller || !url || url.origin !== origin) {
+    if (controller) await dialog.showMessageBox(controller, { message: '请先从「设备与权限」打开一份投影邀请。' });
+    return;
+  }
+  if (destination && projector) projector.destroy();
+  if (projector?.isDestroyed()) projector = null;
+  if (projector) {
+    if (display) betweenDisplays(projector, display);
+    else projector.focus();
+    return;
+  }
+  const current = screen.getDisplayMatching(controller.getBounds());
+  const target = display ?? screen.getAllDisplays().find(({ id }) => id !== current.id) ?? current;
+  const win = new BrowserWindow(windowOn(target, {
+    title: title + ' — 会场投影', autoHideMenuBar: true,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, partition: 'persist:cloud-projector' },
+  }));
+  let awake;
+  projector = win;
+  if (!isMac) win.removeMenu();
+  restrictNavigation(win);
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'F11' && !input.isAutoRepeat) {
+      event.preventDefault();
+      win.setFullScreen(!win.isFullScreen());
+    }
+  });
+  win.webContents.on('did-navigate-in-page', (_event, address, isMainFrame) => {
+    if (isMainFrame) rememberMeeting('projector', address);
+  });
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    if (display) win.setFullScreen(true);
+    awake = powerSaveBlocker.start('prevent-display-sleep');
+  });
+  const forgetWindow = () => {
+    if (projector === win) projector = null;
+  };
+  win.once('close', forgetWindow);
+  win.once('closed', () => {
+    if (awake !== undefined) powerSaveBlocker.stop(awake);
+    forgetWindow();
+  });
+  try {
+    await win.loadURL(url.href);
+  } catch {
+    if (!win.isDestroyed()) win.close();
+    if (controller) await dialog.showMessageBox(controller, { message: '无法打开会场投影。' });
+  }
+}
+
+function makeMenu() {
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(isMac ? [{ role: 'appMenu' }] : []),
+    { label: '会议', submenu: [
+      { label: '连接服务器…', accelerator: 'CmdOrCtrl+O', click: () => {
+        if (!controller) createController();
+        problem = '';
+        void controller.loadFile(launcher);
+      } },
+      { label: '关闭窗口', role: 'close' },
+    ] },
+    { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    { label: '会场', submenu: [
+      { id: 'cloud-reopen-projector', label: '打开投影窗口', accelerator: 'CmdOrCtrl+Shift+P', click: () => void openProjector() },
+      { label: '投影到显示器', submenu: screen.getAllDisplays().map((display, index) => ({
+        label: display.label || `显示器 ${index + 1}`,
+        click: () => {
+          const target = screen.getAllDisplays().find(({ id }) => id === display.id) ?? display;
+          void openProjector(undefined, target);
+        },
+      })) },
+      { id: 'cloud-projector-fullscreen', label: '全屏投影', click: () => { if (projector) projector.setFullScreen(!projector.isFullScreen()); } },
+    ] },
+  ]));
+}
+
+const fromLauncher = (event) => event.sender === controller?.webContents
+  && event.senderFrame === event.sender.mainFrame
+  && isLauncherFrameUrl(event.senderFrame?.url, launcher);
+ipcMain.handle('cloud:current', (event) => fromLauncher(event) ? { endpoint: settings.endpoint, problem } : null);
+ipcMain.handle('cloud:connect', (event, value) => fromLauncher(event) ? connect(value) : null);
+ipcMain.handle('cloud:save-record', async (event, path, name, contents) => {
+  const win = controller;
+  const frame = event.senderFrame;
+  if (!win || event.sender !== win.webContents || !frame || frame.parent !== null || typeof path !== 'string') {
+    throw new Error('Invalid record request');
+  }
+  let page;
+  try {
+    page = new URL(frame.url);
+  } catch {
+    throw new Error('Invalid record request');
+  }
+  const meeting = new URLSearchParams(page.hash.slice(1)).get('meeting');
+  const match = path.match(/^\/api\/meetings\/([a-f\d-]{36})\/(?:record\/(?:meeting\.html|ballots\.csv|backup\.json)|votes\/[a-f\d-]{36}\/rounds\/[1-9]\d*\/ballots\.csv)$/);
+  const ext = path.slice(path.lastIndexOf('.'));
+  if (page.origin !== origin || !match || match[1] !== meeting || typeof name !== 'string'
+      || !/^console-lite-[a-z\d-]+\.(?:csv|html|json)$/i.test(name) || !name.toLowerCase().endsWith(ext.toLowerCase())) {
+    throw new Error('Invalid record file');
+  }
+  const buffer = validateRecordContents(contents);
+  const selection = await dialog.showSaveDialog(win, { title: '保存会议记录', defaultPath: name });
+  if (!selection.canceled && selection.filePath) await writeFile(selection.filePath, buffer);
+});
+
+async function startWindow() {
+  createController();
+  const saved = settings.controller ?? settings.endpoint;
+  if (saved) problem = await connect(saved);
+  if (!saved || problem) await controller.loadFile(launcher);
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.whenReady().then(async () => {
+    try {
+      Object.assign(settings, JSON.parse(await readFile(settingsPath, 'utf8')));
+    } catch {
+      // First launch has no saved endpoint.
+    }
+    makeMenu();
+    screen.on('display-added', makeMenu);
+    screen.on('display-removed', makeMenu);
+    screen.on('display-metrics-changed', makeMenu);
+    await startWindow();
+  });
+  app.on('second-instance', () => controller?.focus());
+  app.on('activate', () => { if (!controller) void startWindow(); });
+  app.on('window-all-closed', () => { if (!isMac) app.quit(); });
+}

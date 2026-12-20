@@ -1,0 +1,358 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker, screen } from 'electron';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Documents } from './documents.mjs';
+import { sanitizeFilename, validateAttachmentBytes } from './helpers.mjs';
+
+const title = 'Console Lite';
+const isMac = process.platform === 'darwin';
+const documentFilter = { name: 'Console Lite 会议', extensions: ['clmeeting'] };
+const html = fileURLToPath(new URL('../dist/desktop-renderer/index.html', import.meta.url));
+const icon = fileURLToPath(new URL(app.isPackaged ? '../images/icon_256x256.png' : '../../images/icon_256x256.png', import.meta.url));
+const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
+
+let documents;
+let controller = null;
+let projector = null;
+let projectorReady = false;
+let loaded = false;
+let canClose = false;
+let closing = false;
+let closeTimer = null;
+let quitting = false;
+let onAir = null;
+let awake = null;
+let launchPath = documentArgument(process.argv.slice(app.isPackaged ? 1 : 2));
+let pendingMenuAction = null;
+
+app.setName(title);
+if (!isMac) app.setAppUserModelId('org.consolelite.desktop');
+
+function documentArgument(args) {
+  const value = args.find((arg) => !arg.startsWith('-') && /\.(clmeeting|json)$/i.test(arg));
+  return value ? resolve(value) : null;
+}
+
+function command(name, path) {
+  if (loaded && controller) controller.webContents.send('controller:command', name, path);
+  else if (name === 'new' || name === 'open') {
+    pendingMenuAction = name;
+    if (!controller && documents) createController();
+  }
+}
+
+function dispatchOpen() {
+  if (!loaded || !launchPath) return;
+  command('open', launchPath);
+  launchPath = null;
+}
+
+function documentTitle(meeting, dirty) {
+  if (!controller) return;
+  const name = meeting.title.trim() || '未命名会议';
+  controller.setTitle(`${name}${dirty && !isMac ? ' *' : ''} — ${title}`);
+  if (isMac) {
+    controller.setRepresentedFilename(documents.path ?? '');
+    controller.setDocumentEdited(dirty);
+  }
+}
+
+function makeWindow(options, stage = false) {
+  const { workAreaSize } = screen.getPrimaryDisplay();
+  const win = new BrowserWindow({
+    width: Math.min(800, workAreaSize.width), height: Math.min(600, workAreaSize.height),
+    useContentSize: true, show: false, backgroundColor: '#ffffff', icon,
+    ...(isMac ? { titleBarStyle: stage ? 'hidden' : 'hiddenInset' } : {}),
+    ...options,
+    webPreferences: {
+      preload, contextIsolation: true, sandbox: true, nodeIntegration: false,
+      backgroundThrottling: !stage, additionalArguments: stage ? ['--console-lite-projector'] : [],
+    },
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event) => event.preventDefault());
+  return win;
+}
+
+function clearCloseTimer() {
+  if (!closeTimer) return;
+  clearTimeout(closeTimer);
+  closeTimer = null;
+}
+
+function createController() {
+  loaded = false;
+  canClose = false;
+  closing = false;
+  clearCloseTimer();
+  controller = makeWindow({ title, minWidth: 560, minHeight: 400 });
+  const win = controller;
+  win.on('page-title-updated', (event) => event.preventDefault());
+  win.on('close', (event) => {
+    if (canClose || !loaded || win.webContents.isCrashed()) return;
+    event.preventDefault();
+    if (closing) return;
+    closing = true;
+    clearCloseTimer();
+    closeTimer = setTimeout(async () => {
+      closeTimer = null;
+      if (!closing || win.isDestroyed()) return;
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'warning',
+        message: '等待保存响应超时。',
+        detail: '主席台尚未完成恢复保存，可继续等待或强制关闭窗口。',
+        buttons: ['继续等待', '强制关闭'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      if (win.isDestroyed()) return;
+      if (response === 1) {
+        closing = false;
+        canClose = true;
+        if (quitting) app.quit();
+        else win.close();
+      }
+    }, 5000);
+    command('flush');
+  });
+  win.on('closed', () => {
+    clearCloseTimer();
+    closing = false;
+    controller = null;
+    loaded = false;
+    projector?.close();
+    onAir = null;
+  });
+  win.once('ready-to-show', () => win.show());
+  win.loadFile(html).catch((error) => dialog.showErrorBox(title, error.message));
+}
+
+function notifyProjection() {
+  controller?.webContents.send('controller:projection-state', Boolean(projector && projectorReady));
+}
+
+function sendProjection() {
+  if (projectorReady) projector?.webContents.send('projection:frame', onAir);
+}
+
+function openProjection(action = 'open', display = null) {
+  if (!controller) return;
+  if (projector) {
+    if (action === 'toggle') projector.close();
+    else if (display) {
+      const position = () => {
+        const { x, y } = display.bounds;
+        projector?.setPosition(x + 24, y + 24);
+        projector?.setFullScreen(true);
+      };
+      if (projector.isFullScreen()) {
+        projector.once('leave-full-screen', position);
+        projector.setFullScreen(false);
+      } else position();
+    } else if (action === 'focus') {
+      if (projector.isMinimized()) projector.restore();
+      projector.focus();
+    }
+    return;
+  }
+  const current = screen.getDisplayMatching(controller.getBounds());
+  const target = display ?? screen.getAllDisplays().find(({ id }) => id !== current.id) ?? current;
+  const { x, y, width, height } = target.workArea;
+  projectorReady = false;
+  const win = makeWindow({
+    title: `${title} — 投影`, autoHideMenuBar: true,
+    width: Math.min(width, 800), height: Math.min(height, 600),
+    x: x + Math.max(0, Math.round((width - 800) / 2)), y: y + Math.max(0, Math.round((height - 600) / 2)),
+  }, true);
+  projector = win;
+  if (!isMac) win.removeMenu();
+  const fullscreenState = () => {
+    win.webContents.send('projection:fullscreen-state', win.isFullScreen());
+  };
+  win.on('enter-full-screen', fullscreenState);
+  win.on('leave-full-screen', fullscreenState);
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    if (display) win.setFullScreen(true);
+    awake = powerSaveBlocker.start('prevent-display-sleep');
+  });
+  win.on('closed', () => {
+    projector = null;
+    projectorReady = false;
+    if (awake !== null) powerSaveBlocker.stop(awake);
+    awake = null;
+    notifyProjection();
+  });
+  win.loadFile(html, { hash: 'projector=desktop' }).catch((error) => dialog.showErrorBox(title, error.message));
+}
+
+function makeMenu() {
+  const file = (id, label, accelerator) => ({ id: `document-${id}`, label, accelerator, click: () => command(id) });
+  const view = (id, label, accelerator) => ({ label, accelerator, click: () => command(id) });
+  const template = [
+    ...(isMac ? [{ role: 'appMenu' }] : []),
+    { label: '文件', submenu: [
+      file('new', '新建会议', 'CmdOrCtrl+N'),
+      file('open', '打开会议…', 'CmdOrCtrl+O'),
+      { type: 'separator' },
+      file('save', '保存', 'CmdOrCtrl+S'),
+      file('save-as', '另存为…', 'CmdOrCtrl+Shift+S'),
+      { type: 'separator' },
+      { label: '关闭窗口', role: 'close' },
+    ] },
+    { label: '编辑', submenu: [
+      { label: '撤销', role: 'undo' }, { label: '重做', role: 'redo' }, { type: 'separator' },
+      { label: '剪切', role: 'cut' }, { label: '复制', role: 'copy' }, { label: '粘贴', role: 'paste' },
+      { label: '全选', role: 'selectAll' },
+    ] },
+    { label: '投影', submenu: [
+      { label: '打开投影窗口', click: () => openProjection('focus'), accelerator: 'CmdOrCtrl+Shift+P' },
+      { label: '选择显示器', submenu: screen.getAllDisplays().map((display, index) => ({
+        label: display.label || `显示器 ${index + 1}`,
+        click: () => {
+          const target = screen.getAllDisplays().find(({ id }) => id === display.id) ?? display;
+          openProjection('open', target);
+        },
+      })) },
+      { type: 'separator' },
+      view('preview', '预览当前页面'),
+      view('publish', '投影当前页面', 'CmdOrCtrl+Enter'),
+      view('freeze', '定格或恢复', 'CmdOrCtrl+Shift+F'),
+      view('blackout', '黑屏或恢复', 'CmdOrCtrl+Shift+B'),
+      view('clear-projection', '清除投影'),
+    ] },
+    ...(isMac ? [{ role: 'windowMenu' }] : []),
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function controllerHandle(channel, handle) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (event.sender !== controller?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+    return handle(...args);
+  });
+}
+
+controllerHandle('document:restore', async () => {
+  try { return await documents.restore(); } catch (error) { return { error: error.message }; }
+});
+controllerHandle('document:recover', async (snapshot, dirty) => {
+  await documents.saveRecovery(snapshot, dirty);
+  documentTitle(snapshot.meeting, dirty);
+});
+controllerHandle('document:save', async (snapshot, saveAs) => {
+  let path = documents.path;
+  if (saveAs || !path) {
+    const name = sanitizeFilename(snapshot.meeting.title);
+    ({ filePath: path } = await dialog.showSaveDialog(controller, {
+      title: '保存会议', defaultPath: documents.path ?? `${name}.clmeeting`, filters: [documentFilter],
+    }));
+    if (!path) return null;
+    if (!/\.clmeeting$/i.test(path)) path += '.clmeeting';
+  }
+  return documents.save(snapshot, path);
+});
+controllerHandle('document:open', async (path) => {
+  if (!path) {
+    const { filePaths } = await dialog.showOpenDialog(controller, {
+      title: '打开会议', filters: [documentFilter, { name: '本地版 JSON', extensions: ['json'] }],
+      properties: ['openFile'],
+    });
+    [path] = filePaths;
+  }
+  return path ? documents.open(path) : null;
+});
+controllerHandle('document:clear', () => { documents.path = null; });
+controllerHandle('document:confirm-replace', async () => {
+  const result = await dialog.showMessageBox(controller, {
+    type: 'question', title: title, message: '将当前会议的更改保存到文件？',
+    buttons: ['保存', '不保存', '取消'], defaultId: 0, cancelId: 2, noLink: true,
+  });
+  return ['save', 'discard', 'cancel'][result.response];
+});
+controllerHandle('document:put-attachment', (bytes) => documents.putAttachment(validateAttachmentBytes(bytes)));
+controllerHandle('document:read-attachment', (id) => documents.readAttachment(id));
+
+ipcMain.on('projection:open', (event, action) => {
+  if (event.sender === controller?.webContents && event.senderFrame === event.sender.mainFrame) openProjection(action);
+});
+ipcMain.on('projection:publish', (event, scene) => {
+  if (event.sender !== controller?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+  onAir = scene;
+  sendProjection();
+});
+ipcMain.on('projection:ready', (event) => {
+  if (event.sender !== projector?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+  projectorReady = true;
+  sendProjection();
+  notifyProjection();
+  event.sender.send('projection:fullscreen-state', projector.isFullScreen());
+});
+ipcMain.on('projection:fullscreen', (event) => {
+  if (event.sender === projector?.webContents && event.senderFrame === event.sender.mainFrame) {
+    projector.setFullScreen(!projector.isFullScreen());
+  }
+});
+ipcMain.on('controller:ready', (event) => {
+  if (event.sender !== controller?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+  loaded = true;
+  notifyProjection();
+  if (launchPath) dispatchOpen();
+  else if (pendingMenuAction) command(pendingMenuAction);
+  pendingMenuAction = null;
+});
+ipcMain.on('controller:close-ready', async (event, success) => {
+  if (event.sender !== controller?.webContents || event.senderFrame !== event.sender.mainFrame || !closing) return;
+  clearCloseTimer();
+  closing = false;
+  const win = controller;
+  if (!win || win.isDestroyed()) return;
+  if (!success) {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning', message: '无法保存恢复副本。', detail: '可返回主席台，将会议另存到其他位置。',
+      buttons: ['返回', '退出'], defaultId: 0, cancelId: 0,
+    });
+    if (win.isDestroyed()) return;
+    if (response === 0) {
+      quitting = false;
+      return;
+    }
+  }
+  canClose = true;
+  if (quitting) app.quit();
+  else win.close();
+});
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('open-file', (event, path) => {
+    event.preventDefault();
+    launchPath = path;
+    if (!controller && documents) createController();
+    dispatchOpen();
+  });
+  app.on('second-instance', (_event, argv) => {
+    launchPath = documentArgument(argv.slice(1));
+    if (!controller) createController();
+    controller.restore();
+    controller.focus();
+    dispatchOpen();
+  });
+  app.whenReady().then(() => {
+    documents = new Documents(join(app.getPath('userData'), 'local-edition'));
+    makeMenu();
+    screen.on('display-added', makeMenu);
+    screen.on('display-removed', makeMenu);
+    screen.on('display-metrics-changed', makeMenu);
+    createController();
+  });
+  app.on('activate', () => { if (!controller) createController(); });
+  app.on('before-quit', (event) => {
+    if (!controller || !loaded || canClose || controller.webContents.isCrashed()) return;
+    event.preventDefault();
+    quitting = true;
+    controller.close();
+  });
+  app.on('window-all-closed', () => { if (!isMac) app.quit(); });
+}

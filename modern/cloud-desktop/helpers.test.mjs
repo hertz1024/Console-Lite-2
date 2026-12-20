@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { isAllowedNavigation, isLauncherFrameUrl, MAX_RECORD_BYTES, validateRecordContents } from './helpers.mjs';
+
+test('validateRecordContents accepts Uint8Array slices and preserves exact byteOffset/byteLength', () => {
+  const backing = new Uint8Array([0xaa, 0x01, 0x02, 0x03, 0xbb]).buffer;
+  const slice = new Uint8Array(backing, 1, 3);
+  const result = validateRecordContents(slice);
+  assert.ok(Buffer.isBuffer(result));
+  assert.deepEqual([...result], [0x01, 0x02, 0x03]);
+});
+
+test('validateRecordContents accepts exact 64 MiB boundary', () => {
+  const exact = new Uint8Array(MAX_RECORD_BYTES);
+  exact[0] = 0x7b;
+  exact[MAX_RECORD_BYTES - 1] = 0x7d;
+  const result = validateRecordContents(exact);
+  assert.equal(result.byteLength, MAX_RECORD_BYTES);
+  assert.equal(result[0], 0x7b);
+  assert.equal(result[MAX_RECORD_BYTES - 1], 0x7d);
+});
+
+test('validateRecordContents rejects DataView, other TypedArrays, empty and oversized buffers', () => {
+  const backing = new Uint8Array([0x01, 0x02, 0x03, 0x04]).buffer;
+  assert.throws(() => validateRecordContents(new DataView(backing, 1, 2)), /Invalid record file/);
+  assert.throws(() => validateRecordContents(new Uint16Array([0x0102, 0x0304])), /Invalid record file/);
+  assert.throws(() => validateRecordContents(new Int32Array([1, 2])), /Invalid record file/);
+  assert.throws(() => validateRecordContents(backing), /Invalid record file/);
+  assert.throws(() => validateRecordContents(new Uint8Array(0)), /Invalid record file/);
+  assert.throws(() => validateRecordContents(new Uint8Array(MAX_RECORD_BYTES + 1)), /Invalid record file/);
+  assert.throws(() => validateRecordContents('text'), /Invalid record file/);
+  assert.throws(() => validateRecordContents(null), /Invalid record file/);
+});
+
+test('isAllowedNavigation allows same-origin URLs and rejects cross-origin or malformed URLs', () => {
+  const origin = 'https://console.example.org';
+  assert.equal(isAllowedNavigation('https://console.example.org/', origin), true);
+  assert.equal(isAllowedNavigation('https://console.example.org/api/meetings/123', origin), true);
+  assert.equal(isAllowedNavigation('https://evil.example.org/', origin), false);
+  assert.equal(isAllowedNavigation('http://console.example.org/', origin), false);
+  assert.equal(isAllowedNavigation('https://console.example.org:8443/', origin), false);
+  assert.equal(isAllowedNavigation('not-a-valid-url', origin), false);
+  assert.equal(isAllowedNavigation('javascript:alert(1)', origin), false);
+  assert.equal(isAllowedNavigation('', origin), false);
+  assert.equal(isAllowedNavigation(null, origin), false);
+  assert.equal(isAllowedNavigation('https://console.example.org/', ''), false);
+  assert.equal(isAllowedNavigation('https://console.example.org/', undefined), false);
+});
+
+test('isLauncherFrameUrl matches launcher file URL across Windows drive-letter casing and rejects query/hash/other paths/protocols', () => {
+  const winLauncher = 'e:\\Console\\Console-Lite\\modern\\cloud-desktop\\launcher.html';
+  assert.equal(isLauncherFrameUrl('file:///E:/Console/Console-Lite/modern/cloud-desktop/launcher.html', winLauncher, 'win32'), true);
+  assert.equal(isLauncherFrameUrl('file:///e:/console/console-lite/modern/cloud-desktop/launcher.html', winLauncher, 'win32'), true);
+  assert.equal(isLauncherFrameUrl('file:///E:/Console/Console-Lite/modern/cloud-desktop/launcher.html?foo=1', winLauncher, 'win32'), false);
+  assert.equal(isLauncherFrameUrl('file:///E:/Console/Console-Lite/modern/cloud-desktop/launcher.html#hash', winLauncher, 'win32'), false);
+  assert.equal(isLauncherFrameUrl('file:///E:/Console/Console-Lite/modern/cloud-desktop/other.html', winLauncher, 'win32'), false);
+  assert.equal(isLauncherFrameUrl('https://console.example.org/launcher.html', winLauncher, 'win32'), false);
+  assert.equal(isLauncherFrameUrl('not-a-url', winLauncher, 'win32'), false);
+
+  const posixLauncher = '/Applications/Console Lite Cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html';
+  assert.equal(
+    isLauncherFrameUrl('file:///Applications/Console%20Lite%20Cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
+    true,
+  );
+  assert.equal(
+    isLauncherFrameUrl('file:///Applications/console%20lite%20cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
+    false,
+  );
+});

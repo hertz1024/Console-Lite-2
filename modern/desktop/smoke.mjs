@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomFillSync } from 'node:crypto';
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { _electron } from 'playwright';
+import { testPdf } from '../local/test-pdf.mjs';
+import { checkNativeResize } from '../common/layout-smoke.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const packaged = process.env.CONSOLE_LITE_DESKTOP_EXECUTABLE;
+const executablePath = packaged || createRequire(import.meta.url)('electron');
+const temp = await realpath(tmpdir());
+const testRoot = await mkdtemp(join(temp, 'console-lite-desktop-test-'));
+assert.equal(dirname(await realpath(testRoot)), temp);
+const archive = join(testRoot, '示例委员会.clmeeting');
+const badFile = join(testRoot, '未完成.clmeeting');
+const profile = join(testRoot, 'profile');
+const fresh = join(testRoot, 'fresh');
+const evidence = process.env.CONSOLE_LITE_QA_DIR;
+const messages = [];
+const requests = [];
+let application;
+
+async function launch(userData) {
+  await mkdir(userData, { recursive: true });
+  application = await _electron.launch({
+    executablePath, args: [...(packaged ? [] : [here]), `--user-data-dir=${userData}`], timeout: 40_000,
+  });
+  const context = application.context();
+  context.on('request', (request) => {
+    if (/^(https?|wss?):/.test(request.url())) requests.push(request.url());
+  });
+  const observe = (page) => {
+    page.on('pageerror', (error) => messages.push(error.message));
+    page.on('console', (message) => {
+      if (['warning', 'error'].includes(message.type())) messages.push(message.text());
+    });
+  };
+  context.on('page', observe);
+  const page = await application.firstWindow();
+  if (context.pages().includes(page)) observe(page);
+  page.setDefaultTimeout(12_000);
+  await page.locator('.view').waitFor();
+  assert.equal(await page.evaluate(() => typeof window.require), 'undefined');
+  const actual = await application.evaluate(({ app }) => app.getPath('userData'));
+  assert.equal(await realpath(actual), await realpath(userData));
+  return page;
+}
+
+function menu(id) {
+  return application.evaluate(({ Menu, BrowserWindow }, id) => {
+    const item = Menu.getApplicationMenu().getMenuItemById(id);
+    item.click(item, BrowserWindow.getFocusedWindow());
+  }, `document-${id}`);
+}
+
+async function chooseFile(action, path) {
+  // Exercise the normal menu and persistence handlers with a known OS dialog result.
+  await application.evaluate(({ dialog }, { action, path }) => {
+    if (action === 'open') dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
+    else dialog.showSaveDialog = async () => ({ canceled: false, filePath: path });
+  }, { action, path });
+  await menu(action);
+}
+
+async function shutdown() {
+  await application.close();
+  application = null;
+}
+
+async function capture(page, name) {
+  if (!evidence) return;
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: join(evidence, name), scale: 'css' });
+}
+
+async function presentationFiles() {
+  const pdf = join(testRoot, '会议议程.pdf');
+  await writeFile(pdf, testPdf());
+  const files = [pdf];
+  const width = 2048;
+  const headerSize = 54;
+  const image = Buffer.alloc(headerSize + width * width * 4);
+  image.write('BM');
+  image.writeUInt32LE(image.length, 2);
+  image.writeUInt32LE(headerSize, 10);
+  image.writeUInt32LE(40, 14);
+  image.writeInt32LE(width, 18);
+  image.writeInt32LE(width, 22);
+  image.writeUInt16LE(1, 26);
+  image.writeUInt16LE(32, 28);
+  image.writeUInt32LE(image.length - headerSize, 34);
+  for (let index = 1; index <= 4; index += 1) {
+    const path = join(testRoot, `会场图表 ${index}.bmp`);
+    randomFillSync(image, headerSize);
+    await writeFile(path, image);
+    files.push(path);
+  }
+  return files;
+}
+
+function mode(page, name) {
+  return page.getByRole('navigation', { name: '会议控制' }).getByRole('button', { name, exact: true }).click();
+}
+
+async function publish(page) {
+  const [, stage] = await Promise.all([
+    page.getByRole('button', { name: '投影当前页面' }).click(),
+    application.waitForEvent('window'),
+  ]);
+  stage.setDefaultTimeout(12_000);
+  return stage;
+}
+
+try {
+  await writeFile(badFile, '{}');
+  if (evidence) await mkdir(evidence, { recursive: true });
+  let page = await launch(profile);
+  await menu('new');
+  await page.getByLabel('会议名称').fill('示例委员会');
+  await page.getByLabel('副标题').fill('第一次会议');
+  await page.getByRole('button', { name: '完成' }).click();
+  await page.getByRole('heading', { name: '示例委员会' }).waitFor();
+  await checkNativeResize(application, page, '#editor-label');
+  await capture(page, 'desktop-home.png');
+
+  await mode(page, '席位');
+  for (const name of ['法国', '巴西', '墨西哥']) {
+    await page.getByLabel('添加席位', { exact: true }).fill(name);
+    await page.getByRole('button', { name: '添加', exact: true }).click();
+    await page.getByRole('button', { name: `${name} 点名` }).click();
+  }
+  assert.equal(await page.locator('#quorum .counter').textContent(), '3/3');
+  await mode(page, '发言名单');
+  for (const name of ['法国', '巴西', '墨西哥']) {
+    await page.getByLabel('添加发言席位').fill(name);
+    await page.getByRole('button', { name: '添加', exact: true }).click();
+  }
+  await page.getByRole('button', { name: '下一位并计时' }).click();
+  await page.getByRole('button', { name: '暂停发言计时' }).click();
+  assert.equal(await page.locator('#speaker-list .bold strong').textContent(), '法国');
+  await capture(page, 'desktop-speakers.png');
+
+  await mode(page, '投票');
+  await page.getByRole('button', { name: '新建表决', exact: true }).click();
+  await page.getByRole('textbox', { name: '表决议题' }).fill('议程表决');
+  await page.getByRole('button', { name: '创建表决', exact: true }).click();
+  await page.getByRole('button', { name: '开始第 1 轮', exact: true }).click();
+  await page.getByRole('button', { name: '逐席计票' }).click();
+  await capture(page, 'desktop-roll-call.png');
+  await page.keyboard.press('1');
+  await page.keyboard.press('2');
+  await page.keyboard.press('3');
+  await page.getByText('出席席位已全部计票。').waitFor();
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: '封票', exact: true }).click();
+  await page.locator('#vote-round-state').getByText('已封票 · 未通过', { exact: true }).waitFor();
+  await capture(page, 'desktop-sealed-vote.png');
+  await page.getByRole('button', { name: '重新表决', exact: true }).click();
+  assert.equal(await page.getByLabel('法国 的投票').inputValue(), 'pending');
+  await page.getByLabel('法国 的投票').selectOption('no');
+
+  await page.getByRole('button', { name: '新建表决', exact: true }).click();
+  await page.getByRole('textbox', { name: '表决议题' }).fill('决议草案');
+  await page.getByRole('button', { name: '创建表决', exact: true }).click();
+  await page.getByRole('list', { name: '表决议题' }).getByRole('button', { name: '议程表决', exact: true }).click();
+
+  await mode(page, '计时器');
+  const stage = await publish(page);
+  await stage.locator('#projection .stage-time').getByText('01:30', { exact: true }).waitFor();
+  assert.equal(await stage.evaluate(() => document.querySelector('#projection').offsetWidth), await stage.evaluate(() => innerWidth));
+  await capture(stage, 'desktop-timer.png');
+  await stage.getByRole('button', { name: '全屏' }).click();
+  await stage.locator('#projector-controls').waitFor({ state: 'hidden' });
+  await stage.keyboard.press('F11');
+  await stage.locator('#projector-controls').waitFor();
+
+  await mode(page, '文件');
+  await page.locator('#stage-files').setInputFiles(await presentationFiles());
+  await page.getByText('第 1 / 2 页', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '投影当前页面' }).click();
+  await stage.getByRole('img', { name: '会议议程.pdf 第 1 页' }).waitFor();
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  await stage.getByRole('img', { name: '会议议程.pdf 第 2 页' }).waitFor();
+  await capture(stage, 'desktop-pdf.png');
+  await chooseFile('save', archive);
+  const saving = page.locator('#document-progress').getByText('正在保存会议…', { exact: true });
+  await saving.waitFor();
+  await capture(page, 'desktop-saving-meeting.png');
+  await page.getByRole('button', { name: '上一页', exact: true }).click();
+  await stage.getByRole('img', { name: '会议议程.pdf 第 1 页' }).waitFor();
+  assert.equal(await saving.isVisible(), true, 'PDF page changes reach the projection during the save.');
+
+  await mode(page, '首页');
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByLabel('副标题').fill('保存期间的现场笔记');
+  await page.getByRole('button', { name: '完成' }).click();
+  await page.getByText('已保存 示例委员会.clmeeting。还有更改待保存。', { exact: true }).waitFor();
+  await capture(page, 'desktop-save-later-edits.png');
+  assert.ok((await stat(archive)).size >= 64 * 1024 * 1024);
+  await shutdown();
+  page = await launch(profile);
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  assert.equal(await page.getByLabel('副标题').inputValue(), '保存期间的现场笔记');
+  await page.getByRole('button', { name: '完成' }).click();
+  await shutdown();
+
+  page = await launch(fresh);
+  await chooseFile('open', archive);
+  await page.getByText('已打开 示例委员会.clmeeting', { exact: true }).waitFor();
+  await page.getByText('第 2 / 2 页', { exact: true }).waitFor();
+  assert.equal(await page.locator('#stage-file-list li').count(), 5);
+  const reopenedStage = await publish(page);
+  await reopenedStage.getByRole('img', { name: '会议议程.pdf 第 2 页' }).waitFor();
+  assert.equal(await page.locator('#quorum .counter').textContent(), '3/3');
+  await mode(page, '首页');
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  assert.equal(await page.getByLabel('副标题').inputValue(), '第一次会议');
+  await page.getByRole('button', { name: '完成' }).click();
+  await mode(page, '投票');
+  assert.equal(await page.getByLabel('法国 的投票').inputValue(), 'no');
+  await page.getByLabel('轮次', { exact: true }).selectOption('1');
+  assert.equal(await page.getByLabel('法国 的投票').count(), 0);
+  const records = page.getByRole('list', { name: '逐席结果' }).getByRole('listitem');
+  assert.deepEqual(await records.evaluateAll((rows) => rows.map(row => row.dataset.status)), ['yes', 'no', 'abstain']);
+  await capture(page, 'desktop-vote-history.png');
+  await page.getByRole('button', { name: '投影当前页面' }).click();
+  await reopenedStage.getByText('第 1 轮 · 已封票 · 未通过').waitFor();
+  await capture(reopenedStage, 'desktop-sealed-projection.png');
+  await chooseFile('open', badFile);
+  await page.getByText('请选择由 Console Lite 本地版导出的会议文件', { exact: true }).waitFor();
+  assert.equal(await page.locator('#vote-name').textContent(), '议程表决');
+  assert.deepEqual(requests, []);
+  assert.deepEqual(messages, []);
+  if (packaged) {
+    await shutdown();
+    const fuseProfile = join(testRoot, 'fuse-probe');
+    await mkdir(fuseProfile, { recursive: true });
+    await new Promise((resolveProbe, rejectProbe) => {
+      const child = spawn(packaged, [
+        `--user-data-dir=${fuseProfile}`,
+        '-e',
+        'process.stdout.write("RUN_AS_NODE_ACTIVE"); process.exit(42);',
+      ], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let settled = false;
+      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+      const timer = setTimeout(() => {
+        if (!settled) child.kill();
+      }, 1500);
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          rejectProbe(error);
+        }
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        try {
+          assert.equal(stdout.includes('RUN_AS_NODE_ACTIVE'), false, 'ELECTRON_RUN_AS_NODE must be disabled by Electron fuses.');
+          assert.notEqual(code, 42, 'Packaged executable must not run arbitrary Node scripts.');
+          resolveProbe();
+        } catch (error) {
+          rejectProbe(error);
+        }
+      });
+    });
+  }
+  console.log('Desktop smoke passed (64 MiB save, live PDF, recovery of edits during save, fullscreen and ballots).');
+} finally {
+  if (application) await shutdown();
+  await rm(testRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
+}
