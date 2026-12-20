@@ -64,11 +64,29 @@ function noticesAndPdfBuildPlugin(): Plugin {
     name: 'console-lite-notices',
     apply: 'build',
     async generateBundle() {
-      const [license, ofl, projectLicense, pdfLicense] = await Promise.all([
+      const pkgRoot = (specifier: string) => {
+        try {
+          return resolve(fileURLToPath(new URL('./', pathToFileURL(require.resolve(`${specifier}/package.json`)))));
+        } catch {
+          return resolve(fileURLToPath(new URL(`./node_modules/${specifier}`, import.meta.url)));
+        }
+      };
+      const [
+        license, ofl, projectLicense, pdfLicense, vueLicense, pinyinLicense, markdownLicense,
+        entitiesLicense, linkifyLicense, mdurlLicense, punycodeLicense, ucMicroLicense,
+      ] = await Promise.all([
         readFile(new URL('../fonts/LICENSE_APACHE.txt', import.meta.url), 'utf8'),
         readFile(new URL('../fonts/LICENSE_OFL.txt', import.meta.url), 'utf8'),
         readFile(new URL('../LICENSE', import.meta.url), 'utf8'),
         readFile(join(pdfRootPath, 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('vue'), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('pinyin-pro'), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('markdown-it'), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('entities'), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('linkify-it'), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('mdurl'), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('punycode.js'), 'LICENSE-MIT.txt'), 'utf8'),
+        readFile(join(pkgRoot('uc.micro'), 'LICENSE.txt'), 'utf8'),
       ]);
 
       const extraPdfLicenses: string[] = [];
@@ -97,6 +115,14 @@ function noticesAndPdfBuildPlugin(): Plugin {
           `Roboto and Material Icons by Google, under the Apache License 2.0.\n\n${license}`,
           `Noto Sans CJK under the SIL Open Font License 1.1.\n\n${ofl}`,
           `PDF.js (pdfjs-dist) by Mozilla, under the Apache License 2.0.\n\n${pdfLicense}`,
+          `Vue.js under the MIT License.\n\n${vueLicense}`,
+          `pinyin-pro under the MIT License.\n\n${pinyinLicense}`,
+          `markdown-it under the MIT License.\n\n${markdownLicense}`,
+          `entities under the BSD-2-Clause License.\n\n${entitiesLicense}`,
+          `linkify-it under the MIT License.\n\n${linkifyLicense}`,
+          `mdurl under the MIT License.\n\n${mdurlLicense}`,
+          `punycode.js under the MIT License.\n\n${punycodeLicense}`,
+          `uc.micro under the MIT License.\n\n${ucMicroLicense}`,
           ...extraPdfLicenses,
         ].join('\n\n'),
       });

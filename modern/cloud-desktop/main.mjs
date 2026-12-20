@@ -224,14 +224,47 @@ ipcMain.handle('cloud:save-record', async (event, path, name, contents) => {
     throw new Error('Invalid record request');
   }
   const meeting = new URLSearchParams(page.hash.slice(1)).get('meeting');
-  const match = path.match(/^\/api\/meetings\/([a-f\d-]{36})\/(?:record\/(?:meeting\.html|ballots\.csv|backup\.json)|votes\/[a-f\d-]{36}\/rounds\/[1-9]\d*\/ballots\.csv)$/);
-  const ext = path.slice(path.lastIndexOf('.'));
-  if (page.origin !== origin || !match || match[1] !== meeting || typeof name !== 'string'
-      || !/^console-lite-[a-z\d-]+\.(?:csv|html|json)$/i.test(name) || !name.toLowerCase().endsWith(ext.toLowerCase())) {
+  const recordMatch = path.match(/^\/api\/meetings\/([a-f\d-]{36})\/(?:record\/(?:meeting\.html|ballots\.csv|backup\.json)|votes\/[a-f\d-]{36}\/rounds\/[1-9]\d*\/ballots\.csv)$/);
+  const fileMatch = path.match(/^\/api\/meetings\/([a-f\d-]{36})\/files\/[a-f\d-]{36}\/content\?download=1$/);
+  if (page.origin !== origin || (!recordMatch && !fileMatch) || (recordMatch?.[1] ?? fileMatch?.[1]) !== meeting || typeof name !== 'string') {
     throw new Error('Invalid record file');
   }
+  let safeName = name;
+  let filters;
+  if (recordMatch) {
+    const ext = path.slice(path.lastIndexOf('.'));
+    if (!/^console-lite-[a-z\d-]+\.(?:csv|html|json)$/i.test(name) || !name.toLowerCase().endsWith(ext.toLowerCase())) {
+      throw new Error('Invalid record file');
+    }
+  } else {
+    const cleaned = (typeof name.toWellFormed === 'function' ? name.toWellFormed() : name)
+      .replace(/[\u0000-\u001F\u007F\uD800-\uDFFF\\/:*?"<>|]/g, '-')
+      .trim();
+    const extMatch = cleaned.match(/(\.(?:pdf|png|jpe?g|gif|webp|md|markdown))$/i);
+    if (!extMatch) {
+      throw new Error('Invalid record file');
+    }
+    const ext = extMatch[1];
+    let stem = cleaned.slice(0, cleaned.length - ext.length)
+      .replace(/^[.\s]+/, '')
+      .replace(/[.\s]+$/, '');
+    const stemPoints = Array.from(stem);
+    const maxStem = Math.max(1, 120 - ext.length);
+    stem = (stemPoints.length > maxStem ? stemPoints.slice(0, maxStem).join('') : stem).trim().replace(/[.\s]+$/, '');
+    if (!stem) stem = 'meeting-file';
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(stem)) {
+      stem = `_${stem}`;
+    }
+    safeName = `${stem}${ext}`;
+    const extNoDot = ext.slice(1).toLowerCase();
+    filters = [{ name: `${extNoDot.toUpperCase()} 文件`, extensions: [extNoDot] }];
+  }
   const buffer = validateRecordContents(contents);
-  const selection = await dialog.showSaveDialog(win, { title: '保存会议记录', defaultPath: name });
+  const selection = await dialog.showSaveDialog(win, {
+    title: recordMatch ? '保存会议记录' : '保存会议资料',
+    defaultPath: safeName,
+    ...(filters ? { filters } : {}),
+  });
   if (!selection.canceled && selection.filePath) await writeFile(selection.filePath, buffer);
 });
 

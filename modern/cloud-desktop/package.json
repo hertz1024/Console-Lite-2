@@ -1,7 +1,7 @@
 {
   "name": "console-lite-cloud",
   "productName": "Console Lite Cloud",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "main": "main.mjs"

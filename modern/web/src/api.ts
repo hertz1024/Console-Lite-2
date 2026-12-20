@@ -3,7 +3,7 @@ import type { CommandRequest as ServerCommandRequest, InvitationDetails, Role, S
 export type {
   Attendance, AttendanceStatus, BatchInviteRequest, ControlSnapshot, InvitationDetails, InvitationRequest,
   MeetingFile, MeetingFileKind, PublishedFile, Role, Seat, Snapshot,
-  SpeakerList, SpeechClock, SpeechTimers, Timer, VoterSnapshot,
+  SpeakerList, SpeechClock, SpeechTimers, StandaloneTimer, Timer, VoterSnapshot,
 } from '../../server/model.js'
 export type { Ballot, SeatBallot, VoteFrame, VoteMethod, VoteRoundSummary, VoteSummary } from '../../server/votes.js'
 

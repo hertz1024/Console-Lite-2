@@ -6,6 +6,7 @@ import {
   type Ballot, type InvitationDetails, type InvitationRequest, type MeetingAccess, type OwnerAccess, type Role, type Snapshot,
 } from './api'
 import TimerFace from './TimerFace.vue'
+import TimersView from './TimersView.vue'
 import AttendanceStrip from './AttendanceStrip.vue'
 import ProjectedContent from './ProjectedContent.vue'
 import RecordDownload from './RecordDownload.vue'
@@ -41,8 +42,23 @@ if (inviteToken.value) history.replaceState(null, '', location.pathname)
 const snapshot = shallowRef<Snapshot | null>(null)
 const connected = ref(false)
 const revokedProjector = ref(false)
-const mode = ref<'create' | 'recover'>('create')
+const mode = ref<'create' | 'recover' | 'import'>('create')
 const title = ref('')
+type LegacyConferenceSummary = {
+  id: string
+  name: string
+  seatCount: number
+  timerCount: number
+  speakerListCount: number
+  voteCount: number
+  fileCount: number
+  warnings: string[]
+}
+const legacyFile = shallowRef<File | null>(null)
+const legacyConferences = shallowRef<LegacyConferenceSummary[]>([])
+const selectedLegacyId = ref('')
+const legacyBusy = ref(false)
+const legacyPicker = ref<HTMLInputElement | null>(null)
 const recoveryId = ref(meetingId.value)
 const recoveryInput = ref('')
 const recoveryKey = ref('')
@@ -65,9 +81,6 @@ const pendingCommand = shallowRef<CommandRequest | null>(null)
 const message = ref('')
 const problem = ref('')
 
-const timerLabel = ref('')
-const minutes = ref(1)
-const seconds = ref(0)
 const clock = ref(performance.now())
 let serverAtSample = Date.now()
 let sampledAt = clock.value
@@ -96,24 +109,26 @@ const activeSpeakerLists = computed(() => (control.value?.speakerLists ?? []).fi
   item.id === publishedSpeakerList.value?.id
   || speechState(item.speech, serverNow.value).running
   || item.currentIndex < item.entries.length))
+const LEGACY_TIMER_ID = '00000000-0000-4000-8000-000000000002'
+const MAX_LEGACY_ARCHIVE_BYTES = 100 * 1024 * 1024
+const LEGACY_IMPORT_TIMEOUT_MS = 60_000
+let legacyController: AbortController | null = null
+
+const activeTimers = computed(() => (control.value?.timers ?? []).filter(item => {
+  if (typeof item.deadlineMs === 'number' && item.deadlineMs > serverNow.value) return true
+  if (!published.value) return false
+  if (published.value.id) return published.value.id === item.id
+  return item.id === LEGACY_TIMER_ID
+    && published.value.label === item.label
+    && published.value.durationMs === item.durationMs
+}))
+const selectedLegacyConference = computed(() =>
+  legacyConferences.value.find(item => item.id === selectedLegacyId.value) ?? null)
 const visibleSections = computed(() => sections.filter(section => isOwner.value || section.id !== 'devices'))
 const canSend = computed(() => connected.value && !commandBusy.value && !pendingCommand.value)
 const canCommand = computed(() => canSend.value && !archivedAt.value)
 const canAdmin = computed(() => connected.value && !adminBusy.value && isOwner.value)
 const canInvite = computed(() => canAdmin.value && !archivedAt.value)
-const durationMs = computed(() => (Number(minutes.value) * 60 + Number(seconds.value)) * 1000)
-const draftRunning = computed(() => {
-  const deadline = control.value?.draft.deadlineMs
-  return typeof deadline === 'number' && deadline > serverNow.value
-})
-const draftFinished = computed(() => {
-  const draft = control.value?.draft
-  return draft ? (draft.deadlineMs === null ? draft.remainingMs === 0 : !draftRunning.value) : false
-})
-const draftCanResume = computed(() => {
-  const draft = control.value?.draft
-  return draft && draft.deadlineMs === null && draft.remainingMs < draft.durationMs && !draftFinished.value
-})
 function formatInviteUrl(token: string) {
   const url = new URL(location.pathname, location.origin)
   url.hash = new URLSearchParams({ invite: token }).toString()
@@ -174,17 +189,23 @@ function report(error: unknown, fallback: string) {
     FILE_NOT_PUBLISHED: '此资料当前未在投影。',
     FILE_PAGE_OUT_OF_RANGE: '页码超出此文件范围。',
     FILE_LIMIT: '会议资料数量或总容量已达到上限。',
-    FILE_TOO_LARGE: '单个资料文件不能超过 20 MB。',
-    INVALID_FILE_TYPE: '仅支持有效的 PDF 或 PNG／JPEG／GIF／WebP 图片。',
+    FILE_TOO_LARGE: '单个资料文件超过允许上限。',
+    ARCHIVE_TOO_LARGE: '旧版归档文件不能超过 100 MB。',
+    PAYLOAD_TOO_LARGE: '请求体积超出允许上限。',
+    FILE_KIND_MISMATCH: '原地替换资料时必须上传相同类型的文件。',
+    INVALID_FILE_TYPE: '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。',
+    TIMER_NOT_FOUND: '未找到此计时器。',
+    TIMER_LIMIT: '计时器数量已达到上限。',
+    TIMER_LAST_ONE: '至少需要保留一个计时器。',
+    TIMER_RUNNING: '计时器正在运行，请先暂停再修改。',
+    TIMER_PUBLISHED: '此计时器正在投影，请先切换或清空投影后再删除。',
+    LEGACY_ARCHIVE_INVALID: '无法解析旧版归档，请选择旧版 Console Lite 导出的 .tar 文件。',
+    LEGACY_ARCHIVE_EMPTY: '此归档中未找到旧版委员会数据。',
+    LEGACY_CONFERENCE_NOT_FOUND: '归档中未找到选定的委员会。',
+    IMPORT_BUSY: '当前正在处理其他旧版归档导入，请稍后重试。',
     RATE_LIMITED: '操作过于频繁，请稍后再试。',
   }
   problem.value = error instanceof ApiError && error.code ? explanations[error.code] ?? fallback : fallback
-}
-
-function fillTimerForm(value: NonNullable<typeof control.value>['draft']) {
-  timerLabel.value = value.label === 'Timer' ? '计时器' : value.label
-  minutes.value = Math.floor(value.durationMs / 60000)
-  seconds.value = Math.floor(value.durationMs / 1000) % 60
 }
 
 function applySnapshot(incoming: Snapshot) {
@@ -203,11 +224,6 @@ function applySnapshot(incoming: Snapshot) {
       activeSection.value = 'home'
     }
   }
-  if (incoming.role === 'owner' || incoming.role === 'editor') {
-    const draft = control.value?.draft
-    if (!draft || !sameGrant || (timerLabel.value === (draft.label === 'Timer' ? '计时器' : draft.label)
-      && durationMs.value === draft.durationMs)) fillTimerForm(incoming.draft)
-  }
   serverAtSample = incoming.serverNow
   sampledAt = performance.now()
   clock.value = sampledAt
@@ -223,6 +239,9 @@ function stopStream() {
 
 function returnHome() {
   stopStream()
+  legacyController?.abort()
+  legacyController = null
+  legacyBusy.value = false
   meetingId.value = ''
   inviteToken.value = ''
   inviteAttempt = ''
@@ -248,6 +267,9 @@ function returnHome() {
   activeSpeakerListId.value = ''
   activeFileId.value = ''
   revokedProjector.value = false
+  legacyFile.value = null
+  legacyConferences.value = []
+  selectedLegacyId.value = ''
   mode.value = 'create'
   history.replaceState(null, '', location.pathname)
   resetNotice()
@@ -363,13 +385,126 @@ async function openMeeting(operation: 'create' | 'recover' | 'join') {
   }
 }
 
-async function configureTimer() {
-  if (!timerLabel.value.trim() || !Number.isInteger(durationMs.value) || durationMs.value < 1000
-    || durationMs.value > 86400000) {
-    problem.value = '请填写计时名称，时长须为 1 秒至 24 小时。'
+function switchEntryMode(nextMode: 'create' | 'recover' | 'import') {
+  if (accessBusy.value || legacyBusy.value) return
+  legacyController?.abort()
+  legacyController = null
+  mode.value = nextMode
+  resetNotice()
+}
+
+async function handleLegacyArchiveSelect(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const selected = input.files?.[0]
+  input.value = ''
+  if (!selected || legacyBusy.value || accessBusy.value) return
+  resetNotice()
+  legacyFile.value = null
+  legacyConferences.value = []
+  selectedLegacyId.value = ''
+  if (selected.size > MAX_LEGACY_ARCHIVE_BYTES) {
+    problem.value = '旧版归档文件不能超过 100 MB。'
     return
   }
-  await sendCommand({ type: 'timer.configure', label: timerLabel.value.trim(), durationMs: durationMs.value })
+  legacyBusy.value = true
+  legacyController?.abort()
+  const controller = new AbortController()
+  legacyController = controller
+  try {
+    const signal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([controller.signal, AbortSignal.timeout(LEGACY_IMPORT_TIMEOUT_MS)])
+      : controller.signal
+    const response = await fetch('/api/meetings/import-legacy?inspect=1', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal,
+      headers: { 'Content-Type': 'application/x-tar' },
+      body: await selected.arrayBuffer(),
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null)
+      throw new ApiError(response.status, payload?.error?.code)
+    }
+    const result = await response.json() as { conferences: LegacyConferenceSummary[] }
+    if (legacyController !== controller || snapshot.value || mode.value !== 'import') return
+    legacyFile.value = selected
+    legacyConferences.value = result.conferences
+    selectedLegacyId.value = result.conferences[0]?.id ?? ''
+  } catch (error) {
+    if (legacyController === controller && !snapshot.value && mode.value === 'import') {
+      if (error instanceof DOMException && error.name === 'TimeoutError') {
+        problem.value = '解析旧版归档超时，请确认文件大小与网络连接后重试。'
+      } else if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        report(error, '无法读取旧版 TAR 归档，请检查文件是否完整。')
+      }
+    }
+  } finally {
+    if (legacyController === controller) {
+      legacyController = null
+      legacyBusy.value = false
+    }
+  }
+}
+
+async function confirmLegacyImport() {
+  const file = legacyFile.value
+  if (!file || !selectedLegacyId.value || accessBusy.value || legacyBusy.value) return
+  if (file.size > MAX_LEGACY_ARCHIVE_BYTES) {
+    problem.value = '旧版归档文件不能超过 100 MB。'
+    return
+  }
+  resetNotice()
+  accessBusy.value = true
+  legacyController?.abort()
+  const controller = new AbortController()
+  legacyController = controller
+  try {
+    const signal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([controller.signal, AbortSignal.timeout(LEGACY_IMPORT_TIMEOUT_MS)])
+      : controller.signal
+    const query = new URLSearchParams({ conferenceId: selectedLegacyId.value })
+    const response = await fetch(`/api/meetings/import-legacy?${query}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal,
+      headers: { 'Content-Type': 'application/x-tar' },
+      body: await file.arrayBuffer(),
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null)
+      throw new ApiError(response.status, payload?.error?.code)
+    }
+    const imported = await response.json() as OwnerAccess & { warnings?: string[] }
+    if (legacyController !== controller) return
+    meetingId.value = imported.meetingId
+    applySnapshot(imported.snapshot)
+    recoveryKey.value = imported.recoveryKey
+    legacyFile.value = null
+    legacyConferences.value = []
+    selectedLegacyId.value = ''
+    history.replaceState(null, '', `#${new URLSearchParams({ meeting: imported.meetingId })}`)
+    connect(imported.meetingId)
+    if (imported.warnings?.length) {
+      message.value = `已导入旧版委员会（${imported.warnings.length} 条提示：${imported.warnings.join('；')}）。`
+    } else {
+      message.value = '已从旧版归档导入委员会。'
+    }
+  } catch (error) {
+    if (legacyController === controller && !snapshot.value && mode.value === 'import') {
+      if (error instanceof DOMException && error.name === 'TimeoutError') {
+        problem.value = '导入超时，请检查网络连接后重试。'
+      } else if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        report(error, '导入旧版委员会失败，请稍后重试。')
+      }
+    }
+  } finally {
+    if (legacyController === controller) {
+      legacyController = null
+      accessBusy.value = false
+    }
+  }
 }
 
 async function sendCommand(command?: Command, commandId?: string): Promise<ControlSnapshot | null> {
@@ -405,7 +540,6 @@ async function sendCommand(command?: Command, commandId?: string): Promise<Contr
     if ((control.value ?? voter.value)?.grantId !== active.grantId) return null
     applySnapshot(confirmed)
     pendingCommand.value = null
-    if (envelope.command.type === 'timer.configure' && control.value) fillTimerForm(control.value.draft)
     if (envelope.command.type === 'seats.replace') message.value = '席位名单已保存。'
     if (envelope.command.type === 'seats.rename') message.value = '席位名称已更新，已加入终端保持有效。'
     if (envelope.command.type === 'projection.publish' || envelope.command.type === 'projection.publish-vote'
@@ -693,6 +827,8 @@ watch(() => control.value?.speakerLists, lists => {
 
 onUnmounted(() => {
   stopStream()
+  legacyController?.abort()
+  legacyController = null
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
   window.clearInterval(clockInterval)
@@ -776,9 +912,11 @@ onUnmounted(() => {
         </section>
         <section>
           <h2><button class="summary-heading" @click="activeSection = 'timer'">活跃计时器</button></h2>
-          <button v-if="draftRunning" class="legacy-row summary-row legacy-row--active" @click="activeSection = 'timer'">
-            <TimerFace :timer="control.draft" :now="serverNow" />
-          </button>
+          <template v-if="activeTimers.length">
+            <button v-for="timer in activeTimers" :key="timer.id" class="legacy-row summary-row legacy-row--active" @click="activeSection = 'timer'">
+              <TimerFace :timer="timer" :now="serverNow" />
+            </button>
+          </template>
           <p v-else class="hint">无活跃计时器</p>
         </section>
         <section>
@@ -794,39 +932,8 @@ onUnmounted(() => {
         </section>
       </div>
 
-      <section v-else-if="activeSection === 'timer'" class="view-section" aria-labelledby="timer-title">
-        <h2 id="timer-title">计时器</h2>
-        <div class="legacy-row timer-row" :class="{ 'legacy-row--active': draftRunning, 'draft-face--offline': !connected }">
-          <TimerFace :timer="control.draft" :now="serverNow" />
-          <div class="actions timer-actions" aria-label="计时操作">
-            <button v-if="draftCanResume" class="button" :disabled="!canCommand" @click="sendCommand({ type: 'timer.start' })">
-              <span class="material-icons" aria-hidden="true">play_arrow</span> 继续
-            </button>
-            <button v-else class="button" :disabled="!canCommand || draftRunning" @click="sendCommand({ type: 'timer.start' })">
-              <span class="material-icons" aria-hidden="true">play_arrow</span> {{ draftFinished ? '重新开始' : '开始' }}
-            </button>
-            <button class="button" :disabled="!canCommand || !draftRunning" @click="sendCommand({ type: 'timer.pause' })">
-              <span class="material-icons" aria-hidden="true">pause</span> 暂停
-            </button>
-            <button class="button" :disabled="!canCommand" @click="sendCommand({ type: 'timer.reset' })">
-              <span class="material-icons" aria-hidden="true">replay</span> 重置
-            </button>
-            <button class="button button--primary" :disabled="!canCommand" @click="sendCommand({ type: 'projection.publish' })">
-              <span class="material-icons" aria-hidden="true">cast</span> 发布计时器
-            </button>
-          </div>
-        </div>
-        <p v-if="!connected" class="hint">上次确认状态，剩余时间为估算值。</p>
-        <form class="timer-form" @submit.prevent="configureTimer">
-          <label class="timer-form-label">显示名<input v-model="timerLabel" maxlength="120" required :disabled="!canCommand"></label>
-          <label>分钟<input v-model.number="minutes" type="number" min="0" max="1440" step="1" required :disabled="!canCommand"></label>
-          <label>秒<input v-model.number="seconds" type="number" min="0" max="59" step="1" required :disabled="!canCommand"></label>
-          <button class="button" type="submit" :disabled="!canCommand">
-            应用设置 <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
-          </button>
-        </form>
-        <p class="hint">发布后，已选计时器的开始、暂停和重置即时同步。修改显示名或时长后，重新发布即可更新投影。</p>
-      </section>
+      <TimersView v-else-if="activeSection === 'timer'" :timers="control.timers" :published="published"
+        :now="serverNow" :enabled="canCommand" :connected="connected" :submit="sendCommand" />
 
       <SeatsView v-else-if="activeSection === 'seats'" :key="control.grantId" :enabled="canCommand"
         :seats="control.seats" :roster-revision="control.rosterRevision" :submit="sendCommand" />
@@ -1026,12 +1133,15 @@ onUnmounted(() => {
         </template>
         <template v-else>
           <h1>委员会</h1>
-          <div class="mode-switch" role="group" aria-label="委员会入口">
-            <button class="button" :aria-pressed="mode === 'create'" :disabled="accessBusy" @click="mode = 'create'; resetNotice()">
+          <div class="mode-switch mode-switch--three" role="group" aria-label="委员会入口">
+            <button class="button" :aria-pressed="mode === 'create'" :disabled="accessBusy || legacyBusy" @click="switchEntryMode('create')">
               <span class="material-icons" aria-hidden="true">add</span> 创建委员会
             </button>
-            <button class="button" :aria-pressed="mode === 'recover'" :disabled="accessBusy" @click="mode = 'recover'; resetNotice()">
+            <button class="button" :aria-pressed="mode === 'recover'" :disabled="accessBusy || legacyBusy" @click="switchEntryMode('recover')">
               <span class="material-icons" aria-hidden="true">vpn_key</span> 恢复管理
+            </button>
+            <button class="button" :aria-pressed="mode === 'import'" :disabled="accessBusy || legacyBusy" @click="switchEntryMode('import')">
+              <span class="material-icons" aria-hidden="true">archive</span> 导入旧版
             </button>
           </div>
           <p v-if="mode === 'recover' && matchingRecovery && !accessBusy" class="notice notice--warning" role="alert">
@@ -1045,12 +1155,36 @@ onUnmounted(() => {
               {{ accessBusy ? '正在创建…' : '创建委员会' }} <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
             </button>
           </form>
-          <form v-else class="entry-form" @submit.prevent="openMeeting('recover')">
+          <form v-else-if="mode === 'recover'" class="entry-form" @submit.prevent="openMeeting('recover')">
             <label>委员会 ID<input v-model="recoveryId" required maxlength="100" autocomplete="off" spellcheck="false" :disabled="accessBusy"></label>
             <label>恢复密钥<input v-model="recoveryInput" type="password" required autocomplete="off" :disabled="accessBusy"></label>
             <p class="hint recovery-impact">恢复会更换密钥，并撤销现有设备和未使用的邀请。请准备重新邀请会场投影和协作设备。</p>
             <button class="button button--primary" :disabled="accessBusy || !recoveryId.trim() || !recoveryInput.trim()">
               {{ accessBusy ? '正在恢复…' : matchingRecovery ? '重试恢复' : '恢复管理' }}
+            </button>
+          </form>
+          <form v-else class="entry-form" @submit.prevent="confirmLegacyImport">
+            <p class="hint">选择旧版 Console Lite 导出的 .tar 归档，将完整迁移席位、计时器、发言名单、表决与支持放映的资料。</p>
+            <div>
+              <button class="button legacy-file-picker" type="button" :disabled="accessBusy || legacyBusy" @click="legacyPicker?.click()">
+                <span class="material-icons" aria-hidden="true">folder_open</span>
+                <span class="legacy-file-label">{{ legacyBusy ? '正在解析归档…' : legacyFile ? legacyFile.name : '选择旧版 .tar 归档' }}</span>
+              </button>
+              <input ref="legacyPicker" class="sr-only" type="file" aria-label="选择旧版 TAR 归档"
+                accept=".tar,.tgz,.tar.gz,application/x-tar,application/gzip" @change="handleLegacyArchiveSelect">
+            </div>
+            <label v-if="legacyConferences.length" for="legacy-conference-select">选择要导入的委员会
+              <select id="legacy-conference-select" v-model="selectedLegacyId" :disabled="accessBusy">
+                <option v-for="conf in legacyConferences" :key="conf.id" :value="conf.id">
+                  {{ conf.name }}（{{ conf.seatCount }} 席 · {{ conf.timerCount }} 计时 · {{ conf.speakerListCount }} 名单 · {{ conf.fileCount }} 资料）
+                </option>
+              </select>
+            </label>
+            <ul v-if="selectedLegacyConference?.warnings.length" class="hint legacy-warnings" aria-label="导入预检提示">
+              <li v-for="(warning, idx) in selectedLegacyConference.warnings" :key="idx">{{ warning }}</li>
+            </ul>
+            <button class="button button--primary" type="submit" :disabled="accessBusy || legacyBusy || !selectedLegacyId">
+              {{ accessBusy ? '正在导入…' : '导入并创建委员会' }} <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
             </button>
           </form>
         </template>
