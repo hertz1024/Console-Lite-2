@@ -3,10 +3,15 @@ import type { Pool } from 'pg';
 import { ZodError } from 'zod';
 import {
   accessRequired, AppError, commandBody, createBatchInvitesBody, createInviteBody, createMeetingBody,
-  id, recoverMeetingBody, redeemInviteBody, uploadFileQuery, voteRoundNumber, type Snapshot,
+  id, recoverMeetingBody, redeemInviteBody, replaceFileQuery, uploadFileQuery, voteRoundNumber, type Snapshot,
 } from './model.js';
-import { assertCanUpload, changeInvite, createBatchInvites, createInvite, createMeeting, deleteMeeting, executeCommand, listDevices, listInvites, readMeetingBackup, readMeetingFileContent, readMeetingRecord, readRoundRecord, readSnapshot, readVoteRound, recoverMeeting, redeemInvite, revokeDevice, uploadMeetingFile } from './meetings.js';
-import { maxFileBytes } from './files.js';
+import {
+  assertCanUpload, changeInvite, createBatchInvites, createInvite, createMeeting, deleteMeeting, executeCommand,
+  importLegacyMeeting, inspectLegacyTar, listDevices, listInvites, readMeetingBackup, readMeetingFileContent,
+  readMeetingRecord, readRoundRecord, readSnapshot, readVoteRound, recoverMeeting, redeemInvite,
+  replaceMeetingFile, revokeDevice, uploadMeetingFile,
+} from './meetings.js';
+import { maxFileBytes, maxMeetingFileBytes } from './files.js';
 import { createRateLimiter } from './ratelimit.js';
 import { ballotCsv, meetingRecordHtml } from './records.js';
 import { MeetingUpdates } from './updates.js';
@@ -218,6 +223,50 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     response.status(201).json({ meetingId, recoveryKey, snapshot });
   });
 
+  let activeLegacyImports = 0;
+  const maxConcurrentLegacyImports = 2;
+
+  app.post(
+    '/api/meetings/import-legacy',
+    createLimit,
+    (_request, _response, next) => {
+      if (activeLegacyImports >= maxConcurrentLegacyImports) {
+        next(new AppError(503, 'IMPORT_BUSY', '当前正在处理其他旧版归档导入，请稍后重试。'));
+        return;
+      }
+      next();
+    },
+    express.raw({ type: '*/*', limit: maxMeetingFileBytes }),
+    async (request, response) => {
+      if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
+        throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', '请上传有效的旧版 TAR 导出归档。');
+      }
+      if (activeLegacyImports >= maxConcurrentLegacyImports) {
+        throw new AppError(503, 'IMPORT_BUSY', '当前正在处理其他旧版归档导入，请稍后重试。');
+      }
+      activeLegacyImports += 1;
+      try {
+        if (request.query.inspect === '1') {
+          response.json(await inspectLegacyTar(request.body));
+          return;
+        }
+        const conferenceId = typeof request.query.conferenceId === 'string' && request.query.conferenceId.trim()
+          ? request.query.conferenceId.trim()
+          : undefined;
+        const imported = await importLegacyMeeting(pool, request.body, conferenceId);
+        setGrant(response, imported.meetingId, imported.token);
+        response.status(201).json({
+          meetingId: imported.meetingId,
+          recoveryKey: imported.recoveryKey,
+          snapshot: imported.snapshot,
+          warnings: imported.warnings,
+        });
+      } finally {
+        activeLegacyImports -= 1;
+      }
+    },
+  );
+
   app.post('/api/invites/redeem', redeemLimit, async (request, response) => {
     const { token, attempt } = redeemInviteBody.parse(request.body);
     const redeemed = await redeemInvite(pool, token, attempt);
@@ -327,7 +376,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
       const meetingId = id.parse(request.params.id);
       const query = uploadFileQuery.parse(request.query);
       if (!Buffer.isBuffer(request.body)) {
-        throw new AppError(400, 'INVALID_FILE_TYPE', '请上传有效的 PDF 或图片文件。');
+        throw new AppError(400, 'INVALID_FILE_TYPE', '请上传有效的 PDF、Markdown 或图片文件。');
       }
       const contentType = request.get('content-type') ?? '';
       const uploaded = await uploadMeetingFile(pool, meetingId, requireToken(request), {
@@ -340,19 +389,57 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     },
   );
 
+  app.put(
+    '/api/meetings/:id/files/:fileId',
+    async (request, _response, next) => {
+      const meetingId = id.parse(request.params.id);
+      id.parse(request.params.fileId);
+      const token = requireToken(request);
+      await assertCanUpload(pool, meetingId, token);
+      replaceFileQuery.parse(request.query);
+      next();
+    },
+    express.raw({ type: '*/*', limit: maxFileBytes }),
+    async (request, response) => {
+      const meetingId = id.parse(request.params.id);
+      const fileId = id.parse(request.params.fileId);
+      const query = replaceFileQuery.parse(request.query);
+      if (!Buffer.isBuffer(request.body)) {
+        throw new AppError(400, 'INVALID_FILE_TYPE', '请上传有效的 PDF、Markdown 或图片文件。');
+      }
+      const contentType = request.get('content-type') ?? '';
+      const replaced = await replaceMeetingFile(pool, meetingId, requireToken(request), fileId, {
+        pageCount: query.pageCount,
+        contentType,
+        content: request.body,
+      });
+      response.json(replaced);
+    },
+  );
+
   app.get('/api/meetings/:id/files/:fileId/content', async (request, response) => {
     const meetingId = id.parse(request.params.id);
     const fileId = id.parse(request.params.fileId);
-    const file = await readMeetingFileContent(pool, meetingId, requireToken(request), fileId, request.get('if-none-match'));
+    const download = request.query.download === '1';
+    const file = await readMeetingFileContent(pool, meetingId, requireToken(request), fileId, request.get('if-none-match'), download);
     response.set({
       'ETag': file.etag,
-      'Cache-Control': 'private, no-cache',
+      'Cache-Control': download ? 'private, no-store' : 'private, no-cache',
       'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Content-Security-Policy': "default-src 'none'; sandbox; frame-ancestors 'none'",
     });
     if (file.notModified) {
       response.status(304).end();
       return;
+    }
+    if (download) {
+      const safeName = Array.from(file.name)
+        .filter((ch) => ch.length > 1 || !/[\uD800-\uDFFF]/.test(ch))
+        .join('') || 'meeting-file';
+      const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_').replace(/[;"\\/]/g, '_') || 'meeting-file';
+      const encoded = encodeURIComponent(safeName)
+        .replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+      response.set('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`);
     }
     response.set('Content-Type', file.mimeType).send(file.content);
   });
@@ -405,7 +492,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
   });
   if (options.staticDir) app.use(express.static(options.staticDir));
 
-  app.use((error: unknown, _request: Request, response: Response, next: express.NextFunction) => {
+  app.use((error: unknown, request: Request, response: Response, next: express.NextFunction) => {
     if (response.headersSent) {
       next(error);
       return;
@@ -416,7 +503,13 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     }
     const errorInfo = error as { type?: string; status?: number } | null;
     if (errorInfo?.type === 'entity.too.large' || errorInfo?.status === 413) {
-      response.status(413).json(errorPayload('FILE_TOO_LARGE', '单个资料文件不能超过 20 MB。'));
+      if (request.path === '/api/meetings/import-legacy') {
+        response.status(413).json(errorPayload('ARCHIVE_TOO_LARGE', '旧版归档文件不能超过 100 MB。'));
+      } else if (request.path.includes('/files')) {
+        response.status(413).json(errorPayload('FILE_TOO_LARGE', '单个资料文件不能超过 20 MB。'));
+      } else {
+        response.status(413).json(errorPayload('PAYLOAD_TOO_LARGE', '请求体积超出允许上限。'));
+      }
       return;
     }
     const status = errorInfo?.status;

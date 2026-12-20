@@ -1,15 +1,17 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { estimatePdfPageCount, readLegacyTarBytesAsync } from '../common/legacy-import/index.js';
 import { transaction } from './database.js';
 import { maxMeetingFileBytes, maxMeetingFileCount, validateUpload } from './files.js';
 import {
-  accessRequired, AppError, applyCommand, defaultTimer, getAttendance, normalizeSeats, pauseAllSpeakerLists, pauseSpeech, pauseTimer,
+  accessRequired, AppError, applyCommand, defaultTimer, getAttendance, normalizeSeats, normalizeTimers,
+  pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
   type BatchInviteRequest, type CommandRequest, type InvitationDetails, type InvitationRequest, type MeetingFile, type PublishedFile,
-  type Role, type Seat, type Snapshot, type SpeakerList, type Timer,
+  type Role, type Seat, type Snapshot, type SpeakerList, type StandaloneTimer, type Timer,
 } from './model.js';
 import {
   castVote, getSeatBallot, getVote, getVoteFrame, roundParticipantIds, roundParticipants, summarizeVotes,
-  type SeatBallot, type Vote, type VoteFrame,
+  type Ballot, type SeatBallot, type Vote, type VoteFrame,
 } from './votes.js';
 import { recordedRound, sealedRounds, type MeetingRecord } from './records.js';
 
@@ -22,6 +24,7 @@ type MeetingRow = {
   publication_revision: number;
   archived_at: Date | null;
   draft: Timer;
+  timers: StandaloneTimer[];
   published: Timer | null;
   seats: Seat[];
   roster_revision: number;
@@ -88,6 +91,7 @@ function state(meeting: StateRow, grant: Grant, now: number): Snapshot {
   }
   return {
     ...base, ...archive, role: grant.role, grantId: grant.id, revision: meeting.revision, draft: meeting.draft,
+    timers: normalizeTimers(meeting.timers, meeting.draft),
     seats, rosterRevision: meeting.roster_revision,
     speakerLists: meeting.speaker_lists, votes: summarizeVotes(meeting.votes), files: meeting.files ?? [],
   };
@@ -139,8 +143,8 @@ export async function createMeeting(pool: Pool, title: string) {
   const recoveryKey = newSecret();
   return transaction(pool, async (client) => {
     const { rows: [meeting] } = await client.query<MeetingRow>(
-      'insert into meetings (id, title, recovery_hash, draft) values ($1, $2, $3, $4) returning *',
-      [meetingId, title, digest(recoveryKey), defaultTimer],
+      'insert into meetings (id, title, recovery_hash, draft, timers) values ($1, $2, $3, $4, $5) returning *',
+      [meetingId, title, digest(recoveryKey), defaultTimer, JSON.stringify([defaultTimer])],
     );
     const { grant, token } = await newGrant(client, meetingId, 'owner');
     return { meetingId, token, recoveryKey, snapshot: state(meeting!, grant, await databaseTime(client)) };
@@ -195,7 +199,7 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
   type SnapshotRow = StateRow & ClockRow & { grants: (Grant & { token_hash: string })[] };
   const requested = new Map(tokens.map((token) => [digest(token), token]));
   const { rows: [row] } = await pool.query<SnapshotRow>(
-    `select m.id, m.title, m.revision, m.publication_revision, m.archived_at, m.draft, m.published,
+    `select m.id, m.title, m.revision, m.publication_revision, m.archived_at, m.draft, m.timers, m.published,
        m.seats, m.roster_revision, m.speaker_lists, m.published_speaker_list, m.published_vote, m.files, m.published_file,
        case when authorized.needs_votes then m.votes else '[]'::jsonb end as votes,
        authorized.grants, ${clock} as server_now
@@ -272,6 +276,7 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
     }
     return [token, {
       ...base, ...archive, role: grant.role, grantId: grant.id, revision: row.revision, draft: row.draft,
+      timers: normalizeTimers(row.timers, row.draft),
       seats, rosterRevision: row.roster_revision,
       speakerLists: row.speaker_lists, votes: voteSummaries!, files: row.files ?? [],
     }];
@@ -604,7 +609,9 @@ export async function executeCommand(pool: Pool, meetingId: string, token: strin
       const serverNow = await databaseTime(client);
       if (result.role !== 'owner' && result.role !== 'editor') return { ...result, serverNow };
       return {
-        ...result, seats: result.seats ?? [], rosterRevision: result.rosterRevision ?? 0,
+        ...result,
+        timers: normalizeTimers(result.timers, result.draft),
+        seats: result.seats ?? [], rosterRevision: result.rosterRevision ?? 0,
         speakerLists: result.speakerLists ?? [], votes: result.votes ?? [], files: result.files ?? [], serverNow,
       };
     }
@@ -650,6 +657,7 @@ async function recordLifecycle(client: PoolClient, meeting: MeetingRow, grant: G
   }
   if (!archive && !meeting.archived_at) throw new AppError(409, 'MEETING_ALREADY_OPEN', '会议已经开放。');
   const draft = archive ? pauseTimer(meeting.draft, now) : meeting.draft;
+  const timers = archive ? pauseAllTimers(normalizeTimers(meeting.timers, meeting.draft), now) : normalizeTimers(meeting.timers, meeting.draft);
   const published = archive && meeting.published ? pauseTimer(meeting.published, now) : meeting.published;
   const speakerLists = archive ? pauseAllSpeakerLists(meeting.speaker_lists, now) : meeting.speaker_lists;
   let publishedSpeakerList = meeting.published_speaker_list;
@@ -659,14 +667,14 @@ async function recordLifecycle(client: PoolClient, meeting: MeetingRow, grant: G
   }
   const publicationChanged = published !== meeting.published || publishedSpeakerList !== meeting.published_speaker_list;
   const next = {
-    ...meeting, draft, published, speaker_lists: speakerLists, published_speaker_list: publishedSpeakerList,
+    ...meeting, draft, timers, published, speaker_lists: speakerLists, published_speaker_list: publishedSpeakerList,
     archived_at: archive ? new Date(now) : null,
     revision: meeting.revision + 1, publication_revision: meeting.publication_revision + Number(publicationChanged),
   };
   await client.query(
-    `update meetings set archived_at = $2, draft = $3, published = $4, revision = $5, publication_revision = $6,
-      speaker_lists = $7, published_speaker_list = $8, updated_at = clock_timestamp() where id = $1`,
-    [meeting.id, next.archived_at, draft, published, next.revision, next.publication_revision,
+    `update meetings set archived_at = $2, draft = $3, timers = $4, published = $5, revision = $6, publication_revision = $7,
+      speaker_lists = $8, published_speaker_list = $9, updated_at = clock_timestamp() where id = $1`,
+    [meeting.id, next.archived_at, draft, JSON.stringify(timers), published, next.revision, next.publication_revision,
       JSON.stringify(speakerLists), publishedSpeakerList],
   );
   if (archive) {
@@ -707,11 +715,11 @@ async function recordControlCommand(client: PoolClient, meeting: MeetingRow, gra
     || current.publishedFile !== next.publishedFile
     || request.command.type === 'projection.publish' || request.command.type === 'projection.clear';
   await client.query(
-    `update meetings set revision = $2, draft = $3, published = $4, publication_revision = publication_revision + $5,
-      seats = $6, roster_revision = $7, speaker_lists = $8, published_speaker_list = $9,
-      votes = coalesce($10::jsonb, votes), published_vote = $11, files = $12, published_file = $13,
+    `update meetings set revision = $2, draft = $3, timers = $4, published = $5, publication_revision = publication_revision + $6,
+      seats = $7, roster_revision = $8, speaker_lists = $9, published_speaker_list = $10,
+      votes = coalesce($11::jsonb, votes), published_vote = $12, files = $13, published_file = $14,
       updated_at = clock_timestamp() where id = $1`,
-    [meeting.id, next.revision, next.draft, next.published, Number(publishes),
+    [meeting.id, next.revision, next.draft, JSON.stringify(next.timers), next.published, Number(publishes),
       JSON.stringify(next.seats), next.rosterRevision, JSON.stringify(next.speakerLists), next.publishedSpeakerList ?? null,
       votes === meeting.votes ? null : JSON.stringify(votes), next.publishedVote ?? null,
       JSON.stringify(next.files), next.publishedFile ?? null],
@@ -797,13 +805,14 @@ export async function uploadMeetingFile(
       kind,
       mimeType,
       sizeBytes: input.content.length,
-      pageCount: kind === 'image' ? 1 : (input.pageCount ?? 1),
+      pageCount: kind === 'pdf' ? (input.pageCount ?? 1) : 1,
+      version: 1,
       createdAt: now,
     };
     await client.query(
-      `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, content)
-       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [file.id, meetingId, file.name, file.kind, file.mimeType, file.sizeBytes, file.pageCount, input.content],
+      `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [file.id, meetingId, file.name, file.kind, file.mimeType, file.sizeBytes, file.pageCount, file.version, input.content],
     );
     const files = [...existing, file];
     const nextRevision = meeting.revision + 1;
@@ -813,6 +822,78 @@ export async function uploadMeetingFile(
     );
     const snapshot = state({ ...meeting, files, revision: nextRevision }, grant, now);
     return { file, snapshot };
+  });
+}
+
+export async function replaceMeetingFile(
+  pool: Pool,
+  meetingId: string,
+  token: string,
+  fileId: string,
+  input: { contentType: string; pageCount?: number; content: Buffer },
+) {
+  return transaction(pool, async (client) => {
+    const meeting = await lockMeeting(client, meetingId);
+    if (!meeting) throw accessRequired();
+    const grant = await getGrant(client, meetingId, token);
+    if (grant.role !== 'owner' && grant.role !== 'editor') {
+      throw new AppError(403, 'FORBIDDEN', '此设备没有更新资料的权限。');
+    }
+    if (meeting.archived_at) throw archivedMeeting();
+    const existing = meeting.files ?? [];
+    const targetIndex = existing.findIndex((item) => item.id === fileId);
+    if (targetIndex < 0) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
+    const target = existing[targetIndex]!;
+    const { kind, mimeType } = validateUpload(input.content, input.contentType);
+    if (kind !== target.kind) {
+      throw new AppError(400, 'FILE_KIND_MISMATCH', '原地替换资料时必须上传相同类型的文件。');
+    }
+    const otherBytes = existing.reduce((sum, item) => sum + (item.id === fileId ? 0 : item.sizeBytes), 0);
+    if (otherBytes + input.content.length > maxMeetingFileBytes) {
+      throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
+    }
+    const now = await databaseTime(client);
+    const nextVersion = (target.version ?? 1) + 1;
+    const nextPageCount = kind === 'pdf' ? (input.pageCount ?? 1) : 1;
+    const updatedFile: MeetingFile = {
+      ...target,
+      mimeType,
+      sizeBytes: input.content.length,
+      pageCount: nextPageCount,
+      version: nextVersion,
+    };
+    await client.query(
+      `update meeting_files set mime_type = $3, size_bytes = $4, page_count = $5, version = $6, content = $7
+       where meeting_id = $1 and id = $2`,
+      [meetingId, fileId, updatedFile.mimeType, updatedFile.sizeBytes, updatedFile.pageCount, nextVersion, input.content],
+    );
+    const files = existing.with(targetIndex, updatedFile);
+    const nextRevision = meeting.revision + 1;
+    let publishedFile = meeting.published_file;
+    let publicationChanged = false;
+    if (publishedFile?.fileId === fileId) {
+      publishedFile = {
+        ...publishedFile,
+        mimeType: updatedFile.mimeType,
+        pageCount: nextPageCount,
+        page: kind === 'pdf' ? Math.min(publishedFile.page, nextPageCount) : 1,
+        version: nextVersion,
+        ...(kind === 'markdown' ? { scrollRatio: 0 } : {}),
+      };
+      publicationChanged = true;
+    }
+    const nextPubRevision = meeting.publication_revision + Number(publicationChanged);
+    await client.query(
+      `update meetings set files = $2, published_file = $3, revision = $4, publication_revision = $5,
+       updated_at = clock_timestamp() where id = $1`,
+      [meetingId, JSON.stringify(files), publishedFile, nextRevision, nextPubRevision],
+    );
+    const snapshot = state(
+      { ...meeting, files, published_file: publishedFile, revision: nextRevision, publication_revision: nextPubRevision },
+      grant,
+      now,
+    );
+    return { file: updatedFile, snapshot };
   });
 }
 
@@ -832,41 +913,45 @@ export async function readMeetingFileContent(
   token: string,
   fileId: string,
   ifNoneMatch?: string,
+  download = false,
 ) {
-  const etag = `"${fileId}"`;
-  const conditional = matchesIfNoneMatch(ifNoneMatch, etag);
-  const { rows: [row] } = await pool.query<{
+  const { rows: [meta] } = await pool.query<{
     role: Role;
     published_file: PublishedFile | null;
     name: string | null;
     mime_type: string | null;
-    content?: Buffer | null;
+    version: number | null;
   }>(
-    conditional
-      ? `select g.role, m.published_file, f.name, f.mime_type
-         from meetings m
-         join grants g on g.meeting_id = m.id
-         left join meeting_files f on f.meeting_id = m.id and f.id = $3
-         where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`
-      : `select g.role, m.published_file, f.name, f.mime_type, f.content
-         from meetings m
-         join grants g on g.meeting_id = m.id
-         left join meeting_files f on f.meeting_id = m.id and f.id = $3
-         where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
+    `select g.role, m.published_file, f.name, f.mime_type, f.version
+     from meetings m
+     join grants g on g.meeting_id = m.id
+     left join meeting_files f on f.meeting_id = m.id and f.id = $3
+     where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
     [meetingId, digest(token), fileId],
   );
-  if (!row) throw accessRequired();
-  if (row.role === 'voter') throw new AppError(403, 'FORBIDDEN', '席位终端无权访问会议资料。');
-  if (row.role === 'projector' && row.published_file?.fileId !== fileId) {
-    throw new AppError(403, 'FORBIDDEN', '投影设备只能读取当前已发布的资料。');
+  if (!meta) throw accessRequired();
+  if (meta.role === 'voter') throw new AppError(403, 'FORBIDDEN', '席位终端无权访问会议资料。');
+  if (meta.role === 'projector') {
+    if (download || meta.published_file?.fileId !== fileId) {
+      throw new AppError(403, 'FORBIDDEN', '投影设备只能读取当前已发布的资料。');
+    }
   }
-  if (!row.mime_type || !row.name || (!conditional && !row.content)) {
+  if (!meta.mime_type || !meta.name) {
     throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
   }
-  if (conditional) {
-    return { notModified: true as const, etag, name: row.name, mimeType: row.mime_type };
+  const version = meta.version ?? 1;
+  const etag = version > 1 ? `"${fileId}-v${version}"` : `"${fileId}"`;
+  if (!download && matchesIfNoneMatch(ifNoneMatch, etag)) {
+    return { notModified: true as const, etag, name: meta.name, mimeType: meta.mime_type };
   }
-  return { notModified: false as const, etag, name: row.name, mimeType: row.mime_type, content: row.content! };
+  const { rows: [body] } = await pool.query<{ content: Buffer; mime_type: string; version: number | null; name: string }>(
+    'select content, mime_type, version, name from meeting_files where meeting_id = $1 and id = $2',
+    [meetingId, fileId],
+  );
+  if (!body?.content) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
+  const bodyVersion = body.version ?? 1;
+  const bodyEtag = bodyVersion > 1 ? `"${fileId}-v${bodyVersion}"` : `"${fileId}"`;
+  return { notModified: false as const, etag: bodyEtag, name: body.name, mimeType: body.mime_type, content: body.content };
 }
 
 export async function readMeetingBackup(pool: Pool, meetingId: string, token: string) {
@@ -879,6 +964,7 @@ export async function readMeetingBackup(pool: Pool, meetingId: string, token: st
     `select g.role, m.id, m.title, m.revision, m.created_at, m.updated_at, m.archived_at,
        ${clock} as server_now,
        case when g.role = 'owner' then m.draft end as draft,
+       case when g.role = 'owner' then m.timers end as timers,
        case when g.role = 'owner' then m.published end as published,
        case when g.role = 'owner' then m.seats end as seats,
        case when g.role = 'owner' then m.roster_revision end as roster_revision,
@@ -907,6 +993,7 @@ export async function readMeetingBackup(pool: Pool, meetingId: string, token: st
       updatedAt: row.updated_at.getTime(),
       ...(row.archived_at ? { archivedAt: row.archived_at.getTime() } : {}),
       draft: row.draft,
+      timers: normalizeTimers(row.timers, row.draft),
       published: row.published,
       seats: normalizeSeats(row.seats),
       rosterRevision: row.roster_revision,
@@ -926,5 +1013,224 @@ export async function deleteMeeting(pool: Pool, meetingId: string, token: string
     if (!meeting) throw accessRequired();
     await requireOwner(client, meetingId, token);
     await client.query('delete from meetings where id = $1', [meetingId]);
+  });
+}
+
+const legacyParseOptions = {
+  maxBytes: maxMeetingFileBytes,
+  maxEntries: 10_000,
+  maxConferences: 100,
+  maxFilesPerConference: maxMeetingFileCount * 2,
+  maxDbDecompressedBytes: 32 * 1024 * 1024,
+};
+
+export async function inspectLegacyTar(tarBytes: Buffer) {
+  let parsed;
+  try {
+    parsed = await readLegacyTarBytesAsync(
+      new Uint8Array(tarBytes.buffer, tarBytes.byteOffset, tarBytes.byteLength),
+      legacyParseOptions,
+    );
+  } catch (error) {
+    throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', error instanceof Error ? error.message : '无法解析旧版归档文件。');
+  }
+  if (!parsed.conferences.length) {
+    throw new AppError(400, 'LEGACY_ARCHIVE_EMPTY', '归档中未找到可导入的旧版委员会数据。');
+  }
+  return {
+    conferences: parsed.conferences.map((conf) => ({
+      id: conf.id,
+      name: conf.name,
+      seatCount: conf.seats.length,
+      timerCount: conf.timers.length,
+      speakerListCount: conf.speakerLists.length,
+      voteCount: conf.votes.length,
+      fileCount: conf.files.length,
+      warnings: conf.warnings,
+    })),
+  };
+}
+
+export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferenceId?: string) {
+  let parsed;
+  try {
+    parsed = await readLegacyTarBytesAsync(
+      new Uint8Array(tarBytes.buffer, tarBytes.byteOffset, tarBytes.byteLength),
+      {
+        ...legacyParseOptions,
+        ...(conferenceId ? { targetConferenceId: conferenceId } : {}),
+      },
+    );
+  } catch (error) {
+    throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', error instanceof Error ? error.message : '无法解析旧版归档文件。');
+  }
+  const conf = conferenceId
+    ? parsed.conferences.find((item) => item.id === conferenceId)
+    : parsed.conferences[0];
+  if (!conf) {
+    throw new AppError(404, 'LEGACY_CONFERENCE_NOT_FOUND', '归档中未找到指定的委员会。');
+  }
+
+  const warnings = [...conf.warnings];
+  const seats: Seat[] = conf.seats.slice(0, 200).map((seat) => ({
+    id: randomUUID(),
+    name: seat.name,
+    status: seat.present ? 'present' : 'unmarked',
+    present: seat.present,
+  }));
+  if (conf.seats.length > 200) warnings.push(`旧版共有 ${conf.seats.length} 个席位，云端版已导入前 200 个。`);
+  const seatIdByName = new Map(seats.map((seat) => [seat.name, seat.id]));
+
+  const timers: StandaloneTimer[] = conf.timers.length
+    ? conf.timers.slice(0, 100).map((item) => ({
+      id: randomUUID(),
+      label: item.label,
+      durationMs: item.duration * 1000,
+      remainingMs: item.left * 1000,
+      deadlineMs: null,
+    }))
+    : [defaultTimer];
+  const draft: Timer = timers[0]!;
+
+  const speakerLists: SpeakerList[] = conf.speakerLists.slice(0, 50).map((item) => {
+    const entries = item.entries.slice(0, 200);
+    return {
+      id: randomUUID(),
+      name: item.name,
+      entries,
+      currentIndex: Math.max(0, Math.min(item.currentIndex, entries.length)),
+      speech: {
+        current: {
+          durationMs: item.eachSeconds * 1000,
+          remainingMs: item.eachLeftSeconds * 1000,
+          deadlineMs: null,
+        },
+        total: {
+          durationMs: item.totalSeconds * 1000,
+          remainingMs: item.totalLeftSeconds * 1000,
+          deadlineMs: null,
+        },
+      },
+    };
+  });
+
+  const votes: Vote[] = conf.votes.slice(0, 100).map((vote) => {
+    const participants = vote.matrix.slice(0, 200).map((row) => row.name);
+    const participantIds = participants.map((name) => seatIdByName.get(name) ?? '');
+    const hasActivity = vote.iteration > 0 || vote.matrix.some((row) => row.status !== 'pending');
+    const ballots: (Ballot | null)[] = vote.matrix.slice(0, 200).map((row) =>
+      row.status === 'pending' ? null : row.status);
+    const target = vote.target === -1 ? -1 : Math.min(Math.max(0, vote.target), 200);
+    return {
+      id: randomUUID(),
+      title: vote.title,
+      method: 'roll-call',
+      roundLimit: vote.roundLimit,
+      target,
+      participants,
+      participantIds: participantIds.every(Boolean) ? participantIds : undefined,
+      rounds: hasActivity && participants.length
+        ? [{
+          closed: !vote.running,
+          ballots,
+          participants,
+          ...(participantIds.every(Boolean) ? { participantIds } : {}),
+        }]
+        : [],
+    };
+  });
+
+  // 在获取数据库事务连接前完成全部附件魔数/UTF-8 校验与 PDF 页数估算，避免长时间占用连接池。
+  const preparedFiles: Array<{
+    id: string;
+    name: string;
+    kind: MeetingFile['kind'];
+    mimeType: string;
+    sizeBytes: number;
+    pageCount: number;
+    buffer: Buffer;
+  }> = [];
+  let totalBytes = 0;
+
+  for (const rawFile of conf.files) {
+    if (preparedFiles.length >= maxMeetingFileCount) {
+      warnings.push(`资料数量超过上限，已跳过「${rawFile.name}」。`);
+      continue;
+    }
+    const buffer = Buffer.from(rawFile.bytes.buffer, rawFile.bytes.byteOffset, rawFile.bytes.byteLength);
+    if (totalBytes + buffer.length > maxMeetingFileBytes) {
+      warnings.push(`资料总容量超过上限，已跳过「${rawFile.name}」。`);
+      continue;
+    }
+    try {
+      const { kind, mimeType } = validateUpload(buffer, rawFile.mimeType);
+      let pageCount = 1;
+      if (kind === 'pdf') {
+        const estimated = estimatePdfPageCount(rawFile.bytes);
+        if (estimated !== null) {
+          pageCount = estimated;
+        } else {
+          warnings.push(`PDF 资料「${rawFile.name}」未能自动识别总页数，暂按 1 页导入；如需多页翻页请原地替换一次文件。`);
+        }
+      }
+      preparedFiles.push({
+        id: randomUUID(),
+        name: rawFile.name,
+        kind,
+        mimeType,
+        sizeBytes: buffer.length,
+        pageCount,
+        buffer,
+      });
+      totalBytes += buffer.length;
+    } catch {
+      warnings.push(`资料「${rawFile.name}」不符合云端放映要求（例如 BMP 或超出单文件限制），已跳过。`);
+    }
+  }
+
+  const meetingId = randomUUID();
+  const recoveryKey = newSecret();
+  return transaction(pool, async (client) => {
+    const now = await databaseTime(client);
+    const files: MeetingFile[] = preparedFiles.map(({ buffer: _buffer, ...meta }) => ({
+      ...meta,
+      version: 1,
+      createdAt: now,
+    }));
+    const fileContents = preparedFiles.map((item, index) => ({
+      file: files[index]!,
+      buffer: item.buffer,
+    }));
+
+    const { rows: [meeting] } = await client.query<MeetingRow>(
+      `insert into meetings (id, title, recovery_hash, draft, timers, seats, speaker_lists, votes, files)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning *`,
+      [
+        meetingId,
+        conf.name,
+        digest(recoveryKey),
+        draft,
+        JSON.stringify(timers),
+        JSON.stringify(seats),
+        JSON.stringify(speakerLists),
+        JSON.stringify(votes),
+        JSON.stringify(files),
+      ],
+    );
+    for (const { file, buffer } of fileContents) {
+      await client.query(
+        `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [file.id, meetingId, file.name, file.kind, file.mimeType, file.sizeBytes, file.pageCount, 1, buffer],
+      );
+    }
+    const { grant, token } = await newGrant(client, meetingId, 'owner');
+    return {
+      meetingId,
+      token,
+      recoveryKey,
+      snapshot: state(meeting!, grant, now),
+      warnings,
+    };
   });
 }

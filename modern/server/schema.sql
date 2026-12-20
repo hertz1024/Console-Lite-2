@@ -22,7 +22,31 @@ alter table meetings
   add column if not exists votes jsonb not null default '[]'::jsonb,
   add column if not exists published_vote jsonb,
   add column if not exists files jsonb not null default '[]'::jsonb,
-  add column if not exists published_file jsonb;
+  add column if not exists published_file jsonb,
+  add column if not exists timers jsonb not null default '[]'::jsonb;
+
+update meetings
+set
+  draft = case
+    when draft is not null and draft->>'id' is null then draft || jsonb_build_object('id', '00000000-0000-4000-8000-000000000002')
+    else draft
+  end,
+  published = case
+    when published is not null and published->>'id' is null and draft is not null
+      and published->>'label' = draft->>'label' and published->>'durationMs' = draft->>'durationMs'
+      then published || jsonb_build_object('id', coalesce(draft->>'id', '00000000-0000-4000-8000-000000000002'))
+    else published
+  end,
+  timers = jsonb_build_array(
+    jsonb_build_object(
+      'id', coalesce(draft->>'id', '00000000-0000-4000-8000-000000000002'),
+      'label', coalesce(draft->>'label', 'Timer'),
+      'durationMs', coalesce(round((draft->>'durationMs')::numeric)::integer, 60000),
+      'remainingMs', coalesce(round((draft->>'remainingMs')::numeric)::integer, 60000),
+      'deadlineMs', case when draft->'deadlineMs' is null or draft->>'deadlineMs' is null then null else round((draft->>'deadlineMs')::numeric)::bigint end
+    )
+  )
+where timers = '[]'::jsonb and draft is not null;
 
 update meetings
 set
@@ -198,11 +222,17 @@ create table if not exists meeting_files (
   id uuid primary key,
   meeting_id uuid not null references meetings (id) on delete cascade,
   name text not null,
-  kind text not null check (kind in ('pdf', 'image')),
+  kind text not null check (kind in ('pdf', 'image', 'markdown')),
   mime_type text not null,
   size_bytes integer not null check (size_bytes > 0),
   page_count integer not null default 1 check (page_count >= 1),
+  version integer not null default 1 check (version >= 1),
   content bytea not null,
   created_at timestamptz not null default clock_timestamp()
 );
+alter table meeting_files
+  add column if not exists version integer not null default 1 check (version >= 1),
+  drop constraint if exists meeting_files_kind_check;
+alter table meeting_files
+  add constraint meeting_files_kind_check check (kind in ('pdf', 'image', 'markdown'));
 create index if not exists meeting_files_meeting_id_idx on meeting_files (meeting_id);

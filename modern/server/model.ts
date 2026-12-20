@@ -7,11 +7,16 @@ import {
   type SpeakerCommand, type SpeakerList, type SpeechClock, type SpeechTimers,
 } from './speakers.js';
 import {
+  applyTimerCommand, defaultTimer, findTimer, legacyTimerId, matchesPublishedTimer, normalizeTimers, pauseAllTimers, pauseTimer,
+  type StandaloneTimer, type Timer, type TimerCommand,
+} from './timers.js';
+import {
   maxPdfPages, publishFileFrame,
   type MeetingFile, type MeetingFileKind, type PublishedFile,
 } from './files.js';
-export type { MeetingFile, MeetingFileKind, PublishedFile, SpeakerCommand, SpeakerList, SpeechClock, SpeechTimers };
+export type { MeetingFile, MeetingFileKind, PublishedFile, SpeakerCommand, SpeakerList, SpeechClock, SpeechTimers, StandaloneTimer, Timer, TimerCommand };
 export { accessRequired, AppError } from './errors.js';
+export { defaultTimer, normalizeTimers, pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer };
 
 const label = z.string().trim().min(1).max(120).refine((value) => !/[\u0000-\u001F\u007F\uD800-\uDFFF]/u.test(value));
 export const attendanceStatuses = ['unmarked', 'present', 'absent'] as const;
@@ -36,6 +41,9 @@ export const uploadFileQuery = z.strictObject({
   name: label,
   pageCount: z.coerce.number().int().min(1).max(maxPdfPages).optional(),
 });
+export const replaceFileQuery = z.strictObject({
+  pageCount: z.coerce.number().int().min(1).max(maxPdfPages).optional(),
+});
 
 const seatNames = z.array(label).max(listLimit).refine((names) => new Set(names).size === names.length);
 const revision = z.number().int().min(0).max(2_147_483_647);
@@ -56,6 +64,12 @@ export const commandBody = z.strictObject({
     z.strictObject({ type: z.literal('timer.start') }),
     z.strictObject({ type: z.literal('timer.pause') }),
     z.strictObject({ type: z.literal('timer.reset') }),
+    z.strictObject({ type: z.literal('timers.create'), label, durationMs: positiveDurationMs }),
+    z.strictObject({ type: z.literal('timers.update'), timerId: id, label, durationMs: positiveDurationMs }),
+    z.strictObject({ type: z.literal('timers.delete'), timerId: id }),
+    z.strictObject({ type: z.literal('timers.start'), timerId: id }),
+    z.strictObject({ type: z.literal('timers.pause'), timerId: id }),
+    z.strictObject({ type: z.literal('timers.reset'), timerId: id }),
     // Older requests can still reach the command journal for replay.
     z.strictObject({ type: z.literal('seats.replace'), names: seatNames, rosterRevision: revision.optional() }),
     z.strictObject({
@@ -81,6 +95,13 @@ export const commandBody = z.strictObject({
     }),
     z.strictObject({ type: z.literal('speakers.delete'), listId: id }),
     z.strictObject({ type: z.literal('speakers.add'), listId: id.optional(), name: label }),
+    z.strictObject({ type: z.literal('speakers.edit'), listId: id, index: z.number().int().min(0).max(listLimit - 1), name: label }),
+    z.strictObject({
+      type: z.literal('speakers.reorder'),
+      listId: id,
+      fromIndex: z.number().int().min(0).max(listLimit - 1),
+      toIndex: z.number().int().min(0).max(listLimit - 1),
+    }),
     z.strictObject({ type: z.literal('speakers.remove'), listId: id.optional(), index: z.number().int().min(0).max(listLimit - 1) }),
     z.strictObject({ type: z.literal('speakers.start'), listId: id }),
     z.strictObject({ type: z.literal('speakers.pause'), listId: id }),
@@ -97,10 +118,16 @@ export const commandBody = z.strictObject({
     z.strictObject({ type: z.literal('votes.close'), voteId: id, round: voteRoundNumber }),
     z.strictObject({ type: z.literal('votes.cast'), voteId: id, round: voteRoundNumber, ballot: z.enum(ballots) }),
     z.strictObject({ type: z.literal('files.delete'), fileId: id }),
-    z.strictObject({ type: z.literal('projection.publish'), mode: z.enum(['timer', 'speakers']).optional(), listId: id.optional() }),
+    z.strictObject({ type: z.literal('projection.publish'), mode: z.enum(['timer', 'speakers']).optional(), listId: id.optional(), timerId: id.optional() }),
     z.strictObject({ type: z.literal('projection.publish-vote'), voteId: id, round: voteRoundNumber }),
-    z.strictObject({ type: z.literal('projection.publish-file'), fileId: id, page: z.number().int().min(1).max(maxPdfPages).optional() }),
+    z.strictObject({
+      type: z.literal('projection.publish-file'),
+      fileId: id,
+      page: z.number().int().min(1).max(maxPdfPages).optional(),
+      scrollRatio: z.number().min(0).max(1).optional(),
+    }),
     z.strictObject({ type: z.literal('projection.file-page'), fileId: id, page: z.number().int().min(1).max(maxPdfPages) }),
+    z.strictObject({ type: z.literal('projection.file-scroll'), fileId: id, scrollRatio: z.number().min(0).max(1) }),
     z.strictObject({ type: z.literal('projection.clear') }),
     z.strictObject({ type: z.literal('meeting.archive') }),
     z.strictObject({ type: z.literal('meeting.reopen') }),
@@ -115,13 +142,6 @@ export type InvitationDetails =
   | { id: string; expiresAt: number; role: 'editor' | 'projector' }
   | { id: string; expiresAt: number; role: 'voter'; seat: string; seatId?: string };
 export type CommandRequest = z.infer<typeof commandBody>;
-
-export type Timer = {
-  label: string;
-  durationMs: number;
-  remainingMs: number;
-  deadlineMs: number | null;
-};
 
 export type Seat = { id: string; name: string; present: boolean; status: AttendanceStatus };
 export type Attendance = {
@@ -178,6 +198,7 @@ export type ControlSnapshot = SnapshotBase & {
   grantId: string;
   archivedAt?: number;
   draft: Timer;
+  timers: StandaloneTimer[];
   seats: Seat[];
   rosterRevision: number;
   speakerLists: SpeakerList[];
@@ -201,20 +222,20 @@ export type VoterSnapshot = Pick<SnapshotBase, 'meetingId' | 'title' | 'revision
 };
 export type Snapshot = ControlSnapshot | (SnapshotBase & { role: 'projector' }) | VoterSnapshot;
 
-export const defaultTimer: Timer = {
-  label: 'Timer', durationMs: 60_000, remainingMs: 60_000, deadlineMs: null,
-};
-
-export function pauseTimer(timer: Timer, now: number): Timer {
-  return timer.deadlineMs === null ? timer
-    : { ...timer, remainingMs: Math.max(0, timer.deadlineMs - now), deadlineMs: null };
-}
-
-function updateTimer(timer: Timer, command: CommandRequest['command'], now: number): Timer {
+function updateLegacyTimer(timer: Timer, command: CommandRequest['command'], now: number): Timer {
   switch (command.type) {
     case 'timer.configure':
+      if (timer.deadlineMs !== null && timer.deadlineMs > now) {
+        throw new AppError(409, 'TIMER_RUNNING', '计时器正在运行，请先暂停再修改。');
+      }
       if (timer.label === command.label && timer.durationMs === command.durationMs) return timer;
-      return { label: command.label, durationMs: command.durationMs, remainingMs: command.durationMs, deadlineMs: null };
+      return {
+        ...(timer.id ? { id: timer.id } : {}),
+        label: command.label,
+        durationMs: command.durationMs,
+        remainingMs: command.durationMs,
+        deadlineMs: null,
+      };
     case 'timer.start': {
       if (timer.deadlineMs !== null && timer.deadlineMs > now) return timer;
       const remainingMs = timer.deadlineMs === null && timer.remainingMs > 0 ? timer.remainingMs : timer.durationMs;
@@ -231,6 +252,10 @@ function updateTimer(timer: Timer, command: CommandRequest['command'], now: numb
 
 function isSpeakerCommand(command: CommandRequest['command']): command is SpeakerCommand {
   return command.type.startsWith('speakers.');
+}
+
+function isTimerListCommand(command: CommandRequest['command']): command is TimerCommand {
+  return command.type.startsWith('timers.');
 }
 
 function applySeatCommand(seats: Seat[], command: CommandRequest['command'], commandId: string): Seat[] {
@@ -272,7 +297,32 @@ function applySeatCommand(seats: Seat[], command: CommandRequest['command'], com
 }
 
 export function applyCommand(snapshot: MeetingState, { command, commandId }: CommandRequest, now: number): MeetingState {
-  const draft = updateTimer(snapshot.draft, command, now);
+  let timers = normalizeTimers(snapshot.timers, snapshot.draft);
+  let draft = snapshot.draft;
+  let timerResult: { timers: StandaloneTimer[]; updatedTimer?: StandaloneTimer; liveControl?: boolean } | null = null;
+
+  let legacySyncedPrimary: StandaloneTimer | null = null;
+  if (isTimerListCommand(command)) {
+    timerResult = applyTimerCommand(timers, command, commandId, now, snapshot.published);
+    timers = timerResult.timers;
+    draft = timers[0] ?? defaultTimer;
+  } else {
+    const nextDraft = updateLegacyTimer(snapshot.draft, command, now);
+    if (nextDraft !== snapshot.draft) {
+      const primaryId = timers[0]?.id ?? nextDraft.id ?? legacyTimerId;
+      const syncedPrimary: StandaloneTimer = {
+        id: primaryId,
+        label: nextDraft.label,
+        durationMs: nextDraft.durationMs,
+        remainingMs: nextDraft.remainingMs,
+        deadlineMs: nextDraft.deadlineMs,
+      };
+      draft = syncedPrimary;
+      legacySyncedPrimary = syncedPrimary;
+      timers = timers.length ? timers.with(0, syncedPrimary) : [syncedPrimary];
+    }
+  }
+
   const speakerResult = isSpeakerCommand(command)
     ? applySpeakerCommand(snapshot.speakerLists, command, commandId, now, snapshot.publishedSpeakerList?.id)
     : { lists: snapshot.speakerLists };
@@ -280,17 +330,22 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
   const seats = applySeatCommand(snapshot.seats, command, commandId);
   const rosterChanged = (command.type === 'seats.replace' || command.type === 'seats.rename') && seats !== snapshot.seats;
   const next: MeetingState = {
-    ...snapshot, draft, speakerLists, seats, rosterRevision: snapshot.rosterRevision + Number(rosterChanged),
+    ...snapshot, draft, timers, speakerLists, seats, rosterRevision: snapshot.rosterRevision + Number(rosterChanged),
     revision: snapshot.revision + 1, serverNow: now,
   };
   const attendance = getAttendance(seats);
   if (attendance) next.attendance = attendance;
   else delete next.attendance;
 
-  const controlsTimer = command.type === 'timer.start' || command.type === 'timer.pause' || command.type === 'timer.reset';
-  if (controlsTimer && snapshot.published?.label === draft.label && snapshot.published.durationMs === draft.durationMs) {
-    next.published = draft;
+  const controlsLegacyTimer = command.type === 'timer.start' || command.type === 'timer.pause' || command.type === 'timer.reset';
+  const primaryCandidate = legacySyncedPrimary ?? timers[0];
+  if (controlsLegacyTimer && primaryCandidate && matchesPublishedTimer(snapshot.published, primaryCandidate)) {
+    next.published = primaryCandidate;
   }
+  if (timerResult?.liveControl && timerResult.updatedTimer && matchesPublishedTimer(snapshot.published, timerResult.updatedTimer)) {
+    next.published = timerResult.updatedTimer;
+  }
+
   if (snapshot.publishedSpeakerList && speakerResult.updatedList?.id === snapshot.publishedSpeakerList.id
       && command.type !== 'speakers.configure') {
     const draftList = snapshot.speakerLists.find((item) => item.id === snapshot.publishedSpeakerList?.id);
@@ -345,6 +400,9 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
       }
       next.published = null;
       next.publishedSpeakerList = settled;
+    } else if (command.timerId) {
+      next.published = findTimer(timers, command.timerId);
+      delete next.publishedSpeakerList;
     } else {
       next.published = draft;
       delete next.publishedSpeakerList;
@@ -360,7 +418,7 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
     next.published = null;
     delete next.publishedSpeakerList;
     delete next.publishedVote;
-    next.publishedFile = publishFileFrame(next.files, command.fileId, command.page ?? 1);
+    next.publishedFile = publishFileFrame(next.files, command.fileId, command.page ?? 1, command.scrollRatio);
   }
   if (command.type === 'projection.file-page') {
     if (!snapshot.publishedFile || snapshot.publishedFile.fileId !== command.fileId) {
@@ -371,6 +429,17 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
     }
     next.publishedFile = { ...snapshot.publishedFile, page: command.page };
   }
+  if (command.type === 'projection.file-scroll') {
+    if (!snapshot.publishedFile || snapshot.publishedFile.fileId !== command.fileId || snapshot.publishedFile.kind !== 'markdown') {
+      throw new AppError(409, 'FILE_NOT_PUBLISHED', '此 Markdown 文档当前未在投影。');
+    }
+    if (!Number.isFinite(command.scrollRatio) || command.scrollRatio < 0 || command.scrollRatio > 1) {
+      throw new AppError(400, 'INVALID_REQUEST', '滚动位置必须介于 0 与 1 之间。');
+    }
+    if (snapshot.publishedFile.scrollRatio !== command.scrollRatio) {
+      next.publishedFile = { ...snapshot.publishedFile, scrollRatio: command.scrollRatio };
+    }
+  }
   if (command.type === 'projection.clear') {
     next.published = null;
     delete next.publishedSpeakerList;
@@ -379,5 +448,3 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
   }
   return next;
 }
-
-export { pauseAllSpeakerLists, pauseSpeech };

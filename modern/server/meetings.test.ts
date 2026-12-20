@@ -1388,6 +1388,7 @@ test('pure unit regressions for H-2/M-1/M-2/M-9/L-7 without database', async () 
     role: 'owner',
     grantId: randomUUID(),
     draft: defaultTimer,
+    timers: [defaultTimer],
     seats: [],
     rosterRevision: 0,
     speakerLists: [],
@@ -1996,4 +1997,374 @@ test('vote round snapshots, roundLimit, expectedBallotVersion, SSE limits, batch
   assert.equal(cleanDone.revokedGrants, cleanPreview.revokedGrants);
   const { rows: [keptGrant] } = await pool.query('select id from grants where id = $1', [protectedGrantId]);
   assert.ok(keptGrant, 'grant with unexpired command must not be cascade-deleted');
+});
+
+test('multi-timers, speaker reorder/edit, markdown projection, file replace/download, and legacy tar import', { timeout: 25_000 }, async (t) => {
+  const { api, secondApi } = await testApis(t);
+  const created = await request(api, '/meetings', { json: { title: '遗留基线补齐验证会场' } });
+  const owner = cookie(created);
+  const meeting = await json<OwnerAccess>(created, 201);
+  const path = '/meetings/' + meeting.meetingId;
+  let rev = meeting.snapshot.revision;
+  assert.equal(meeting.snapshot.timers.length, 1);
+
+  const projInvite = await json<Invitation>(await request(api, path + '/invites', { cookie: owner, json: { role: 'projector' } }), 201);
+  const projJoined = await request(api, '/invites/redeem', { json: { token: projInvite.token } });
+  const projector = cookie(projJoined);
+
+  // 1. 多独立计时器：创建、编辑、启动、投影、运行中禁改、投影中禁删、删除其他
+  const secondTimerId = randomUUID();
+  let snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: secondTimerId, expectedRevision: rev, command: { type: 'timers.create', label: '自由磋商', durationMs: 120_000 } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.equal(snap.timers.length, 2);
+
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'projection.publish', mode: 'timer', timerId: secondTimerId } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.equal(snap.published?.label, '自由磋商');
+
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'timers.start', timerId: secondTimerId } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.ok(snap.published?.deadlineMs);
+
+  await errorCode(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'timers.update', timerId: secondTimerId, label: '改名', durationMs: 60_000 } },
+  }), 409, 'TIMER_RUNNING');
+
+  await errorCode(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'timers.delete', timerId: secondTimerId } },
+  }), 409, 'TIMER_PUBLISHED');
+
+  // 2. 发言名单拖拽重排与行内改名（精确保持当前发言人并同步投影）
+  const listId = randomUUID();
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: listId, expectedRevision: rev, command: { type: 'speakers.create', name: '主发言名单', eachDurationMs: 60_000, totalDurationMs: 0 } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  for (const name of ['中国', '法国', '德国']) {
+    snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+      cookie: owner,
+      json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'speakers.add', listId, name } },
+    }), 200)).snapshot);
+    rev = snap.revision;
+  }
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'speakers.advance', listId } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.equal(snap.speakerLists[0]!.currentIndex, 1); // 当前为 法国
+
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'projection.publish', mode: 'speakers', listId } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+
+  // 把 index 2 ('德国') 拖拽到 index 0 -> ['德国', '中国', '法国']，当前发言人仍为 法国 (index 2)
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'speakers.reorder', listId, fromIndex: 2, toIndex: 0 } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.deepEqual(snap.speakerLists[0]!.entries, ['德国', '中国', '法国']);
+  assert.equal(snap.speakerLists[0]!.currentIndex, 2);
+  assert.deepEqual(snap.publishedSpeakerList?.entries, ['德国', '中国', '法国']);
+  assert.equal(snap.publishedSpeakerList?.currentIndex, 2);
+
+  // 行内修改 index 2 为 '法兰西共和国'
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'speakers.edit', listId, index: 2, name: '法兰西共和国' } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.equal(snap.publishedSpeakerList?.entries[2], '法兰西共和国');
+
+  // 3. Markdown 上传、投影、滚屏同步、原地覆盖替换、ETag 刷新与原文件下载
+  const mdV1 = Buffer.from('# 决议草案 v1\n\n原始正文内容', 'utf8');
+  const uploadMdRes = await fetch(`${api}/api${path}/files?name=${encodeURIComponent('决议草案.md')}`, {
+    method: 'POST',
+    headers: { cookie: owner, 'content-type': 'text/markdown' },
+    body: mdV1,
+  });
+  const uploadedMd = await json<{ file: { id: string; kind: string; version?: number }; snapshot: Snapshot }>(uploadMdRes, 201);
+  assert.equal(uploadedMd.file.kind, 'markdown');
+  assert.equal(uploadedMd.file.version, 1);
+  rev = controls(uploadedMd.snapshot).revision;
+
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'projection.publish-file', fileId: uploadedMd.file.id, scrollRatio: 0.4 } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.equal(snap.publishedFile?.kind, 'markdown');
+  assert.equal(snap.publishedFile?.scrollRatio, 0.4);
+  assert.equal(snap.publishedFile?.version, 1);
+
+  snap = controls((await json<{ snapshot: Snapshot }>(await request(api, path + '/commands', {
+    cookie: owner,
+    json: { commandId: randomUUID(), expectedRevision: rev, command: { type: 'projection.file-scroll', fileId: uploadedMd.file.id, scrollRatio: 0.75 } },
+  }), 200)).snapshot);
+  rev = snap.revision;
+  assert.equal(snap.publishedFile?.scrollRatio, 0.75);
+
+  const firstContent = await request(secondApi, `${path}/files/${uploadedMd.file.id}/content`, { cookie: projector });
+  assert.equal(firstContent.status, 200);
+  const etagV1 = firstContent.headers.get('etag');
+  assert.equal(await firstContent.text(), '# 决议草案 v1\n\n原始正文内容');
+
+  // 投影端不允许带 download=1 下载原文件，管理员允许
+  await errorCode(await request(secondApi, `${path}/files/${uploadedMd.file.id}/content?download=1`, { cookie: projector }), 403, 'FORBIDDEN');
+  const dlOwner = await request(secondApi, `${path}/files/${uploadedMd.file.id}/content?download=1`, { cookie: owner });
+  assert.equal(dlOwner.status, 200);
+  assert.match(dlOwner.headers.get('content-disposition') ?? '', /attachment;/);
+
+  // 原地覆盖替换：类型不匹配应被拒，同类型 Markdown 应递增版本并刷新投影
+  const wrongKindRes = await fetch(`${api}/api${path}/files/${uploadedMd.file.id}`, {
+    method: 'PUT',
+    headers: { cookie: owner, 'content-type': 'image/png' },
+    body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+  });
+  await errorCode(wrongKindRes, 400, 'FILE_KIND_MISMATCH');
+
+  const mdV2 = Buffer.from('# 决议草案 v2\n\n修正后的正文', 'utf8');
+  const replaceRes = await fetch(`${api}/api${path}/files/${uploadedMd.file.id}`, {
+    method: 'PUT',
+    headers: { cookie: owner, 'content-type': 'text/markdown' },
+    body: mdV2,
+  });
+  const replaced = await json<{ file: { id: string; version?: number }; snapshot: Snapshot }>(replaceRes, 200);
+  assert.equal(replaced.file.version, 2);
+  assert.equal(controls(replaced.snapshot).publishedFile?.version, 2);
+
+  // 使用旧 ETag 请求应返回 200 新内容（而非 304）
+  const refreshed = await fetch(`${secondApi}/api${path}/files/${uploadedMd.file.id}/content`, {
+    headers: { cookie: projector, 'if-none-match': etagV1! },
+  });
+  assert.equal(refreshed.status, 200);
+  assert.notEqual(refreshed.headers.get('etag'), etagV1);
+  assert.equal(await refreshed.text(), '# 决议草案 v2\n\n修正后的正文');
+
+  // 4. 旧版 TAR 归档检视与导入创建新云端委员会
+  const enc = new TextEncoder();
+  const varint32 = (n: number) => {
+    const out: number[] = [];
+    let v = n >>> 0;
+    do { let b = v & 0x7f; v >>>= 7; if (v > 0) b |= 0x80; out.push(b); } while (v > 0);
+    return out;
+  };
+  const u32 = (v: number) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+  const u64 = (v: number) => [...u32(v), ...u32(0)];
+  const makeWal = (pairs: Array<[string, unknown]>) => {
+    const body = [...u64(1), ...u32(pairs.length)];
+    for (const [k, val] of pairs) {
+      const kb = enc.encode(k);
+      const vb = enc.encode(JSON.stringify(val));
+      body.push(1, ...varint32(kb.length), ...kb, ...varint32(vb.length), ...vb);
+    }
+    return new Uint8Array([0, 0, 0, 0, body.length & 0xff, (body.length >>> 8) & 0xff, 1, ...body]);
+  };
+  const makeTar = (entries: Array<{ name: string; data: Uint8Array }>) => {
+    const parts: Uint8Array[] = [];
+    for (const { name, data } of entries) {
+      const h = new Uint8Array(512);
+      h.set(enc.encode(name).subarray(0, 100), 0);
+      h.set(enc.encode('0000644\0'), 100);
+      h.set(enc.encode(`${data.length.toString(8).padStart(11, '0')}\0`), 124);
+      h.set(enc.encode('        '), 148);
+      h[156] = 48;
+      h.set(enc.encode('ustar\0'), 257);
+      let s = 0;
+      for (let i = 0; i < 512; ++i) s += h[i]!;
+      h.set(enc.encode(`${s.toString(8).padStart(6, '0')}\0 `), 148);
+      parts.push(h);
+      if (data.length) {
+        parts.push(data);
+        const pad = (512 - (data.length % 512)) % 512;
+        if (pad) parts.push(new Uint8Array(pad));
+      }
+    }
+    parts.push(new Uint8Array(1024));
+    return Buffer.concat(parts);
+  };
+
+  const legacyTar = makeTar([
+    { name: 'storage/main.db/000001.log', data: makeWal([['list', [{ id: 'c1', name: '旧版联大一委' }]]]) },
+    {
+      name: 'storage/c1.db/000001.log',
+      data: makeWal([
+        ['seats', [{ name: '中国', present: true }, { name: '日本', present: false }]],
+        ['timers', [{ id: 'tm1', name: '茶歇倒计时', type: 'standalone' }, { id: 'tlc', name: 'sp1', type: 'list-current' }]],
+        ['timer:tm1', 300],
+        ['timer:tm1:left', 180],
+        ['timer:tlc', 90],
+        ['timer:tlc:left', 90],
+        ['lists', [{ id: 'sp1', name: '主发言名单' }]],
+        ['list:sp1:seats', [{ name: '中国', uid: '1' }]],
+        ['list:sp1:ptr', 0],
+        ['votes', [{ id: 'vt1', name: '旧草案表决', rounds: 2, target: -1 }]],
+        ['vote:vt1:status', { iteration: 1, running: false }],
+        ['vote:vt1:matrix', [{ name: '中国', vote: 1 }]],
+        ['files', [{ id: 'fl1', name: '会议背景.md', type: 'text/markdown' }]],
+      ]),
+    },
+    { name: 'storage/c1.files/fl1', data: enc.encode('# 背景文件\n来自旧版 Console Lite') },
+  ]);
+
+  const inspectRes = await fetch(`${api}/api/meetings/import-legacy?inspect=1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-tar' },
+    body: legacyTar,
+  });
+  const inspected = await json<{ conferences: Array<{ id: string; name: string; seatCount: number; fileCount: number }> }>(inspectRes, 200);
+  assert.equal(inspected.conferences.length, 1);
+  assert.equal(inspected.conferences[0]!.name, '旧版联大一委');
+  assert.equal(inspected.conferences[0]!.seatCount, 2);
+  assert.equal(inspected.conferences[0]!.fileCount, 1);
+
+  const importRes = await fetch(`${api}/api/meetings/import-legacy?conferenceId=c1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-tar' },
+    body: legacyTar,
+  });
+  const importedCookie = cookie(importRes);
+  const imported = await json<OwnerAccess & { warnings: string[] }>(importRes, 201);
+  assert.equal(imported.snapshot.title, '旧版联大一委');
+  assert.equal(imported.snapshot.seats.length, 2);
+  assert.equal(imported.snapshot.timers[0]!.label, '茶歇倒计时');
+  assert.equal(imported.snapshot.timers[0]!.remainingMs, 180_000);
+  assert.equal(imported.snapshot.speakerLists[0]!.name, '主发言名单');
+  assert.equal(imported.snapshot.votes[0]!.title, '旧草案表决');
+  assert.equal(imported.snapshot.files[0]!.kind, 'markdown');
+  const importedMd = await request(api, `/meetings/${imported.meetingId}/files/${imported.snapshot.files[0]!.id}/content`, { cookie: importedCookie });
+  assert.equal(importedMd.status, 200);
+  assert.equal(await importedMd.text(), '# 背景文件\n来自旧版 Console Lite');
+});
+
+test('review regressions: timer isolation, last timer guard, scroll/file security, download headers and legacy errors', { timeout: 20_000 }, async (t) => {
+  const { api } = await testApis(t);
+  const created = await request(api, '/meetings', { json: { title: '审查回归测试' } });
+  const owner = cookie(created);
+  let snap = (await json<OwnerAccess>(created, 201)).snapshot;
+  const meetingId = snap.meetingId;
+  const cmd = async (c: CommandRequest['command'], actor = owner) => {
+    const res = await request(api, `/meetings/${meetingId}/commands`, {
+      cookie: actor,
+      json: { commandId: randomUUID(), expectedRevision: snap.revision, command: c },
+    });
+    if (res.status === 200) snap = (await json<{ snapshot: ControlSnapshot }>(res, 200)).snapshot;
+    return res;
+  };
+
+  // 1. 禁止删除最后一个计时器
+  const onlyTimerId = snap.timers[0]!.id;
+  await errorCode(await cmd({ type: 'timers.delete', timerId: onlyTimerId }), 409, 'TIMER_LAST_ONE');
+
+  // 2. 创建同名同时长第二个计时器并发布，旧 timer.start 不得劫持投影
+  const secondRes = await cmd({ type: 'timers.create', label: snap.timers[0]!.label, durationMs: snap.timers[0]!.durationMs });
+  assert.equal(secondRes.status, 200);
+  const secondId = snap.timers[1]!.id;
+  assert.equal((await cmd({ type: 'projection.publish', mode: 'timer', timerId: secondId })).status, 200);
+  assert.equal(snap.published?.id, secondId);
+  assert.equal((await cmd({ type: 'timer.start' })).status, 200);
+  assert.equal(snap.published?.id, secondId);
+  assert.equal(snap.published?.deadlineMs, null);
+  assert.equal((await cmd({ type: 'timer.pause' })).status, 200);
+
+  // 3. timers.update 同参数保存不重置已暂停的剩余时间
+  assert.equal((await cmd({ type: 'timers.start', timerId: secondId })).status, 200);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal((await cmd({ type: 'timers.pause', timerId: secondId })).status, 200);
+  const pausedRemaining = snap.timers.find((x) => x.id === secondId)!.remainingMs;
+  assert.ok(pausedRemaining < snap.timers.find((x) => x.id === secondId)!.durationMs);
+  assert.equal((await cmd({ type: 'timers.update', timerId: secondId, label: snap.timers[1]!.label, durationMs: snap.timers[1]!.durationMs })).status, 200);
+  assert.equal(snap.timers.find((x) => x.id === secondId)!.remainingMs, pausedRemaining);
+  assert.equal((await cmd({ type: 'projection.clear' })).status, 200);
+
+  // 4. speakers.reorder 移动当前发言者与 from < current && to >= current
+  const listCmd = await cmd({ type: 'speakers.create', name: '回归名单', eachDurationMs: 60_000, totalDurationMs: 0 });
+  assert.equal(listCmd.status, 200);
+  const listId = snap.speakerLists.at(-1)!.id;
+  for (const name of ['甲', '乙', '丙']) {
+    assert.equal((await cmd({ type: 'speakers.add', listId, name })).status, 200);
+  }
+  assert.equal((await cmd({ type: 'speakers.advance', listId })).status, 200); // currentIndex = 1 ('乙')
+  assert.equal((await cmd({ type: 'speakers.reorder', listId, fromIndex: 1, toIndex: 2 })).status, 200);
+  assert.equal(snap.speakerLists.find((l) => l.id === listId)!.currentIndex, 2);
+  assert.equal((await cmd({ type: 'speakers.reorder', listId, fromIndex: 0, toIndex: 2 })).status, 200);
+  assert.equal(snap.speakerLists.find((l) => l.id === listId)!.currentIndex, 1);
+  assert.equal(snap.speakerLists.find((l) => l.id === listId)!.entries[1], '乙');
+
+  // 5. Markdown NUL 字节拒绝 + 合法上传 + download 忽略 If-None-Match 且含安全响应头
+  const badMd = await fetch(`${api}/api/meetings/${meetingId}/files?name=bad.md&pageCount=1`, {
+    method: 'POST',
+    headers: { cookie: owner, 'content-type': 'text/markdown' },
+    body: Buffer.from([0x23, 0x00, 0x41]),
+  });
+  await errorCode(badMd, 400, 'INVALID_FILE_TYPE');
+
+  const specialName = "Draft (1)'s*note.md";
+  const goodMd = await fetch(`${api}/api/meetings/${meetingId}/files?name=${encodeURIComponent(specialName)}&pageCount=1`, {
+    method: 'POST',
+    headers: { cookie: owner, 'content-type': 'text/markdown' },
+    body: Buffer.from('# Test\nLine 2', 'utf8'),
+  });
+  const uploaded = await json<{ file: { id: string }; snapshot: ControlSnapshot }>(goodMd, 201);
+  snap = uploaded.snapshot;
+  const mdId = uploaded.file.id;
+
+  // 未发布时滚屏返 409；发布后越界值返 400
+  await errorCode(await cmd({ type: 'projection.file-scroll', fileId: mdId, scrollRatio: 0.5 }), 409, 'FILE_NOT_PUBLISHED');
+  assert.equal((await cmd({ type: 'projection.publish-file', fileId: mdId, page: 1 })).status, 200);
+  await errorCode(await cmd({ type: 'projection.file-scroll', fileId: mdId, scrollRatio: 1.5 }), 400, 'INVALID_REQUEST');
+
+  // 投影端无权 PUT 替换或 ?download=1 下载
+  const projInv = await json<{ token: string }>(await request(api, `/meetings/${meetingId}/invites`, { cookie: owner, json: { role: 'projector' } }), 201);
+  const projRedeem = await request(api, '/invites/redeem', { json: { token: projInv.token } });
+  const projCookie = cookie(projRedeem);
+  await errorCode(await fetch(`${api}/api/meetings/${meetingId}/files/${mdId}?pageCount=1`, {
+    method: 'PUT',
+    headers: { cookie: projCookie, 'content-type': 'text/markdown' },
+    body: Buffer.from('# Hacked', 'utf8'),
+  }), 403, 'FORBIDDEN');
+  await errorCode(await request(api, `/meetings/${meetingId}/files/${mdId}/content?download=1`, { cookie: projCookie }), 403, 'FORBIDDEN');
+
+  // 管理员 ?download=1 忽略 If-None-Match，并检验 CSP 与 RFC 5987 编码
+  const firstRead = await request(api, `/meetings/${meetingId}/files/${mdId}/content`, { cookie: owner });
+  const etag = firstRead.headers.get('etag')!;
+  const dl = await fetch(`${api}/api/meetings/${meetingId}/files/${mdId}/content?download=1`, {
+    headers: { cookie: owner, 'if-none-match': etag },
+  });
+  assert.equal(dl.status, 200);
+  assert.equal(dl.headers.get('cache-control'), 'private, no-store');
+  assert.match(dl.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+  const cd = dl.headers.get('content-disposition') ?? '';
+  assert.match(cd, /filename\*=UTF-8''/);
+  assert.doesNotMatch(cd.split("filename*=UTF-8''")[1] ?? '', /['()*]/);
+
+  // 封存后禁止 PUT 替换文件
+  assert.equal((await cmd({ type: 'meeting.archive' })).status, 200);
+  await errorCode(await fetch(`${api}/api/meetings/${meetingId}/files/${mdId}?pageCount=1`, {
+    method: 'PUT',
+    headers: { cookie: owner, 'content-type': 'text/markdown' },
+    body: Buffer.from('# Archived', 'utf8'),
+  }), 409, 'MEETING_ARCHIVED');
+
+  // 6. import-legacy 损坏包 (400) 与不存在 conferenceId (404)
+  await errorCode(await fetch(`${api}/api/meetings/import-legacy?inspect=1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-tar' },
+    body: Buffer.from('not-a-tar'),
+  }), 400, 'LEGACY_ARCHIVE_INVALID');
 });

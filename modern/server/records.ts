@@ -137,6 +137,10 @@ ${record.speakerLists.length ? record.speakerLists.map(speakerListHtml).join('\n
 ${record.rounds.length ? record.rounds.map(roundHtml).join('\n') : '<p>暂无已结束的表决。</p>'}
 </section>
 <section><h2>会议资料</h2>
-${record.files.length ? table(['资料名称', '类型', '页数'], record.files.map((file) => [file.name, file.kind === 'pdf' ? 'PDF' : '图片', file.kind === 'pdf' ? `${file.pageCount} 页` : '1 张'])) : '<p>暂无上传资料。</p>'}
+${record.files.length ? table(['资料名称', '类型', '页数'], record.files.map((file) => [
+  file.name,
+  file.kind === 'pdf' ? 'PDF' : file.kind === 'markdown' ? 'Markdown' : '图片',
+  file.kind === 'pdf' ? `${file.pageCount} 页` : file.kind === 'markdown' ? '文档' : '1 张',
+])) : '<p>暂无上传资料。</p>'}
 </section></main></html>`;
 }

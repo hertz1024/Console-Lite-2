@@ -24,6 +24,8 @@ export type SpeakerCommand =
   | { type: 'speakers.configure'; listId: string; name?: string; eachDurationMs: number; totalDurationMs: number }
   | { type: 'speakers.delete'; listId: string }
   | { type: 'speakers.add'; listId?: string; name: string }
+  | { type: 'speakers.edit'; listId: string; index: number; name: string }
+  | { type: 'speakers.reorder'; listId: string; fromIndex: number; toIndex: number }
   | { type: 'speakers.remove'; listId?: string; index: number }
   | { type: 'speakers.start'; listId: string }
   | { type: 'speakers.pause'; listId: string }
@@ -163,9 +165,49 @@ export function applySpeakerCommand(
         speech: settleSpeech(target.speech, now),
       });
     }
+    case 'speakers.edit': {
+      const target = findSpeakerList(lists, command.listId);
+      if (!Number.isInteger(command.index) || command.index < 0 || command.index >= target.entries.length) {
+        throw new AppError(404, 'SPEAKER_NOT_FOUND', '未找到此发言者。');
+      }
+      if (target.entries[command.index] === command.name) return { lists };
+      return replaceList(lists, {
+        ...target,
+        entries: target.entries.with(command.index, command.name),
+        speech: settleSpeech(target.speech, now),
+      });
+    }
+    case 'speakers.reorder': {
+      const target = findSpeakerList(lists, command.listId);
+      if (!Number.isInteger(command.fromIndex) || !Number.isInteger(command.toIndex)
+          || command.fromIndex < 0 || command.toIndex < 0
+          || command.fromIndex >= target.entries.length || command.toIndex >= target.entries.length) {
+        throw new AppError(404, 'SPEAKER_NOT_FOUND', '未找到此发言者。');
+      }
+      if (command.fromIndex === command.toIndex) return { lists };
+      const entries = [...target.entries];
+      const [moved] = entries.splice(command.fromIndex, 1);
+      entries.splice(command.toIndex, 0, moved!);
+      let currentIndex = target.currentIndex;
+      if (currentIndex < target.entries.length) {
+        if (currentIndex === command.fromIndex) {
+          currentIndex = command.toIndex;
+        } else if (command.fromIndex < currentIndex && command.toIndex >= currentIndex) {
+          currentIndex -= 1;
+        } else if (command.fromIndex > currentIndex && command.toIndex <= currentIndex) {
+          currentIndex += 1;
+        }
+      }
+      return replaceList(lists, {
+        ...target,
+        entries,
+        currentIndex,
+        speech: settleSpeech(target.speech, now),
+      });
+    }
     case 'speakers.remove': {
       const target = findSpeakerList(lists, command.listId);
-      if (command.index >= target.entries.length) {
+      if (!Number.isInteger(command.index) || command.index < 0 || command.index >= target.entries.length) {
         throw new AppError(404, 'SPEAKER_NOT_FOUND', '未找到此发言者。');
       }
       const entries = target.entries.filter((_, index) => index !== command.index);
