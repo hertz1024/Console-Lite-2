@@ -124,12 +124,14 @@ async function confirmRename(seat: Seat) {
 <template>
   <section class="view-section" aria-labelledby="seats-title">
     <div class="section-heading">
-      <div>
-        <h2 id="seats-title">席位</h2>
-        <p v-if="seats.length" class="hint seats-summary">出席 {{ counts.present }} · 缺席 {{ counts.absent }} · 未点名 {{ counts.unmarked }}</p>
+      <div class="title-with-action">
+        <h1 id="seats-title" class="view-title">席位</h1>
+        <button class="button button--embedded" type="button" :aria-expanded="editing" aria-controls="roster-editor"
+          :disabled="!enabled" @click="editing = !editing">
+          编辑名单 <span class="material-icons" aria-hidden="true">edit</span>
+        </button>
       </div>
-      <button class="button button--quiet" type="button" :aria-expanded="editing" aria-controls="roster-editor"
-        :disabled="!enabled" @click="editing = !editing">编辑名单</button>
+      <p v-if="seats.length" class="hint seats-summary">出席 {{ counts.present }} · 缺席 {{ counts.absent }} · 未点名 {{ counts.unmarked }}</p>
     </div>
     <form v-show="editing" id="roster-editor" class="roster-form" @submit.prevent="saveSeats">
       <label>编辑席位名单
@@ -166,12 +168,10 @@ async function confirmRename(seat: Seat) {
         </div>
         <div v-else class="legacy-row seat-row" :class="{ 'legacy-row--active': seat.status === 'present' }" :data-status="seat.status">
           <label class="attendance-main">
+            <input class="attendance-checkbox" type="checkbox" :checked="seat.status === 'present'" :disabled="!enabled" :aria-label="`${seat.name} 出席`"
+              @click.prevent="togglePresent(seat)">
             <span>{{ seat.name }}</span>
-            <span class="attendance-toggle">
-              <input type="checkbox" :checked="seat.status === 'present'" :disabled="!enabled" :aria-label="`${seat.name} 出席`"
-                @click.prevent="togglePresent(seat)">
-              <span>{{ statusLabels[seat.status] }}</span>
-            </span>
+            <span class="attendance-status" :class="{ 'sr-only': seat.status !== 'absent' }">{{ statusLabels[seat.status] }}</span>
           </label>
           <div class="seat-row-actions">
             <button class="button button--quiet" type="button" :aria-pressed="seat.status === 'absent'"

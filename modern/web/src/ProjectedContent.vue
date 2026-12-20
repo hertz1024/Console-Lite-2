@@ -23,51 +23,86 @@ const current = computed(() => props.speakerList?.entries[props.speakerList.curr
 const next = computed(() => props.speakerList?.entries[props.speakerList.currentIndex + 1])
 const speech = computed(() => props.speakerList ? speechState(props.speakerList.speech, props.now) : null)
 const ballots: Record<Ballot, string> = { yes: '赞成', no: '反对', abstain: '弃权' }
-const ballotOrder = ['yes', 'no', 'abstain'] as const
-watch([list, () => props.speakerList?.currentIndex], ([element]) => {
-  const active = element?.querySelector('.legacy-row--active')
-  if (!element || !active) return
-  const row = active.getBoundingClientRect()
-  const view = element.getBoundingClientRect()
-  if (row.top < view.top || row.bottom > view.bottom) {
-    element.scrollTop += row.top - view.top - view.height / 3
+function shortFileName(name: string) {
+  return name.replace(/\.(?:pdf|md|markdown|png|jpe?g|gif|webp|bmp)$/i, '').trim() || name
+}
+const voteProgressMetrics = computed(() => {
+  const frame = props.vote
+  if (!frame || !frame.records.length) return null
+  const total = frame.records.length
+  const yes = (frame.tally.yes / total) * 100
+  const no = (frame.tally.no / total) * 100
+  const abstain = (frame.tally.abstain / total) * 100
+  const target = frame.target !== null && frame.target > 0 && frame.target <= total ? (frame.target / total) * 100 : null
+  return { yes, no, abstain, target }
+})
+function onQueueWheel(event: WheelEvent) {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  if (el.scrollWidth > el.clientWidth && el.scrollHeight <= el.clientHeight + 1 && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    el.scrollLeft += event.deltaY
+    event.preventDefault()
   }
-}, { flush: 'post' })
+}
+watch(
+  [list, () => props.speakerList?.id, () => props.speakerList?.currentIndex, () => props.speakerList?.entries.length],
+  ([element, id], [, prevId]) => {
+    if (!element) return
+    if (id !== prevId) {
+      element.scrollLeft = 0
+      element.scrollTop = 0
+    }
+    const active = element.querySelector('.legacy-row--active')
+    if (!active) return
+    const row = active.getBoundingClientRect()
+    const view = element.getBoundingClientRect()
+    if (row.left < view.left || row.right > view.right) {
+      element.scrollLeft += row.left - view.left - view.width / 3
+    }
+    if (row.top < view.top || row.bottom > view.bottom) {
+      element.scrollTop += row.top - view.top - view.height / 3
+    }
+  },
+  { flush: 'post' },
+)
 </script>
 
 <template>
-  <div class="projected-content" :class="{ 'electronic-vote': vote?.method === 'electronic', 'projected-content--vote': vote, 'projected-content--file': file }">
+  <div class="projected-content" :class="{ 'electronic-vote': vote?.method === 'electronic', 'projected-content--vote': vote }">
     <div v-if="status" class="screen-status" role="status">
       <span>{{ status }}</span>
       <slot name="status-action" />
     </div>
-    <div class="screen-field" :class="{ 'screen-field--vote': vote, 'screen-field--file': file }">
+    <div class="screen-field" :class="{ 'screen-field--vote': vote, 'screen-field--file': file, 'screen-field--speakers': speakerList }">
       <TimerFace v-if="timer" :timer="timer" :now="now" projection />
       <FileStage v-else-if="file && meetingId" :meeting-id="meetingId" :file-id="file.fileId" :kind="file.kind" :name="file.name" :page="file.page" :version="file.version" :scroll-ratio="file.scrollRatio" projection />
       <div v-else-if="vote" class="projected-vote-body">
-        <ul class="legacy-list projected-queue projected-vote" aria-label="已发布的逐席表决">
+        <ul class="legacy-list projected-queue projected-vote" aria-label="已发布的逐席表决" @wheel="onQueueWheel">
           <li v-for="entry in vote.records" :key="entry.name" class="legacy-row vote-record" :data-ballot="entry.ballot ?? 'pending'">
             <span>{{ entry.name }}</span>
-            <span class="queue-member-state">{{ entry.ballot ? ballots[entry.ballot] : '未投' }}</span>
+            <span class="sr-only">{{ entry.ballot ? ballots[entry.ballot] : '未投' }}</span>
           </li>
         </ul>
-        <div v-if="vote.records.length" class="projected-vote-progress" aria-hidden="true">
-          <span v-for="ballot in ballotOrder" :key="ballot" :data-ballot="ballot"
-            :style="{ width: (vote.tally[ballot] * 100 / vote.records.length) + '%' }"></span>
-          <span v-if="vote.target !== null && vote.target <= vote.records.length" class="vote-target-marker"
-            :style="{ left: (vote.target * 100 / vote.records.length) + '%' }"></span>
+        <div v-if="voteProgressMetrics" class="projected-vote-progress" aria-hidden="true">
+          <div class="projected-vote-track">
+            <span class="projected-vote-bar" data-ballot="yes" :style="{ width: voteProgressMetrics.yes + '%' }"></span>
+            <span class="projected-vote-bar" data-ballot="no" :style="{ width: voteProgressMetrics.no + '%', right: voteProgressMetrics.abstain + '%' }"></span>
+            <span class="projected-vote-bar" data-ballot="abstain" :style="{ width: voteProgressMetrics.abstain + '%' }"></span>
+          </div>
+          <span v-if="voteProgressMetrics.target !== null" class="vote-target-marker"
+            :style="{ left: voteProgressMetrics.target + '%' }"></span>
         </div>
       </div>
-      <ol v-else-if="speakerList?.entries.length" ref="list" class="legacy-list projected-queue" aria-label="已投影发言名单">
+      <ol v-else-if="speakerList?.entries.length" ref="list" class="legacy-list projected-queue" aria-label="已投影发言名单" @wheel="onQueueWheel">
         <li v-for="(entry, index) in speakerList.entries" :key="index" class="legacy-row"
-          :class="{ 'legacy-row--active': index === speakerList.currentIndex }">
+          :class="{ 'legacy-row--active': index === speakerList.currentIndex, 'projected-speaker--spoken': index < speakerList.currentIndex }">
           <span>{{ entry }}</span>
-          <span v-if="index === speakerList.currentIndex" class="queue-member-state">当前发言</span>
+          <span v-if="index === speakerList.currentIndex" class="sr-only">当前发言</span>
         </li>
       </ol>
       <div v-else class="screen-brand">Console Lite</div>
     </div>
-    <div v-if="committee" class="screen-footer" :class="{ 'screen-footer--speakers': speakerList }">
+    <div v-if="committee" class="screen-footer">
       <div v-if="vote" class="screen-topic screen-topic--vote">
         <span class="material-icons" aria-hidden="true">thumbs_up_down</span>
         <div class="screen-vote-title">
@@ -78,12 +113,14 @@ watch([list, () => props.speakerList?.currentIndex], ([element]) => {
       <div v-else-if="speakerList" class="screen-topic screen-topic--speakers">
         <span class="material-icons" aria-hidden="true">record_voice_over</span>
         <span class="screen-list-name">{{ speakerList.name }}</span>
-        <span v-if="current" class="screen-current">{{ current }}</span>
-        <span v-if="next" class="screen-next">{{ next }}</span>
+        <span v-if="current || next" class="screen-speaker-focus">
+          <span v-if="current" class="screen-current">{{ current }}</span>
+          <span v-if="next" class="screen-next">{{ next }}</span>
+        </span>
       </div>
       <div v-else-if="file" class="screen-topic screen-topic--file">
         <span class="material-icons" aria-hidden="true">{{ file.kind === 'markdown' ? 'description' : 'insert_drive_file' }}</span>
-        <span class="screen-file-name">{{ file.name }}</span>
+        <span class="screen-file-name" :title="file.name">{{ shortFileName(file.name) }}</span>
         <span v-if="file.kind === 'pdf'" class="screen-file-page">第 {{ file.page }} / {{ file.pageCount }} 页</span>
       </div>
       <span v-else class="screen-topic">{{ committee }}</span>
@@ -99,7 +136,7 @@ watch([list, () => props.speakerList?.currentIndex], ([element]) => {
           <span role="timer">{{ formatClock(speech.totalMs) }}</span>
         </span>
       </div>
-      <AttendanceStrip v-else :attendance="attendance" />
+      <AttendanceStrip v-else-if="!file" :attendance="attendance" />
     </div>
   </div>
 </template>

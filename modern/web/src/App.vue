@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   ApiError, meetingPath, request,
   type BatchInviteRequest, type BatchInviteResult, type Command, type CommandRequest, type ControlSnapshot, type Device, type Invitation,
@@ -16,9 +16,26 @@ import VoteTally from './VoteTally.vue'
 import VoterView from './VoterView.vue'
 import { formatClock, speechState } from './speech'
 
+function asyncSectionFallback(title: string, note: string) {
+  return () => h('section', { class: 'view-section' }, [
+    h('h1', { class: 'view-title' }, title),
+    h('p', { class: 'hint', role: 'status' }, note),
+  ])
+}
+
 // 懒加载含拼音词典的视图，大幅压缩代表投票端与投影端首屏 JS 体积。
-const SeatsView = defineAsyncComponent(() => import('./SeatsView.vue'))
-const SpeakersView = defineAsyncComponent(() => import('./SpeakersView.vue'))
+const SeatsView = defineAsyncComponent({
+  loader: () => import('./SeatsView.vue'),
+  loadingComponent: asyncSectionFallback('席位', '正在载入席位视图…'),
+  errorComponent: asyncSectionFallback('席位', '载入失败，请检查网络后重试。'),
+  delay: 0,
+})
+const SpeakersView = defineAsyncComponent({
+  loader: () => import('./SpeakersView.vue'),
+  loadingComponent: asyncSectionFallback('发言名单', '正在载入发言名单…'),
+  errorComponent: asyncSectionFallback('发言名单', '载入失败，请检查网络后重试。'),
+  delay: 0,
+})
 
 const roles: Record<Role, string> = { owner: '管理员', editor: '编辑', projector: '投影', voter: '席位' }
 const venueClient = (window as Window & { consoleLiteCloud?: boolean }).consoleLiteCloud === true
@@ -887,8 +904,8 @@ onUnmounted(() => {
 
   <div v-else class="application">
     <main v-if="control" class="workspace">
-      <div class="workspace-heading">
-        <h1>{{ control.title }}</h1>
+      <div class="workspace-heading" :class="{ 'workspace-heading--compact': activeSection !== 'home' }">
+        <h1 v-if="activeSection === 'home'" class="view-title">{{ control.title }}</h1>
         <div class="topbar-tools">
           <span>{{ roles[control.role] }}</span>
           <span class="status" :data-online="connected" role="status">{{ connected ? '已同步' : '连接中断' }}</span>
@@ -900,7 +917,7 @@ onUnmounted(() => {
 
       <section v-if="isOwner && recoveryKey" class="recovery" aria-labelledby="recovery-title">
         <div>
-          <h2 id="recovery-title">保存恢复密钥</h2>
+          <component :is="activeSection === 'home' ? 'h2' : 'p'" id="recovery-title" class="recovery-title">保存恢复密钥</component>
           <p>新设备可用委员会 ID 和此密钥恢复管理。关闭前请妥善保存。</p>
         </div>
         <div class="meeting-id">
@@ -983,7 +1000,7 @@ onUnmounted(() => {
       <section v-else-if="activeSection === 'record' && isOwner" class="view-section meeting-record" aria-labelledby="record-title">
         <div class="section-heading record-heading">
           <div>
-            <h2 id="record-title">会议记录</h2>
+            <h1 id="record-title" class="view-title">会议记录</h1>
             <p class="hint">{{ archivedAt ? '封存于 ' + dateTime(archivedAt) : '会议开放中' }}</p>
           </div>
           <button class="button record-action" :disabled="!canSend || (!archivedAt && !!openVotes.length)" @click="changeLifecycle">
@@ -1025,7 +1042,7 @@ onUnmounted(() => {
 
       <section v-else-if="activeSection === 'projection'" class="view-section" aria-labelledby="projection-title">
         <div class="section-heading">
-          <h2 id="projection-title">现场投影</h2>
+          <h1 id="projection-title" class="view-title">现场投影</h1>
           <button class="button" :disabled="!canCommand || (!published && !publishedSpeakerList && !publishedVote && !publishedFile)" @click="sendCommand({ type: 'projection.clear' })">
             <span class="material-icons" aria-hidden="true">layers_clear</span> 清空投影
           </button>
@@ -1039,7 +1056,7 @@ onUnmounted(() => {
 
       <section v-else-if="activeSection === 'devices' && isOwner" class="view-section devices" aria-labelledby="devices-title">
         <div class="section-heading access-toolbar">
-          <h2 id="devices-title">设备与权限</h2>
+          <h1 id="devices-title" class="view-title">设备与权限</h1>
           <div class="actions">
             <button class="button" :disabled="!canInvite" @click="createInvite({ role: 'editor' })">创建编辑邀请</button>
             <button class="button" :disabled="!canInvite" @click="createInvite({ role: 'projector' })">创建投影邀请</button>
@@ -1092,7 +1109,7 @@ onUnmounted(() => {
         </div>
         <div class="access-lists">
           <section aria-labelledby="pending-invites-heading">
-            <h3 id="pending-invites-heading" class="access-heading">未使用邀请</h3>
+            <h2 id="pending-invites-heading" class="access-heading">未使用邀请</h2>
             <ul v-if="invites.length" class="legacy-list invite-list" aria-label="未使用邀请">
               <li v-for="item in invites" :key="item.id" class="legacy-row device-row">
                 <div>
@@ -1114,7 +1131,7 @@ onUnmounted(() => {
             <p v-else class="hint">{{ loadingAccess ? '正在更新邀请…' : '没有未使用的邀请。' }}</p>
           </section>
           <section aria-labelledby="joined-devices-heading">
-            <h3 id="joined-devices-heading" class="access-heading">已加入设备</h3>
+            <h2 id="joined-devices-heading" class="access-heading">已加入设备</h2>
             <ul v-if="devices.length" class="legacy-list device-list" aria-label="已加入设备">
               <li v-for="device in devices" :key="device.id" class="legacy-row device-row" :class="{ 'legacy-row--active': device.current }">
                 <div>
@@ -1140,9 +1157,10 @@ onUnmounted(() => {
       <div class="action-bar-inner">
         <AttendanceStrip :attendance="control.attendance" />
         <nav class="view-nav" aria-label="主席台">
-          <button v-for="section in visibleSections" :key="section.id" class="button nav-button" :aria-pressed="activeSection === section.id"
+          <button v-for="section in visibleSections" :key="section.id" class="button nav-button" :title="section.label" :aria-pressed="activeSection === section.id"
             @click="activeSection = section.id">
-            <span class="material-icons" aria-hidden="true">{{ section.icon }}</span> {{ section.label }}
+            <span class="material-icons" aria-hidden="true">{{ section.icon }}</span>
+            <span class="nav-label">{{ section.label }}</span>
           </button>
         </nav>
       </div>

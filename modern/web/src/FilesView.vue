@@ -390,21 +390,23 @@ const samePublishedPage = computed(() => {
 <template>
   <section v-if="!file" class="view-section" aria-labelledby="files-title">
     <div class="section-heading">
-      <h2 id="files-title">文件</h2>
-      <button class="button" type="button" :disabled="!enabled || uploading" @click="chooseFile">
-        <span class="material-icons" aria-hidden="true">add</span> {{ uploading ? '正在上传…' : '上传资料' }}
-      </button>
-      <input ref="picker" class="sr-only" type="file" aria-label="选择资料文件"
-        accept=".pdf,application/pdf,.md,.markdown,text/markdown,image/png,image/jpeg,image/gif,image/webp" @change="handleFileChange">
+      <div class="title-with-action">
+        <h1 id="files-title" class="view-title">文件</h1>
+        <button class="button button--embedded" type="button" :disabled="!enabled || uploading" @click="chooseFile">
+          {{ uploading ? '正在上传…' : '上传资料' }} <span class="material-icons" aria-hidden="true">add</span>
+        </button>
+        <input ref="picker" class="sr-only" type="file" aria-label="选择资料文件"
+          accept=".pdf,application/pdf,.md,.markdown,text/markdown,image/png,image/jpeg,image/gif,image/webp" @change="handleFileChange">
+      </div>
+      <div v-if="files.length > 1 || search" class="search-bar search-bar--inline" role="search">
+        <span class="material-icons" aria-hidden="true">search</span>
+        <input v-model="search" type="search" aria-label="搜索文件" placeholder="搜索文件名" @keydown.esc="search = ''">
+        <button v-if="search" class="button button--quiet icon-button" type="button" aria-label="清除搜索" @click="search = ''">
+          <span class="material-icons" aria-hidden="true">close</span>
+        </button>
+      </div>
     </div>
     <p v-if="uploadError" class="notice notice--warning" role="alert">{{ uploadError }}</p>
-    <div v-if="files.length > 1 || search" class="search-bar" role="search">
-      <span class="material-icons" aria-hidden="true">search</span>
-      <input v-model="search" type="search" aria-label="搜索文件" placeholder="搜索文件名或类型" @keydown.esc="search = ''">
-      <button v-if="search" class="button button--quiet" type="button" aria-label="清除搜索" @click="search = ''">
-        <span class="material-icons" aria-hidden="true">close</span>
-      </button>
-    </div>
     <ul v-if="filteredFiles.length" class="legacy-list" aria-label="会议资料列表">
       <li v-for="item in filteredFiles" :key="item.id">
         <button type="button" class="legacy-row summary-row file-list-row"
@@ -422,30 +424,30 @@ const samePublishedPage = computed(() => {
   </section>
 
   <section v-else class="view-section file-detail" aria-labelledby="file-detail-title">
-    <button class="button button--quiet vote-back" type="button" @click="activeId = ''">
-      <span class="material-icons" aria-hidden="true">keyboard_arrow_left</span> 文件列表
-    </button>
     <div class="section-heading file-heading">
-      <div>
-        <h2 id="file-detail-title">{{ file.name }}</h2>
-        <p v-if="isPublished" class="hint file-status-note">正在投影<template v-if="(file.version ?? 1) > 1"> · 版本 {{ file.version }}</template></p>
-        <p v-else-if="publishedFile" class="hint file-status-note">正在预览，现场仍显示「{{ publishedFile.name }}」</p>
-      </div>
-    </div>
-    <p v-if="uploadError" class="notice notice--warning" role="alert">{{ uploadError }}</p>
-    <div class="file-toolbar">
-      <div v-if="file.kind === 'pdf'" class="actions file-pager" aria-label="翻页">
-        <button class="button" type="button" :disabled="previewPage <= 1 || (isPublished && !enabled)"
-          @click="goPage(previewPage - 1)">上一页</button>
-        <span class="file-page-indicator">第 {{ previewPage }} / {{ file.pageCount }} 页</span>
-        <button class="button" type="button" :disabled="previewPage >= file.pageCount || (isPublished && !enabled)"
-          @click="goPage(previewPage + 1)">下一页</button>
-      </div>
-      <div v-else-if="file.kind === 'markdown'" class="actions file-pager" aria-label="文档翻屏">
-        <button class="button" type="button" :disabled="isPublished && !enabled" @click="stageRef?.stepMarkdown(-1)">上一屏</button>
-        <button class="button" type="button" :disabled="isPublished && !enabled" @click="stageRef?.stepMarkdown(1)">下一屏</button>
+      <div class="title-with-back">
+        <button class="button icon-button back-icon" type="button" title="返回文件列表" @click="activeId = ''">
+          <span class="material-icons" aria-hidden="true">keyboard_arrow_left</span>
+          <span class="sr-only">文件列表</span>
+        </button>
+        <div>
+          <h1 id="file-detail-title" class="view-title">{{ file.name }}</h1>
+          <p v-if="isPublished" class="hint file-status-note">正在投影<template v-if="(file.version ?? 1) > 1"> · 版本 {{ file.version }}</template></p>
+          <p v-else-if="publishedFile" class="hint file-status-note">正在预览，现场仍显示「{{ publishedFile.name }}」</p>
+        </div>
       </div>
       <div class="actions file-actions">
+        <template v-if="file.kind === 'pdf'">
+          <button class="button button--quiet" type="button" :disabled="previewPage <= 1 || (isPublished && !enabled)"
+            @click="goPage(previewPage - 1)">上一页</button>
+          <span class="file-page-indicator">第 {{ previewPage }} / {{ file.pageCount }} 页</span>
+          <button class="button button--quiet" type="button" :disabled="previewPage >= file.pageCount || (isPublished && !enabled)"
+            @click="goPage(previewPage + 1)">下一页</button>
+        </template>
+        <template v-else-if="file.kind === 'markdown'">
+          <button class="button button--quiet" type="button" :disabled="isPublished && !enabled" @click="stageRef?.stepMarkdown(-1)">上一屏</button>
+          <button class="button button--quiet" type="button" :disabled="isPublished && !enabled" @click="stageRef?.stepMarkdown(1)">下一屏</button>
+        </template>
         <button class="button button--quiet" type="button" :disabled="!enabled || replacing" @click="chooseReplaceFile">
           <span class="material-icons" aria-hidden="true">edit</span> {{ replacing ? '正在替换…' : '替换文件' }}
         </button>
@@ -455,11 +457,14 @@ const samePublishedPage = computed(() => {
           :path="`${meetingPath(meetingId)}/files/${encodeURIComponent(file.id)}/content?download=1`"
           :fallback-name="file.name" label="下载原文件" />
         <button class="button button--quiet button--danger" type="button" :disabled="!enabled || isPublished" @click="deleteFile">删除资料</button>
-        <button class="button button--primary file-publish" type="button" :disabled="!enabled || samePublishedPage" @click="publishCurrent">
-          <span class="material-icons" aria-hidden="true">cast</span> {{ samePublishedPage ? '正在投影' : '发布到投影' }}
+        <button class="button icon-button" :class="{ 'icon-button--active': samePublishedPage }" type="button"
+          :title="samePublishedPage ? '正在投影' : '发布到投影'" :disabled="!enabled || samePublishedPage" @click="publishCurrent">
+          <span class="material-icons" aria-hidden="true">{{ samePublishedPage ? 'cast_connected' : 'cast' }}</span>
+          <span class="sr-only">{{ samePublishedPage ? '正在投影' : '发布到投影' }}</span>
         </button>
       </div>
     </div>
+    <p v-if="uploadError" class="notice notice--warning" role="alert">{{ uploadError }}</p>
     <div class="file-stage-dropzone" :class="{ 'file-stage-dropzone--active': draggingReplace }"
       @dragover.prevent="enabled && !replacing && (draggingReplace = true)"
       @dragleave="handleReplaceDragLeave"

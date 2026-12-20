@@ -180,6 +180,7 @@ function buildScene(meeting, mode, file, options = {}) {
           ...base,
           speakerListId: DEFAULT_SPEAKER_LIST_ID,
           listName: MODES.speakers,
+          spoken: [],
           speaker: meeting.currentSpeaker,
           queue: [...meeting.speakers],
           speech: { current: { ...meeting.speech.current }, total: { ...meeting.speech.total } },
@@ -190,6 +191,9 @@ function buildScene(meeting, mode, file, options = {}) {
         ? meeting.speech : target.speech;
       const speaker = target.currentIndex >= 0 && target.currentIndex < target.entries.length
         ? target.entries[target.currentIndex] : '';
+      const spoken = target.currentIndex > 0
+        ? target.entries.slice(0, Math.min(target.currentIndex, target.entries.length))
+        : [];
       const queue = target.currentIndex < 0
         ? [...target.entries]
         : target.entries.slice(target.currentIndex + 1);
@@ -197,6 +201,7 @@ function buildScene(meeting, mode, file, options = {}) {
         ...base,
         speakerListId: target.id,
         listName: target.name,
+        spoken,
         speaker,
         queue,
         speech: { current: { ...sourceSpeech.current }, total: { ...sourceSpeech.total } },

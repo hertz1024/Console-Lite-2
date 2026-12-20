@@ -53,33 +53,37 @@
 
         <section data-editor="timer" hidden>
           <div class="collection-bar">
+            <button id="timer-new" class="embedded" type="button">新建计时器<i class="material-icons" aria-hidden="true">add</i></button>
             <div class="search-field" id="timer-search-wrap" hidden>
               <i class="material-icons" aria-hidden="true">search</i>
               <input id="timer-search" type="search" aria-label="搜索计时器" placeholder="搜索计时器">
             </div>
-            <button id="timer-new" class="embedded" type="button">新建计时器<i class="material-icons" aria-hidden="true">add</i></button>
           </div>
           <p id="timer-expired-notice" class="feedback" role="status"></p>
           <ul id="timer-list" class="list record-list compact-picker" aria-label="计时器列表"></ul>
-          <div class="timer-readout">
-            <strong id="timer-reading" class="timer-reading">01:30</strong>
-            <div class="timer-actions">
-              <button id="timer-toggle" type="button" aria-label="开始" title="开始"><i class="material-icons" aria-hidden="true">play_arrow</i></button>
-              <button id="timer-reset" type="button" aria-label="重置" title="重置"><i class="material-icons" aria-hidden="true">replay</i></button>
+          <div class="timer-workbench">
+            <div class="timer-readout">
+              <strong id="timer-reading" class="timer-reading">01:30</strong>
+              <div class="timer-actions">
+                <button id="timer-toggle" class="light" type="button" aria-label="开始" title="开始"><i class="material-icons" aria-hidden="true">play_arrow</i></button>
+                <button id="timer-reset" class="light" type="button" aria-label="重置" title="重置"><i class="material-icons" aria-hidden="true">replay</i></button>
+              </div>
             </div>
-          </div>
-          <label class="plain-field">计时标题<input id="timer-label" maxlength="80" placeholder="发言时间"></label>
-          <form id="timer-form">
-            <div class="timer-fields">
-              <label>分钟<input id="timer-minutes" type="number" inputmode="numeric" min="0" max="1439" required></label>
-              <label>秒<input id="timer-seconds" type="number" inputmode="numeric" min="0" max="59" required></label>
-              <button type="submit">设定</button>
+            <div class="timer-inline-editor">
+              <label class="timer-title-field">计时标题<input id="timer-label" maxlength="80" placeholder="发言时间"></label>
+              <form id="timer-form">
+                <div class="timer-fields">
+                  <label>分钟<input id="timer-minutes" type="number" inputmode="numeric" min="0" max="1439" required></label>
+                  <label>秒<input id="timer-seconds" type="number" inputmode="numeric" min="0" max="59" required></label>
+                  <button type="submit">设定</button>
+                </div>
+              </form>
+              <div class="timer-presets" aria-label="计时预设">
+                <button type="button" data-duration="30">30 秒</button>
+                <button type="button" data-duration="60">1 分钟</button>
+                <button type="button" data-duration="90">1 分 30 秒</button>
+              </div>
             </div>
-          </form>
-          <div class="timer-presets" aria-label="计时预设">
-            <button type="button" data-duration="30">30 秒</button>
-            <button type="button" data-duration="60">1 分钟</button>
-            <button type="button" data-duration="90">1 分 30 秒</button>
           </div>
         </section>
 

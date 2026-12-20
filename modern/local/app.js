@@ -97,20 +97,27 @@ function renderQuorum(target, counts) {
   }
 }
 
-function addStageRecords(body, records, moreLabel, vote = false) {
+function shortFileName(name = '') {
+  return name.replace(/\.(?:pdf|md|markdown|png|jpe?g|gif|webp|bmp)$/i, '').trim() || name;
+}
+
+function addStageRecords(body, records, vote = false) {
   const list = element('ul', '', 'stage-records');
-  for (const record of records.slice(0, 18)) {
+  for (const record of records) {
     const row = element('li');
     row.append(element('span', record.name));
-    if (vote) row.append(element('span', VOTES[record.status], 'stage-ballot-name'));
+    if (vote) row.append(element('span', VOTES[record.status], 'sr-only'));
     row.dataset.status = record.status ?? '';
     list.append(row);
   }
+  list.addEventListener('wheel', (event) => {
+    if (list.scrollWidth > list.clientWidth && list.scrollHeight <= list.clientHeight + 1 && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      list.scrollLeft += event.deltaY;
+      event.preventDefault();
+    }
+  }, { passive: false });
   body.classList.add('stage-record-body');
   body.append(list);
-  if (records.length > 18) {
-    body.append(element('p', `另有 ${records.length - 18} ${moreLabel}`, 'stage-meta'));
-  }
 }
 
 function setTally(container, labels, order, counts, target) {
@@ -127,15 +134,26 @@ function setTally(container, labels, order, counts, target) {
 function voteProgress(scene) {
   const progress = element('div', '', 'stage-vote-progress');
   progress.setAttribute('aria-hidden', 'true');
-  for (const status of ['yes', 'no', 'abstain']) {
-    const segment = element('span');
-    segment.dataset.status = status;
-    segment.style.width = `${scene.tally[status] / scene.records.length * 100}%`;
-    progress.append(segment);
-  }
-  if (scene.target && scene.target <= scene.records.length) {
+  const total = scene.records.length;
+  const track = element('div', '', 'stage-vote-track');
+  const yesPct = total ? (scene.tally.yes / total) * 100 : 0;
+  const noPct = total ? (scene.tally.no / total) * 100 : 0;
+  const abstainPct = total ? (scene.tally.abstain / total) * 100 : 0;
+  const yesBar = element('span', '', 'stage-vote-bar');
+  yesBar.dataset.status = 'yes';
+  yesBar.style.width = `${yesPct}%`;
+  const noBar = element('span', '', 'stage-vote-bar');
+  noBar.dataset.status = 'no';
+  noBar.style.width = `${noPct}%`;
+  noBar.style.right = `${abstainPct}%`;
+  const abstainBar = element('span', '', 'stage-vote-bar');
+  abstainBar.dataset.status = 'abstain';
+  abstainBar.style.width = `${abstainPct}%`;
+  track.append(yesBar, noBar, abstainBar);
+  progress.append(track);
+  if (scene.target && scene.target <= total) {
     const marker = element('span', '', 'stage-vote-target');
-    marker.style.left = `${scene.target / scene.records.length * 100}%`;
+    marker.style.left = `${(scene.target / total) * 100}%`;
     progress.append(marker);
   }
   return progress;
@@ -202,19 +220,22 @@ function renderStage(stage, scene) {
   } else if (scene.mode === 'speakers') {
     title = scene.listName || MODES.speakers;
     glyph = MODE_ICONS.speakers;
-    const records = scene.queue.map((name) => ({ name }));
-    if (scene.speaker) records.unshift({ name: scene.speaker, status: 'current' });
-    addStageRecords(body, records, '位候场');
+    const records = [
+      ...(scene.spoken ?? []).map((name) => ({ name, status: 'spoken' })),
+      ...(scene.speaker ? [{ name: scene.speaker, status: 'current' }] : []),
+      ...scene.queue.map((name) => ({ name })),
+    ];
+    addStageRecords(body, records);
     titleStrip.append(icon(glyph), element('h2', title));
     const active = element('div', '', 'stage-speaker-context');
     active.append(element('strong', scene.speaker || '等待发言'));
-    if (scene.queue.length) active.append(element('span', `下一位 ${scene.queue[0]}`));
+    if (scene.queue.length) active.append(element('span', scene.queue[0]));
     counters.replaceWith(active);
     if (scene.speech) appendSpeechClocks(footer, scene.speech);
     return;
   } else if (scene.mode === 'files') {
     glyph = scene.file?.kind === 'markdown' ? 'description' : 'insert_drive_file';
-    title = scene.file?.name || '文件';
+    title = scene.file?.name ? shortFileName(scene.file.name) : '文件';
     if (scene.file?.page) title += ` · ${scene.file.page} / ${scene.file.pageCount}`;
     body.classList.add('stage-file');
     counters.remove();
@@ -239,7 +260,7 @@ function renderStage(stage, scene) {
     const voting = scene.mode === 'vote';
     glyph = MODE_ICONS[scene.mode];
     title = voting ? scene.question : '点名结果';
-    addStageRecords(body, scene.records, '个席位', voting);
+    addStageRecords(body, scene.records, voting);
     if (voting && scene.records.length) body.append(voteProgress(scene));
     const tally = element('div', '', 'stage-tally');
     const labels = voting ? VOTES : ATTENDANCE;
@@ -521,9 +542,23 @@ async function consoleApp() {
     const active = meeting.votes.find((vote) => vote.rounds.at(-1)?.closed === false);
     const vote = active ? buildVoteScene(meeting, active.id) : null;
     document.querySelector('[data-navigate="vote"]').dataset.voteId = active?.id ?? '';
-    homeRow('home-vote', vote, vote
-      ? `${vote.question}  ${vote.tally.yes} 赞成 / ${vote.tally.no} 反对 / ${vote.tally.abstain} 弃权`
-      : '无活跃投票');
+    const voteRow = byId('home-vote');
+    voteRow.dataset.active = String(Boolean(vote));
+    if (vote) {
+      voteRow.setAttribute('aria-label', `${vote.question}，赞成 ${vote.tally.yes}，反对 ${vote.tally.no}，弃权 ${vote.tally.abstain}`);
+      voteRow.replaceChildren(
+        element('span', vote.question, 'home-vote-title'),
+        element('span', ' '),
+        element('span', String(vote.tally.yes), 'home-vote-yes'),
+        element('span', ' / ', 'home-vote-sep'),
+        element('span', String(vote.tally.no), 'home-vote-no'),
+        element('span', ' / ', 'home-vote-sep'),
+        element('span', String(vote.tally.abstain)),
+      );
+    } else {
+      voteRow.removeAttribute('aria-label');
+      voteRow.textContent = '无活跃投票';
+    }
     renderQuorum(byId('quorum'), attendance(meeting.seats));
   }
 
@@ -739,12 +774,11 @@ async function consoleApp() {
   }
 
   function renderTimerList() {
-    const showMulti = meeting.timers.length > 1 || Boolean(timerSearch);
-    byId('timer-search-wrap').hidden = !showMulti;
+    const showSearch = meeting.timers.length > 1 || Boolean(timerSearch);
+    byId('timer-search-wrap').hidden = !showSearch;
     const list = byId('timer-list');
-    list.hidden = !showMulti;
+    list.hidden = false;
     list.replaceChildren();
-    if (!showMulti) return;
     const query = timerSearch.trim().toLowerCase();
     const filtered = query
       ? meeting.timers.filter((t) => (t.label || '计时器').toLowerCase().includes(query))
@@ -1178,15 +1212,15 @@ async function consoleApp() {
       const labelNode = nameBtn;
 
       const actions = element('div', '', 'record-actions');
-      if (isCurrent) actions.append(element('span', '当前发言', 'speaker-state'));
-      else if (isSpoken) actions.append(element('span', '已发言', 'speaker-state'));
+      if (isCurrent) actions.append(element('span', '当前发言', 'sr-only'));
+      else if (isSpoken) actions.append(element('span', '已发言', 'sr-only'));
 
       actions.append(
         actionButton('↑', `上移 ${name}`, () => reorderSpeaker(activeList, index, index - 1), index === 0),
         actionButton('↓', `下移 ${name}`, () => reorderSpeaker(activeList, index, index + 1), index === activeList.entries.length - 1),
         actionButton('移除', `移除 ${name}`, () => removeSpeakerAt(activeList, index)),
       );
-      const row = recordRow(labelNode, actions, isCurrent ? 'current' : '');
+      const row = recordRow(labelNode, actions, isCurrent ? 'current' : isSpoken ? 'spoken' : '');
       row.draggable = true;
       row.addEventListener('dragstart', (event) => {
         draggingSpeakerIndex = index;
