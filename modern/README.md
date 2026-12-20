@@ -1,6 +1,6 @@
 # Console Lite 新版
 
-本地 Console Lite 用于单机会议演示，Console Lite Cloud 用于云端协作与会场联动。两套应用分别打包并保存各自的数据。主席台保留原来的白底、底栏、名单和字体，文字、控件和投影根据当前窗口大小缩放。旧 Electron 代码留在上一级，用于对照流程和数据格式。
+本地 Console Lite 用于单机会议演示，Console Lite Cloud 用于云端协作与会场联动。两套应用分别打包并保存各自的数据。主席台保留原来的白底、底栏、名单和字体，文字、控件和投影根据当前窗口大小缩放。2019 原始 Electron 3 旧版源码归档在 `legacy` 分支，用于历史对照与迁移参考。
 
 需要 Node.js 24 LTS 或以上版本。以下命令均从 `modern/` 运行。
 
@@ -61,7 +61,7 @@ npm start
 - **会后记录、备份与删除**　管理员打开顶部「会议记录」，可下载离线 HTML（含三态出席、多份发言名单、已结束表决与资料清单）、整场逐席 CSV，以及不含密钥的整场 JSON 备份快照。管理员和编辑也可以在投票页单独下载已结束的一轮 CSV。独立客户端通过系统保存窗口选择文件位置。管理员也可在同一页面永久删除本场会议及其全部授权和资料。
 - **封存与重新开放**　结束所有进行中的表决后，管理员可以封存会议。封存暂停所有计时与发言名单时钟、撤销未使用的邀请，并将会议设为只读。已授权设备可继续查看，投影保留正式画面（含已发布资料）。管理员重新开放后，已授权设备可恢复操作，暂停的计时需要手动继续。
 
-公开入口（建会、恢复、兑换）内置滑动窗口限流，可通过环境变量 `TRUST_PROXY`、`RATE_LIMIT_WINDOW_MS`、`RATE_LIMIT_CREATE_MAX`、`RATE_LIMIT_RECOVER_MAX`、`RATE_LIMIT_REDEEM_MAX` 调整。运维定期清理可执行 `npm run db:cleanup -- --dry-run` 预览，确认后去掉 `--dry-run`；如需按天清理已封存或长期不活动会议，可显式传入 `--archived-days=N` 或 `--inactive-days=N`。
+公开入口（建会、恢复、兑换）内置滑动窗口限流（IPv6 自动按 `/64` 归并），可通过环境变量 `TRUST_PROXY`、`RATE_LIMIT_WINDOW_MS`、`RATE_LIMIT_CREATE_MAX`、`RATE_LIMIT_RECOVER_MAX`、`RATE_LIMIT_REDEEM_MAX` 调整；多人同出口 NAT 会场可通过 `SSE_LIMIT_PER_IP`、`SSE_LIMIT_PER_MEETING`、`SSE_LIMIT_TOTAL` 调整实时连接上限；数据库连接池与静态资源目录支持 `PG_POOL_MAX` 与 `STATIC_DIR`。运维定期清理可执行 `npm run db:cleanup -- --dry-run` 预览，确认后去掉 `--dry-run`；如需按天清理已封存或长期不活动会议，可显式传入 `--archived-days=N` 或 `--inactive-days=N`。
 
 入口页提供「导入旧版」选项，可直接上传原版 Electron 导出的 `.tar` / `.tar.gz` 归档，选择其中任一委员会一次性迁移席位、多计时器、多发言名单、历史表决与支持放映的资料并生成新委员会与恢复密钥。
 

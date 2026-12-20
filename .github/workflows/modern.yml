@@ -2,9 +2,17 @@ name: Console Lite modern
 
 on: [push, pull_request, workflow_dispatch]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: modern
@@ -41,6 +49,7 @@ jobs:
 
   local:
     runs-on: windows-2025
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: modern
@@ -78,6 +87,9 @@ jobs:
             executable: Console Lite-darwin-x64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-x64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     defaults:
       run:
         working-directory: modern
@@ -90,6 +102,10 @@ jobs:
           cache-dependency-path: |
             modern/package-lock.json
             modern/desktop/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: electron-${{ matrix.target }}-${{ hashFiles('modern/desktop/package-lock.json') }}
       - run: npm ci
       - run: npm ci --prefix desktop
       - run: npm run build:desktop

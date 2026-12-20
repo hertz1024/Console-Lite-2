@@ -1,4 +1,4 @@
-"""Build frontend fonts from the legacy binaries with python + fonttools[woff]."""
+"""Build frontend font subsets from the shared repository fonts with python + fonttools[woff]."""
 from pathlib import Path
 
 from fontTools import subset

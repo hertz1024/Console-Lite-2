@@ -38,7 +38,6 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
-    "@types/markdown-it": "^14.2.0",
     "@types/node": "^24.19.2",
     "@types/pg": "^8.23.1",
     "@vitejs/plugin-vue": "^6.0.11",

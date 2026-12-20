@@ -64,11 +64,15 @@ function noticesAndPdfBuildPlugin(): Plugin {
     name: 'console-lite-notices',
     apply: 'build',
     async generateBundle() {
-      const pkgRoot = (specifier: string) => {
+      const markdownRequire = createRequire(require.resolve('markdown-it/package.json'));
+      const pkgRoot = (specifier: string, resolver = require) => {
         try {
-          return resolve(fileURLToPath(new URL('./', pathToFileURL(require.resolve(`${specifier}/package.json`)))));
+          return resolve(fileURLToPath(new URL('./', pathToFileURL(resolver.resolve(`${specifier}/package.json`)))));
         } catch {
-          return resolve(fileURLToPath(new URL(`./node_modules/${specifier}`, import.meta.url)));
+          const baseDir = resolver === markdownRequire
+            ? resolve(fileURLToPath(new URL('./', pathToFileURL(require.resolve('markdown-it/package.json')))), 'node_modules', specifier)
+            : resolve(fileURLToPath(new URL(`./node_modules/${specifier}`, import.meta.url)));
+          return baseDir;
         }
       };
       const [
@@ -82,11 +86,11 @@ function noticesAndPdfBuildPlugin(): Plugin {
         readFile(join(pkgRoot('vue'), 'LICENSE'), 'utf8'),
         readFile(join(pkgRoot('pinyin-pro'), 'LICENSE'), 'utf8'),
         readFile(join(pkgRoot('markdown-it'), 'LICENSE'), 'utf8'),
-        readFile(join(pkgRoot('entities'), 'LICENSE'), 'utf8'),
-        readFile(join(pkgRoot('linkify-it'), 'LICENSE'), 'utf8'),
-        readFile(join(pkgRoot('mdurl'), 'LICENSE'), 'utf8'),
-        readFile(join(pkgRoot('punycode.js'), 'LICENSE-MIT.txt'), 'utf8'),
-        readFile(join(pkgRoot('uc.micro'), 'LICENSE.txt'), 'utf8'),
+        readFile(join(pkgRoot('entities', markdownRequire), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('linkify-it', markdownRequire), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('mdurl', markdownRequire), 'LICENSE'), 'utf8'),
+        readFile(join(pkgRoot('punycode.js', markdownRequire), 'LICENSE-MIT.txt'), 'utf8'),
+        readFile(join(pkgRoot('uc.micro', markdownRequire), 'LICENSE.txt'), 'utf8'),
       ]);
 
       const extraPdfLicenses: string[] = [];

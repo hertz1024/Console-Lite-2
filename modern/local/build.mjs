@@ -57,11 +57,15 @@ const pack = {
   assets: pdfAssets,
 };
 const pdfRuntime = gzipSync(JSON.stringify(pack)).toString('base64');
-const pkgRoot = (specifier) => {
+const markdownPkgUrl = pathToFileURL(require.resolve('markdown-it/package.json'));
+const markdownRequire = createRequire(markdownPkgUrl);
+const pkgRoot = (specifier, resolver = require) => {
   try {
-    return new URL('./', pathToFileURL(require.resolve(`${specifier}/package.json`)));
+    return new URL('./', pathToFileURL(resolver.resolve(`${specifier}/package.json`)));
   } catch {
-    return fromLocal(`../node_modules/${specifier}/`);
+    return resolver === markdownRequire
+      ? new URL(`./node_modules/${specifier}/`, markdownPkgUrl)
+      : fromLocal(`../node_modules/${specifier}/`);
   }
 };
 const [
@@ -74,11 +78,11 @@ const [
   readPdf('LICENSE', 'utf8'),
   readFile(new URL('LICENSE', pkgRoot('pinyin-pro')), 'utf8'),
   readFile(new URL('LICENSE', pkgRoot('markdown-it')), 'utf8'),
-  readFile(new URL('LICENSE', pkgRoot('entities')), 'utf8'),
-  readFile(new URL('LICENSE', pkgRoot('linkify-it')), 'utf8'),
-  readFile(new URL('LICENSE', pkgRoot('mdurl')), 'utf8'),
-  readFile(new URL('LICENSE-MIT.txt', pkgRoot('punycode.js')), 'utf8'),
-  readFile(new URL('LICENSE.txt', pkgRoot('uc.micro')), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('entities', markdownRequire)), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('linkify-it', markdownRequire)), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('mdurl', markdownRequire)), 'utf8'),
+  readFile(new URL('LICENSE-MIT.txt', pkgRoot('punycode.js', markdownRequire)), 'utf8'),
+  readFile(new URL('LICENSE.txt', pkgRoot('uc.micro', markdownRequire)), 'utf8'),
   ...legacyStyles.map((name) => readFile(fromLocal(name), 'utf8')),
 ]);
 const fonts = [
