@@ -1,0 +1,11 @@
+/dist/
+/.env
+/.env.*
+!/.env.example
+/node_modules/
+/desktop/node_modules/
+/cloud-desktop/node_modules/
+*.log
+*.clmeeting
+__pycache__/
+*.pyc

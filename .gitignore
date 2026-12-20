@@ -1,13 +1,32 @@
+# Dependencies & build outputs
 /node_modules
 /build
 npm-debug.log
+*.log
+coverage/
 
+# OS & editor files
 .DS_Store
+Thumbs.db
+Desktop.ini
 .*.sw[a-p]
+.vscode/
+.idea/
 
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Legacy storage & packaged artifacts
 /server/backend/storage/**/*.db/
 /server/backend/storage/**/*.files/
 /Console\ Lite*/
 /Console-Lite-*
+*.clmeeting
 
 /VERSION
