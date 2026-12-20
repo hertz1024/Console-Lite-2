@@ -159,10 +159,12 @@ function rollCallKey(event: KeyboardEvent) {
 <template>
   <section v-if="!vote" class="view-section" aria-labelledby="votes-title">
     <div class="section-heading">
-      <h2 id="votes-title">投票</h2>
-      <button class="button" :disabled="!enabled" :aria-expanded="creating" @click="creating = !creating">
-        <span class="material-icons" aria-hidden="true">add</span> 新建投票
-      </button>
+      <div class="title-with-action">
+        <h1 id="votes-title" class="view-title">投票</h1>
+        <button class="button button--embedded" :disabled="!enabled" :aria-expanded="creating" @click="creating = !creating">
+          新建投票 <span class="material-icons" aria-hidden="true">add</span>
+        </button>
+      </div>
     </div>
     <form v-if="creating" class="vote-form" @submit.prevent="createVote">
       <label>表决议题<input v-model="title" maxlength="120" required :disabled="!enabled"></label>
@@ -206,13 +208,16 @@ function rollCallKey(event: KeyboardEvent) {
   </section>
 
   <section v-else class="view-section vote-detail" aria-labelledby="vote-title">
-    <button class="button button--quiet vote-back" @click="activeId = ''">
-      <span class="material-icons" aria-hidden="true">keyboard_arrow_left</span> 投票列表
-    </button>
     <div class="section-heading vote-heading">
-      <div>
-        <h2 id="vote-title">{{ vote.title }}</h2>
-        <p class="hint vote-method-note">{{ vote.method === 'electronic' ? '电子记名表决' : '逐席唱票' }}</p>
+      <div class="title-with-back">
+        <button class="button icon-button back-icon" type="button" title="返回投票列表" @click="activeId = ''">
+          <span class="material-icons" aria-hidden="true">keyboard_arrow_left</span>
+          <span class="sr-only">投票列表</span>
+        </button>
+        <div class="vote-title-cluster">
+          <h1 id="vote-title" class="view-title">{{ vote.title }}</h1>
+          <span class="hint vote-method-note">{{ vote.method === 'electronic' ? '电子记名表决' : '逐席唱票' }}</span>
+        </div>
       </div>
       <div v-if="!round" class="actions">
         <button v-if="!vote.active" class="button" :disabled="!enabled" @click="startRound">开始第 {{ vote.rounds.length + 1 }} 轮</button>
@@ -235,14 +240,23 @@ function rollCallKey(event: KeyboardEvent) {
           <button v-if="canRecord && editable && cursor === null" class="button" :disabled="!enabled || !editable.tally.pending"
             @click="beginRollCall">逐席计票</button>
           <button v-if="!vote.active" class="button" :disabled="!enabled" @click="startRound">开始第 {{ vote.rounds.length + 1 }} 轮</button>
-          <button v-if="editable" class="button" :disabled="!enabled" @click="closeRound">结束本轮</button>
-          <button class="button button--primary vote-publish" :disabled="!enabled || isPublished"
+          <button v-if="editable" class="button" :disabled="!enabled" @click="closeRound">
+            <span class="material-icons" aria-hidden="true">done</span> 结束本轮
+          </button>
+          <button class="button icon-button" :class="{ 'icon-button--active': isPublished }" type="button"
+            :title="isPublished ? '正在投影' : '发布本轮'" :disabled="!enabled || isPublished"
             @click="submit({ type: 'projection.publish-vote', voteId: vote.id, round: round.round })">
-            <span class="material-icons" aria-hidden="true">cast</span> {{ isPublished ? '正在投影' : '发布本轮' }}
+            <span class="material-icons" aria-hidden="true">{{ isPublished ? 'cast_connected' : 'cast' }}</span>
+            <span class="sr-only">{{ isPublished ? '正在投影' : '发布本轮' }}</span>
           </button>
         </div>
       </div>
-      <VoteTally :result="round" />
+      <div class="vote-summary-bar">
+        <VoteTally :result="round" />
+        <button v-if="records.length" class="button button--quiet vote-sort-btn" type="button" :aria-pressed="groupByBallot" @click="groupByBallot = !groupByBallot">
+          {{ groupByBallot ? '当前：按票态分组（未投→赞→反→弃）' : '按票态分组排序' }}
+        </button>
+      </div>
       <div v-if="canRecord && editable && cursor !== null" ref="rollCall" tabindex="0" class="vote-roll-call legacy-row legacy-row--active"
         role="group" aria-label="逐席计票" @keydown="rollCallKey">
         <div>
@@ -261,15 +275,10 @@ function rollCallKey(event: KeyboardEvent) {
       </div>
       <p v-if="historyLoading" class="hint" role="status">正在读取该轮结果…</p>
       <button v-if="historyError" type="button" class="button button--quiet" @click="historyRetry++">重试读取该轮结果</button>
-      <div v-if="records.length" class="vote-sort-bar">
-        <button class="button button--quiet" type="button" :aria-pressed="groupByBallot" @click="groupByBallot = !groupByBallot">
-          {{ groupByBallot ? '当前：按票态分组（未投→赞→反→弃）' : '按票态分组排序' }}
-        </button>
-      </div>
       <ul v-if="displayedRecords.length" class="legacy-list vote-records" :class="{ 'electronic-vote': vote.method === 'electronic' }" aria-label="逐席结果">
         <li v-for="entry in displayedRecords" :key="entry.name" class="legacy-row vote-record" :data-ballot="entry.ballot ?? 'pending'">
           <span>{{ entry.name }}</span>
-          <select v-if="canRecord" :aria-label="`${entry.name} 的投票`" :value="entry.ballot ?? ''" :disabled="!enabled"
+          <select v-if="canRecord" class="quiet-select" :aria-label="`${entry.name} 的投票`" :value="entry.ballot ?? ''" :disabled="!enabled"
             @change="changeBallot(entry, $event)">
             <option value="">未投</option>
             <option v-for="(label, value) in labels" :key="value" :value="value">{{ label }}</option>

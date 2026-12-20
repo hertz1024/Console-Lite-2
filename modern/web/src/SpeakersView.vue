@@ -351,10 +351,19 @@ function listSummary(item: SpeakerList) {
 <template>
   <section v-if="!list" class="view-section" aria-labelledby="speakers-title">
     <div class="section-heading">
-      <h2 id="speakers-title">发言名单</h2>
-      <button class="button" :disabled="!enabled" :aria-expanded="creating" @click="creating = !creating; createError = ''">
-        <span class="material-icons" aria-hidden="true">add</span> 新建发言名单
-      </button>
+      <div class="title-with-action">
+        <h1 id="speakers-title" class="view-title">发言名单</h1>
+        <button class="button button--embedded" :disabled="!enabled" :aria-expanded="creating" @click="creating = !creating; createError = ''">
+          新建发言名单 <span class="material-icons" aria-hidden="true">add</span>
+        </button>
+      </div>
+      <div v-if="lists.length > 1 || search" class="search-bar search-bar--inline" role="search">
+        <span class="material-icons" aria-hidden="true">search</span>
+        <input v-model="search" type="search" aria-label="搜索发言名单" placeholder="搜索名单名称" @keydown.esc="search = ''">
+        <button v-if="search" class="button button--quiet icon-button" type="button" aria-label="清除搜索" @click="search = ''">
+          <span class="material-icons" aria-hidden="true">close</span>
+        </button>
+      </div>
     </div>
     <form v-if="creating" class="speaker-list-form" @submit.prevent="createList">
       <label>名单名称<input v-model="newName" maxlength="120" required :disabled="!enabled" placeholder="例如：主发言名单"></label>
@@ -376,13 +385,6 @@ function listSummary(item: SpeakerList) {
         <button type="button" class="button button--quiet" @click="creating = false">取消</button>
       </div>
     </form>
-    <div v-if="lists.length > 1 || search" class="search-bar" role="search">
-      <span class="material-icons" aria-hidden="true">search</span>
-      <input v-model="search" type="search" aria-label="搜索发言名单" placeholder="搜索名单名称" @keydown.esc="search = ''">
-      <button v-if="search" class="button button--quiet" type="button" aria-label="清除搜索" @click="search = ''">
-        <span class="material-icons" aria-hidden="true">close</span>
-      </button>
-    </div>
     <ul v-if="filteredLists.length" class="legacy-list" aria-label="发言名单列表">
       <li v-for="item in filteredLists" :key="item.id">
         <button type="button" class="legacy-row summary-row"
@@ -399,60 +401,64 @@ function listSummary(item: SpeakerList) {
   </section>
 
   <section v-else class="view-section speaker-detail" aria-labelledby="speaker-list-title">
-    <button class="button button--quiet vote-back" @click="activeId = ''">
-      <span class="material-icons" aria-hidden="true">keyboard_arrow_left</span> 发言名单列表
-    </button>
     <div class="section-heading speaker-heading">
-      <div>
-        <h2 id="speaker-list-title">{{ list.name }}</h2>
-        <p v-if="isPublished" class="hint speaker-status-note">
-          {{ needsRepublish ? '正在投影（名单配置或计时已修改，重新发布即可更新投影）' : '正在投影' }}
-        </p>
+      <div class="title-with-back">
+        <button class="button icon-button back-icon" type="button" title="返回发言名单列表" @click="activeId = ''">
+          <span class="material-icons" aria-hidden="true">keyboard_arrow_left</span>
+          <span class="sr-only">发言名单列表</span>
+        </button>
+        <div>
+          <h1 id="speaker-list-title" class="view-title">{{ list.name }}</h1>
+          <p v-if="isPublished" class="hint speaker-status-note">
+            {{ needsRepublish ? '正在投影（已修改，重新发布即可更新）' : '正在投影' }}
+          </p>
+        </div>
       </div>
-      <div v-if="state" class="speech-clocks" aria-label="发言计时">
-        <span class="speech-clock" :class="{ 'speech-clock--expired': state.currentExpired }" title="个人剩余">
-          <span class="material-icons" aria-hidden="true">person</span>
-          <strong role="timer" aria-label="个人剩余">{{ formatClock(state.currentMs) }}</strong>
-          <small>/ {{ formatClock(list.speech.current.durationMs) }}</small>
-        </span>
-        <span class="speech-clock" :class="{ 'speech-clock--expired': state.totalExpired }" title="全组剩余">
-          <span class="material-icons" aria-hidden="true">access_time</span>
-          <strong v-if="state.totalMs !== null" role="timer" aria-label="全组剩余">{{ formatClock(state.totalMs) }}</strong>
-          <strong v-else aria-label="全组剩余">不限</strong>
-          <small v-if="state.hasTotal">/ {{ formatClock(list.speech.total.durationMs) }}</small>
-        </span>
+      <div v-if="state" class="speaker-head-right">
+        <div class="speech-clocks" aria-label="发言计时">
+          <span class="speech-clock" :class="{ 'speech-clock--expired': state.currentExpired }" title="个人剩余">
+            <span class="material-icons" aria-hidden="true">person</span>
+            <strong role="timer" aria-label="个人剩余">{{ formatClock(state.currentMs) }}</strong>
+            <small>/ {{ formatClock(list.speech.current.durationMs) }}</small>
+          </span>
+          <span class="speech-clock" :class="{ 'speech-clock--expired': state.totalExpired }" title="全组剩余">
+            <span class="material-icons" aria-hidden="true">access_time</span>
+            <strong v-if="state.totalMs !== null" role="timer" aria-label="全组剩余">{{ formatClock(state.totalMs) }}</strong>
+            <strong v-else aria-label="全组剩余">不限</strong>
+            <small v-if="state.hasTotal">/ {{ formatClock(list.speech.total.durationMs) }}</small>
+          </span>
+        </div>
+        <div class="actions speaker-actions">
+          <button class="button icon-button" type="button" title="修改时长" :disabled="!enabled" :aria-expanded="editingSettings" @click="openSettings">
+            <span class="material-icons" aria-hidden="true">edit</span><span class="sr-only">修改时长</span>
+          </button>
+          <button v-if="state.running" class="button icon-button" type="button" title="暂停" :disabled="!enabled"
+            @click="submit({ type: 'speakers.pause', listId: list.id })">
+            <span class="material-icons" aria-hidden="true">pause</span><span class="sr-only">暂停</span>
+          </button>
+          <button v-else class="button icon-button" type="button" :title="state.canResume ? '继续' : '开始'" :disabled="!enabled || atEnd || state.totalExpired"
+            @click="submit({ type: 'speakers.start', listId: list.id })">
+            <span class="material-icons" aria-hidden="true">play_arrow</span><span class="sr-only">{{ state.canResume ? '继续' : '开始' }}</span>
+          </button>
+          <button class="button icon-button" type="button" title="下一位" :disabled="!enabled || atEnd" @click="advance(false)">
+            <span class="material-icons" aria-hidden="true">skip_next</span><span class="sr-only">下一位</span>
+          </button>
+          <button class="button button--embedded" type="button" :disabled="!enabled || atEnd || state.totalExpired" @click="advance(true)">
+            下一位并计时
+          </button>
+          <button class="button icon-button" type="button" title="重置个人" :disabled="!enabled"
+            @click="submit({ type: 'speakers.reset-current', listId: list.id })">
+            <span class="material-icons" aria-hidden="true">replay</span><span class="sr-only">重置个人</span>
+          </button>
+          <button class="button icon-button" :class="{ 'icon-button--active': isPublished && !needsRepublish }" type="button"
+            :title="needsRepublish ? '重新发布发言名单' : isPublished ? '正在投影' : '发布发言名单'"
+            :disabled="!enabled || (isPublished && !needsRepublish)"
+            @click="submit({ type: 'projection.publish', mode: 'speakers', listId: list.id })">
+            <span class="material-icons" aria-hidden="true">{{ isPublished && !needsRepublish ? 'cast_connected' : 'cast' }}</span>
+            <span class="sr-only">{{ needsRepublish ? '重新发布发言名单' : isPublished ? '正在投影' : '发布发言名单' }}</span>
+          </button>
+        </div>
       </div>
-    </div>
-
-    <div v-if="state" class="speaker-toolbar">
-      <div class="actions speaker-actions">
-        <button v-if="state.running" class="button" :disabled="!enabled"
-          @click="submit({ type: 'speakers.pause', listId: list.id })">
-          <span class="material-icons" aria-hidden="true">pause</span> 暂停
-        </button>
-        <button v-else class="button" :disabled="!enabled || atEnd || state.totalExpired"
-          @click="submit({ type: 'speakers.start', listId: list.id })">
-          <span class="material-icons" aria-hidden="true">play_arrow</span> {{ state.canResume ? '继续' : '开始' }}
-        </button>
-        <button class="button" :disabled="!enabled || atEnd" @click="advance(false)">
-          <span class="material-icons" aria-hidden="true">skip_next</span> 下一位
-        </button>
-        <button class="button" :disabled="!enabled || atEnd || state.totalExpired" @click="advance(true)">
-          下一位并计时
-        </button>
-        <button class="button" :disabled="!enabled"
-          @click="submit({ type: 'speakers.reset-current', listId: list.id })">
-          <span class="material-icons" aria-hidden="true">replay</span> 重置个人
-        </button>
-        <button class="button" :disabled="!enabled" :aria-expanded="editingSettings" @click="openSettings">
-          <span class="material-icons" aria-hidden="true">edit</span> 修改时长
-        </button>
-      </div>
-      <button class="button button--primary speaker-publish" :disabled="!enabled || (isPublished && !needsRepublish)"
-        @click="submit({ type: 'projection.publish', mode: 'speakers', listId: list.id })">
-        <span class="material-icons" aria-hidden="true">cast</span>
-        {{ needsRepublish ? '重新发布发言名单' : isPublished ? '正在投影' : '发布发言名单' }}
-      </button>
     </div>
 
     <form v-if="editingSettings" class="speaker-list-form speaker-settings-form" @submit.prevent="saveSettings">
@@ -483,6 +489,7 @@ function listSummary(item: SpeakerList) {
         class="legacy-row speaker-entry-row"
         :class="{
           'legacy-row--active': index === list.currentIndex,
+          'speaker-entry-row--spoken': index < list.currentIndex,
           'speaker-entry-row--dragging': draggingIndex === index,
           'speaker-entry-row--drop-target': dragOverIndex === index && draggingIndex !== null && draggingIndex !== index,
         }"
@@ -513,9 +520,9 @@ function listSummary(item: SpeakerList) {
         <template v-else>
           <button type="button" class="speaker-entry-name" :disabled="!enabled" :title="enabled ? '点击修改席位名称，可拖拽调整顺序' : undefined"
             @click="startEntryEdit(index, entry)">{{ entry }}</button>
-          <span v-if="index === list.currentIndex" class="queue-member-state">当前发言</span>
-          <span v-else-if="index < list.currentIndex" class="queue-member-state">已发言</span>
-          <span v-else class="queue-member-state">待发言</span>
+          <span v-if="index === list.currentIndex" class="sr-only">当前发言</span>
+          <span v-else-if="index < list.currentIndex" class="sr-only">已发言</span>
+          <span v-else class="sr-only">待发言</span>
           <div class="speaker-entry-actions">
             <button class="button button--quiet" type="button" :disabled="!enabled || index === 0"
               :aria-label="`上移 ${entry}`" @click="moveEntry(index, -1)">↑</button>
@@ -531,12 +538,11 @@ function listSummary(item: SpeakerList) {
 
     <form class="speaker-form" @submit.prevent="addSpeaker">
       <div class="ac-field">
-        <label>发言席位
-          <input v-model="speakerName" maxlength="120" required autocomplete="off"
-            placeholder="输入席位名或拼音（Tab 补全）" :disabled="!enabled"
-            @input="addAcOpen = true" @focus="addAcOpen = true" @blur="addAcOpen = false"
-            @keydown="handleAddKeydown">
-        </label>
+        <label class="sr-only" for="cloud-speaker-input">发言席位</label>
+        <input id="cloud-speaker-input" v-model="speakerName" maxlength="120" required autocomplete="off"
+          placeholder="添加发言席位（支持拼音，Tab 补全）" :disabled="!enabled"
+          @input="addAcOpen = true" @focus="addAcOpen = true" @blur="addAcOpen = false"
+          @keydown="handleAddKeydown">
         <ul v-if="addAcItems.length" class="ac-menu" role="listbox" aria-label="拼音补全候选">
           <li v-for="(item, acIdx) in addAcItems" :key="item" role="option" :aria-selected="acIdx === addAcIndex">
             <button type="button" class="ac-option" :class="{ 'ac-option--active': acIdx === addAcIndex }"
@@ -547,7 +553,7 @@ function listSummary(item: SpeakerList) {
           </li>
         </ul>
       </div>
-      <button class="button button--primary" type="submit" :disabled="!enabled || !speakerName.trim()">
+      <button class="button button--embedded" type="submit" :disabled="!enabled || !speakerName.trim()">
         <span class="material-icons" aria-hidden="true">add</span> 添加发言席位
       </button>
     </form>

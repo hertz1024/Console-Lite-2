@@ -161,10 +161,19 @@ async function deleteTimer(timer: StandaloneTimer) {
 <template>
   <section class="view-section" aria-labelledby="timer-title">
     <div class="section-heading">
-      <h2 id="timer-title">计时器</h2>
-      <button class="button" type="button" :disabled="!enabled" :aria-expanded="creating" @click="creating = !creating; createError = ''">
-        <span class="material-icons" aria-hidden="true">add</span> 添加计时器
-      </button>
+      <div class="title-with-action">
+        <h1 id="timer-title" class="view-title">计时器</h1>
+        <button class="button button--embedded" type="button" :disabled="!enabled" :aria-expanded="creating" @click="creating = !creating; createError = ''">
+          添加计时器 <span class="material-icons" aria-hidden="true">add</span>
+        </button>
+      </div>
+      <div v-if="timers.length > 1 || search" class="search-bar search-bar--inline" role="search">
+        <span class="material-icons" aria-hidden="true">search</span>
+        <input v-model="search" type="search" aria-label="搜索计时器" placeholder="搜索计时器" @keydown.esc="search = ''">
+        <button v-if="search" class="button button--quiet icon-button" type="button" aria-label="清除搜索" @click="search = ''">
+          <span class="material-icons" aria-hidden="true">close</span>
+        </button>
+      </div>
     </div>
 
     <div v-if="expiredNotices.length" class="notice timer-expired-banner" role="status">
@@ -185,14 +194,6 @@ async function deleteTimer(timer: StandaloneTimer) {
       <p v-if="createError" class="notice notice--warning timer-form-error" role="alert">{{ createError }}</p>
     </form>
 
-    <div v-if="timers.length > 1 || search" class="search-bar" role="search">
-      <span class="material-icons" aria-hidden="true">search</span>
-      <input v-model="search" type="search" aria-label="搜索计时器" placeholder="搜索计时器名称" @keydown.esc="search = ''">
-      <button v-if="search" class="button button--quiet" type="button" aria-label="清除搜索" @click="search = ''">
-        <span class="material-icons" aria-hidden="true">close</span>
-      </button>
-    </div>
-
     <p v-if="!connected" class="hint">上次确认状态，剩余时间为估算值。</p>
 
     <ul v-if="filteredTimers.length" class="legacy-list timer-list" aria-label="计时器列表">
@@ -200,29 +201,35 @@ async function deleteTimer(timer: StandaloneTimer) {
         <div class="legacy-row timer-row" :class="{ 'legacy-row--active': isRunning(timer) || isPublishedTimer(timer), 'draft-face--offline': !connected }">
           <TimerFace :timer="timer" :now="now" />
           <div class="actions timer-actions" :aria-label="`${timer.label === 'Timer' ? '计时器' : timer.label} 操作`">
-            <button v-if="isRunning(timer)" class="button" type="button" :disabled="!enabled"
+            <button v-if="isRunning(timer)" class="button icon-button" type="button" title="暂停" :disabled="!enabled"
               @click="submit({ type: 'timers.pause', timerId: timer.id })">
-              <span class="material-icons" aria-hidden="true">pause</span> 暂停
+              <span class="material-icons" aria-hidden="true">pause</span><span class="sr-only">暂停</span>
             </button>
-            <button v-else class="button" type="button" :disabled="!enabled"
+            <button v-else class="button icon-button" type="button" :title="canResume(timer) ? '继续' : isFinished(timer) ? '重新开始' : '开始'" :disabled="!enabled"
               @click="submit({ type: 'timers.start', timerId: timer.id })">
-              <span class="material-icons" aria-hidden="true">play_arrow</span> {{ canResume(timer) ? '继续' : isFinished(timer) ? '重新开始' : '开始' }}
+              <span class="material-icons" aria-hidden="true">play_arrow</span><span class="sr-only">{{ canResume(timer) ? '继续' : isFinished(timer) ? '重新开始' : '开始' }}</span>
             </button>
-            <button class="button" type="button" :disabled="!enabled"
+            <button class="button icon-button" type="button" title="重置" :disabled="!enabled"
               @click="submit({ type: 'timers.reset', timerId: timer.id })">
-              <span class="material-icons" aria-hidden="true">replay</span> 重置
+              <span class="material-icons" aria-hidden="true">replay</span><span class="sr-only">重置</span>
             </button>
-            <button class="button button--quiet" type="button" :disabled="!enabled || isRunning(timer)"
+            <button class="button icon-button" type="button" :title="`编辑 ${timer.label === 'Timer' ? '计时器' : timer.label}`" :disabled="!enabled || isRunning(timer)"
               :aria-label="`编辑 ${timer.label === 'Timer' ? '计时器' : timer.label}`" @click="startEdit(timer)">
-              <span class="material-icons" aria-hidden="true">edit</span> 编辑
+              <span class="material-icons" aria-hidden="true">edit</span>
             </button>
-            <button class="button button--primary" type="button" :disabled="!enabled || (isPublishedTimer(timer) && !needsRepublish(timer))"
+            <button class="button icon-button" :class="{ 'icon-button--active': isPublishedTimer(timer) && !needsRepublish(timer) }" type="button"
+              :title="needsRepublish(timer) ? '重新发布' : isPublishedTimer(timer) ? '正在投影' : '发布计时器'"
+              :disabled="!enabled || (isPublishedTimer(timer) && !needsRepublish(timer))"
               @click="submit({ type: 'projection.publish', mode: 'timer', timerId: timer.id })">
-              <span class="material-icons" aria-hidden="true">cast</span> {{ needsRepublish(timer) ? '重新发布' : isPublishedTimer(timer) ? '正在投影' : '发布计时器' }}
+              <span class="material-icons" aria-hidden="true">{{ isPublishedTimer(timer) && !needsRepublish(timer) ? 'cast_connected' : 'cast' }}</span>
+              <span class="sr-only">{{ needsRepublish(timer) ? '重新发布' : isPublishedTimer(timer) ? '正在投影' : '发布计时器' }}</span>
             </button>
-            <button v-if="timers.length > 1" class="button button--quiet button--danger" type="button"
+            <button v-if="timers.length > 1" class="button icon-button icon-button--subtle button--danger" type="button"
+              :title="`删除 ${timer.label === 'Timer' ? '计时器' : timer.label}`"
               :disabled="!enabled || isPublishedTimer(timer)"
-              :aria-label="`删除 ${timer.label === 'Timer' ? '计时器' : timer.label}`" @click="deleteTimer(timer)">删除</button>
+              :aria-label="`删除 ${timer.label === 'Timer' ? '计时器' : timer.label}`" @click="deleteTimer(timer)">
+              <span class="material-icons" aria-hidden="true">delete_outline</span>
+            </button>
           </div>
         </div>
         <form v-if="editingId === timer.id" class="timer-form timer-edit-form" @submit.prevent="saveEdit(timer)">
@@ -240,6 +247,5 @@ async function deleteTimer(timer: StandaloneTimer) {
       </li>
     </ul>
     <p v-else class="hint">{{ search ? '无搜索结果' : '无计时器' }}</p>
-    <p class="hint">发布后，已选计时器的开始、暂停和重置即时同步。修改显示名或时长后，重新发布即可更新投影。</p>
   </section>
 </template>
