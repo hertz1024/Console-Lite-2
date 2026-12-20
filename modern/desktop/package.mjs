@@ -53,9 +53,13 @@ try {
   } else {
     await mkdir(join(stage, 'local'));
     await mkdir(join(stage, 'dist'));
+    await mkdir(join(stage, 'common', 'legacy-import'), { recursive: true });
     await Promise.all([
       copyFile(join(here, '../local/model.js'), join(stage, 'local', 'model.js')),
       copyFile(join(here, '../local/votes.js'), join(stage, 'local', 'votes.js')),
+      copyFile(join(here, '../common/markdown-bytes.js'), join(stage, 'common', 'markdown-bytes.js')),
+      ...['index.js', 'leveldb.js', 'snappy.js', 'tar.js'].map((file) =>
+        copyFile(join(here, '../common/legacy-import', file), join(stage, 'common', 'legacy-import', file))),
       cp(join(dist, 'desktop-renderer'), join(stage, 'dist', 'desktop-renderer'), { recursive: true }),
     ]);
   }

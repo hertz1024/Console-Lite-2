@@ -43,7 +43,7 @@ watch([list, () => props.speakerList?.currentIndex], ([element]) => {
     </div>
     <div class="screen-field" :class="{ 'screen-field--vote': vote, 'screen-field--file': file }">
       <TimerFace v-if="timer" :timer="timer" :now="now" projection />
-      <FileStage v-else-if="file && meetingId" :meeting-id="meetingId" :file-id="file.fileId" :kind="file.kind" :name="file.name" :page="file.page" projection />
+      <FileStage v-else-if="file && meetingId" :meeting-id="meetingId" :file-id="file.fileId" :kind="file.kind" :name="file.name" :page="file.page" :version="file.version" :scroll-ratio="file.scrollRatio" projection />
       <div v-else-if="vote" class="projected-vote-body">
         <ul class="legacy-list projected-queue projected-vote" aria-label="已发布的逐席表决">
           <li v-for="entry in vote.records" :key="entry.name" class="legacy-row vote-record" :data-ballot="entry.ballot ?? 'pending'">
@@ -82,7 +82,7 @@ watch([list, () => props.speakerList?.currentIndex], ([element]) => {
         <span v-if="next" class="screen-next">{{ next }}</span>
       </div>
       <div v-else-if="file" class="screen-topic screen-topic--file">
-        <span class="material-icons" aria-hidden="true">insert_drive_file</span>
+        <span class="material-icons" aria-hidden="true">{{ file.kind === 'markdown' ? 'description' : 'insert_drive_file' }}</span>
         <span class="screen-file-name">{{ file.name }}</span>
         <span v-if="file.kind === 'pdf'" class="screen-file-page">第 {{ file.page }} / {{ file.pageCount }} 页</span>
       </div>

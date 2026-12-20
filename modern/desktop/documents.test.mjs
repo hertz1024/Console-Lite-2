@@ -121,9 +121,27 @@ test('newer recovery wins and an invalid import leaves the existing document int
   await writeFile(previous, JSON.stringify({ ...draft.meeting, version: 1, title: '早期会议', voteTitle: '早期投票' }));
   const imported = await resumed.open(previous);
   assert.equal(imported.draft.meeting.title, '早期会议');
-  assert.equal(imported.draft.meeting.version, 3);
+  assert.equal(imported.draft.meeting.version, 4);
   assert.equal(resumed.filename, null);
   assert.equal(imported.dirty, true);
+});
+
+test('documents supports markdown attachments and imports legacy tar archives safely', async (t) => {
+  const root = await workspace(t);
+  const store = new Documents(join(root, 'app'));
+  await store.restore();
+  const mdBytes = Buffer.from('# 议事规则\n正文段落', 'utf8');
+  const mdId = await store.putAttachment(mdBytes);
+  const target = join(root, 'md-meeting.clmeeting');
+  await store.save({
+    meeting: initialMeeting(),
+    mode: 'files',
+    selected: mdId,
+    files: [{ id: mdId, name: '规则.md', type: 'text/markdown', page: 1 }],
+  }, target);
+  const reopened = await store.open(target);
+  assert.equal(reopened.draft.files[0].type, 'text/markdown');
+  assert.equal((await store.readAttachment(reopened.draft.files[0].id)).toString('utf8'), '# 议事规则\n正文段落');
 });
 
 test('open rolls back written attachments when a later attachment is missing or corrupted', async (t) => {

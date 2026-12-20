@@ -15,6 +15,8 @@ const MAX_TIMER_SECONDS = 24 * 60 * 60 - 1;
 const STORAGE_KEY = 'console-lite-local-meeting-v1';
 const CHANNEL_KEY = 'console-lite-projector-session';
 const MESSAGE_CHANNEL = 'console-lite-stage';
+const DEFAULT_TIMER_ID = 'default-timer';
+const DEFAULT_SPEAKER_LIST_ID = 'default-speakers';
 
 function createClock(duration) {
   return { duration, remainingMs: duration * 1000, deadline: null };
@@ -24,20 +26,64 @@ function createSpeech(each = 90, total = 0) {
   return { current: createClock(each), total: createClock(total) };
 }
 
+function createTimerItem(label = '发言时间', duration = 90, id = DEFAULT_TIMER_ID) {
+  return { id, label, duration, remainingMs: duration * 1000, deadline: null };
+}
+
+function createSpeakerListItem(name = '主发言名单', each = 90, total = 0, id = DEFAULT_SPEAKER_LIST_ID) {
+  return { id, name, entries: [], currentIndex: -1, speech: createSpeech(each, total) };
+}
+
+function activeTimer(meeting) {
+  return meeting.timers?.find(({ id }) => id === meeting.selectedTimerId) ?? meeting.timers?.[0] ?? meeting.timer;
+}
+
+function activeSpeakerList(meeting) {
+  return meeting.speakerLists?.find(({ id }) => id === meeting.selectedSpeakerListId) ?? meeting.speakerLists?.[0];
+}
+
+function syncCompatFields(meeting) {
+  const timer = activeTimer(meeting);
+  if (timer) {
+    meeting.timer = {
+      label: timer.label,
+      duration: timer.duration,
+      remainingMs: timer.remainingMs,
+      deadline: timer.deadline,
+    };
+  }
+  const list = activeSpeakerList(meeting);
+  if (list) {
+    meeting.speech = list.speech;
+    meeting.currentSpeaker = list.currentIndex >= 0 && list.currentIndex < list.entries.length
+      ? list.entries[list.currentIndex] : '';
+    meeting.speakers = list.currentIndex < 0
+      ? [...list.entries]
+      : list.entries.slice(list.currentIndex + 1);
+  }
+  return meeting;
+}
+
 function initialMeeting() {
-  return {
-    version: 3,
+  const timer = createTimerItem('发言时间', 90, DEFAULT_TIMER_ID);
+  const speakerList = createSpeakerListItem('主发言名单', 90, 0, DEFAULT_SPEAKER_LIST_ID);
+  return syncCompatFields({
+    version: 4,
     title: '未命名会议',
     subtitle: '',
     detail: '',
-    timer: { label: '发言时间', duration: 90, remainingMs: 90_000, deadline: null },
-    speech: createSpeech(),
+    timers: [timer],
+    selectedTimerId: timer.id,
+    timer: { label: timer.label, duration: timer.duration, remainingMs: timer.remainingMs, deadline: null },
+    speakerLists: [speakerList],
+    selectedSpeakerListId: speakerList.id,
+    speech: speakerList.speech,
     currentSpeaker: '',
     speakers: [],
     seats: [],
     votes: [],
     selectedVoteId: null,
-  };
+  });
 }
 
 function remainingMs(timer, now = Date.now()) {
@@ -106,23 +152,63 @@ function buildVoteScene(meeting, voteId = meeting.selectedVoteId, roundNumber) {
   };
 }
 
-function buildScene(meeting, mode, file) {
+function buildScene(meeting, mode, file, options = {}) {
   const base = { mode, meeting: meeting.title.trim() || '未命名会议', attendance: attendance(meeting.seats) };
   switch (mode) {
-    case 'timer':
-      return { ...base, timer: { ...meeting.timer } };
-    case 'speakers':
+    case 'timer': {
+      const target = (options.timerId
+        ? meeting.timers?.find(({ id }) => id === options.timerId)
+        : activeTimer(meeting)) ?? meeting.timer;
+      if (!target) return null;
       return {
-        ...base, speaker: meeting.currentSpeaker, queue: [...meeting.speakers],
-        speech: { current: { ...meeting.speech.current }, total: { ...meeting.speech.total } },
+        ...base,
+        timerId: target.id ?? DEFAULT_TIMER_ID,
+        timer: {
+          label: target.label,
+          duration: target.duration,
+          remainingMs: target.remainingMs,
+          deadline: target.deadline,
+        },
       };
+    }
+    case 'speakers': {
+      const target = (options.speakerListId
+        ? meeting.speakerLists?.find(({ id }) => id === options.speakerListId)
+        : activeSpeakerList(meeting));
+      if (!target) {
+        return {
+          ...base,
+          speakerListId: DEFAULT_SPEAKER_LIST_ID,
+          listName: MODES.speakers,
+          speaker: meeting.currentSpeaker,
+          queue: [...meeting.speakers],
+          speech: { current: { ...meeting.speech.current }, total: { ...meeting.speech.total } },
+        };
+      }
+      const isSelected = target.id === meeting.selectedSpeakerListId;
+      const sourceSpeech = isSelected && meeting.speech && meeting.speech !== target.speech
+        ? meeting.speech : target.speech;
+      const speaker = target.currentIndex >= 0 && target.currentIndex < target.entries.length
+        ? target.entries[target.currentIndex] : '';
+      const queue = target.currentIndex < 0
+        ? [...target.entries]
+        : target.entries.slice(target.currentIndex + 1);
+      return {
+        ...base,
+        speakerListId: target.id,
+        listName: target.name,
+        speaker,
+        queue,
+        speech: { current: { ...sourceSpeech.current }, total: { ...sourceSpeech.total } },
+      };
+    }
     case 'seats': {
       const tally = { pending: 0, present: 0, voting: 0, absent: 0 };
       for (const seat of meeting.seats) tally[seat.status] += 1;
       return { ...base, tally, records: meeting.seats.map(({ name, status }) => ({ name, status })) };
     }
     case 'vote':
-      return buildVoteScene(meeting);
+      return buildVoteScene(meeting, options.voteId ?? meeting.selectedVoteId, options.round);
     case 'files':
       return { ...base, file: file ?? null };
     default:
@@ -143,34 +229,122 @@ function freezeScene(scene, now = Date.now()) {
 }
 
 function exportMeeting(meeting, now = Date.now()) {
-  const speech = { current: { ...meeting.speech.current }, total: { ...meeting.speech.total } };
-  pauseSpeech(speech, now);
-  return { ...meeting, speech, timer: { ...meeting.timer, remainingMs: remainingMs(meeting.timer, now), deadline: null } };
+  const timers = (meeting.timers?.length ? meeting.timers : [{ id: DEFAULT_TIMER_ID, ...meeting.timer }]).map((item) => ({
+    ...item,
+    remainingMs: remainingMs(item, now),
+    deadline: null,
+  }));
+  const speakerLists = (meeting.speakerLists?.length
+    ? meeting.speakerLists
+    : [{
+      id: DEFAULT_SPEAKER_LIST_ID,
+      name: '主发言名单',
+      entries: meeting.currentSpeaker ? [meeting.currentSpeaker, ...meeting.speakers] : [...meeting.speakers],
+      currentIndex: meeting.currentSpeaker ? 0 : -1,
+      speech: meeting.speech,
+    }]).map((list) => {
+    const baseSpeech = list.id === meeting.selectedSpeakerListId && meeting.speech && meeting.speech !== list.speech
+      ? meeting.speech : list.speech;
+    const speech = { current: { ...baseSpeech.current }, total: { ...baseSpeech.total } };
+    pauseSpeech(speech, now);
+    return { ...list, entries: [...list.entries], speech };
+  });
+  return syncCompatFields({
+    ...meeting,
+    version: 4,
+    timers,
+    selectedTimerId: timers.some(({ id }) => id === meeting.selectedTimerId) ? meeting.selectedTimerId : timers[0].id,
+    speakerLists,
+    selectedSpeakerListId: speakerLists.some(({ id }) => id === meeting.selectedSpeakerListId)
+      ? meeting.selectedSpeakerListId : speakerLists[0].id,
+    seats: meeting.seats.map((seat) => ({ ...seat })),
+    votes: meeting.votes.map((vote) => ({
+      ...vote,
+      rounds: vote.rounds.map((round) => ({
+        ...round,
+        records: round.records.map((record) => ({ ...record })),
+      })),
+    })),
+  });
 }
 
 function readMeeting(value) {
   const invalid = () => { throw new Error('请选择由 Console Lite 本地版导出的会议文件'); };
   const isText = (item, length) => typeof item === 'string' && item.length <= length;
   const isNumber = (item, min, max) => Number.isSafeInteger(item) && item >= min && item <= max;
-  if (![1, 2, 3].includes(value?.version) || !isText(value.title, 100) || !isText(value.subtitle, 120)
-      || !isText(value.detail, 180) || !isText(value.currentSpeaker, 100)
-      || !Array.isArray(value.speakers) || value.speakers.length > 500
-      || !value.speakers.every((name) => isText(name, 100) && name.trim())
+  const isId = (item) => typeof item === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(item);
+  if (![1, 2, 3, 4].includes(value?.version) || !isText(value.title, 100) || !isText(value.subtitle, 120)
+      || !isText(value.detail, 180)
       || !Array.isArray(value.seats) || value.seats.length > 500) invalid();
 
   function readClock(clock, minimum) {
     if (!clock || !isNumber(clock.duration, minimum, MAX_TIMER_SECONDS)
         || !isNumber(clock.remainingMs, 0, clock.duration * 1000)
         || (clock.deadline !== null && !isNumber(clock.deadline, 0, Date.now() + 86_400_000))) invalid();
-    const { duration, remainingMs, deadline } = clock;
-    return { duration, remainingMs, deadline };
+    const { duration, remainingMs: left, deadline } = clock;
+    return { duration, remainingMs: left, deadline };
   }
-  if (!isText(value.timer?.label, 80)) invalid();
-  const timer = { ...readClock(value.timer, 1), label: value.timer.label };
-  const speech = value.version === 1
-    ? createSpeech()
-    : { current: readClock(value.speech?.current, 1), total: readClock(value.speech?.total, 0) };
-  settleSpeech(speech);
+
+  let timers;
+  let selectedTimerId;
+  if (value.version === 4 && Array.isArray(value.timers) && value.timers.length > 0) {
+    if (value.timers.length > 100) invalid();
+    const ids = new Set();
+    timers = value.timers.map((item) => {
+      if (!item || !isId(item.id) || ids.has(item.id) || !isText(item.label, 80)) invalid();
+      ids.add(item.id);
+      return { id: item.id, label: item.label, ...readClock(item, 1) };
+    });
+    selectedTimerId = isId(value.selectedTimerId) && ids.has(value.selectedTimerId) ? value.selectedTimerId : timers[0].id;
+  } else {
+    if (!isText(value.timer?.label, 80)) invalid();
+    const baseTimer = { id: DEFAULT_TIMER_ID, label: value.timer.label, ...readClock(value.timer, 1) };
+    timers = [baseTimer];
+    selectedTimerId = baseTimer.id;
+  }
+
+  let speakerLists;
+  let selectedSpeakerListId;
+  if (value.version === 4 && Array.isArray(value.speakerLists) && value.speakerLists.length > 0) {
+    if (value.speakerLists.length > 50) invalid();
+    const ids = new Set();
+    speakerLists = value.speakerLists.map((list) => {
+      if (!list || !isId(list.id) || ids.has(list.id) || !isText(list.name, 100) || !list.name.trim()
+          || !Array.isArray(list.entries) || list.entries.length > 500
+          || !list.entries.every((name) => isText(name, 100) && name.trim())
+          || !isNumber(list.currentIndex, -1, list.entries.length)) invalid();
+      ids.add(list.id);
+      const speech = { current: readClock(list.speech?.current, 1), total: readClock(list.speech?.total, 0) };
+      settleSpeech(speech);
+      return {
+        id: list.id,
+        name: list.name.trim(),
+        entries: list.entries.map((name) => name.trim()),
+        currentIndex: list.currentIndex,
+        speech,
+      };
+    });
+    selectedSpeakerListId = isId(value.selectedSpeakerListId) && ids.has(value.selectedSpeakerListId)
+      ? value.selectedSpeakerListId : speakerLists[0].id;
+  } else {
+    if (!isText(value.currentSpeaker, 100) || !Array.isArray(value.speakers) || value.speakers.length > 500
+        || !value.speakers.every((name) => isText(name, 100) && name.trim())) invalid();
+    const speech = value.version === 1
+      ? createSpeech()
+      : { current: readClock(value.speech?.current, 1), total: readClock(value.speech?.total, 0) };
+    settleSpeech(speech);
+    const hasCurrent = Boolean(value.currentSpeaker.trim());
+    const entries = (hasCurrent ? [value.currentSpeaker.trim(), ...value.speakers.map((s) => s.trim())]
+      : value.speakers.map((s) => s.trim())).slice(0, 500);
+    speakerLists = [{
+      id: DEFAULT_SPEAKER_LIST_ID,
+      name: '主发言名单',
+      entries,
+      currentIndex: hasCurrent ? 0 : -1,
+      speech,
+    }];
+    selectedSpeakerListId = DEFAULT_SPEAKER_LIST_ID;
+  }
 
   const names = new Set();
   const seats = value.seats.map((seat) => {
@@ -182,7 +356,7 @@ function readMeeting(value) {
   });
   let votes;
   let selectedVoteId;
-  if (value.version === 3) {
+  if (value.version >= 3) {
     votes = readVotes(value.votes, invalid);
     selectedVoteId = value.selectedVoteId;
     if (selectedVoteId !== null && !votes.some(({ id }) => id === selectedVoteId)) invalid();
@@ -194,7 +368,6 @@ function readMeeting(value) {
     const records = seats.flatMap((seat, index) => canVote(seat)
       ? [{ name: seat.name, status: value.seats[index].vote }] : []);
     const hasBallots = records.some(({ status }) => status !== 'pending');
-    // A legacy meeting had one editable vote table and did not store a sealed round.
     votes = hasBallots || target || title !== '动议表决' ? [{
       id: 'imported-vote', title, rule: target === -1 ? 'legacy-two-thirds' : target > 0 ? 'fixed' : 'none',
       target: target > 0 ? target : null,
@@ -202,23 +375,24 @@ function readMeeting(value) {
     }] : [];
     selectedVoteId = votes[0]?.id ?? null;
   }
-  return {
-    version: 3,
+  return syncCompatFields({
+    version: 4,
     title: value.title,
     subtitle: value.subtitle,
     detail: value.detail,
-    timer,
-    speech,
-    currentSpeaker: value.currentSpeaker,
-    speakers: [...value.speakers],
+    timers,
+    selectedTimerId,
+    speakerLists,
+    selectedSpeakerListId,
     seats,
     votes,
     selectedVoteId,
-  };
+  });
 }
 
 export {
-  ATTENDANCE, CHANNEL_KEY, MAX_TIMER_SECONDS, MESSAGE_CHANNEL, MODES, MODE_ICONS, STORAGE_KEY,
-  attendance, buildScene, buildVoteScene, canStartSpeech, canVote, createClock, createSpeech, exportMeeting, formatTime,
-  freezeScene, initialMeeting, pauseSpeech, readMeeting, remainingMs, settleSpeech, speechStopTime, startSpeech,
+  ATTENDANCE, CHANNEL_KEY, DEFAULT_SPEAKER_LIST_ID, DEFAULT_TIMER_ID, MAX_TIMER_SECONDS, MESSAGE_CHANNEL, MODES, MODE_ICONS, STORAGE_KEY,
+  activeSpeakerList, activeTimer, attendance, buildScene, buildVoteScene, canStartSpeech, canVote, createClock, createSpeakerListItem,
+  createSpeech, createTimerItem, exportMeeting, formatTime, freezeScene, initialMeeting, pauseSpeech, readMeeting, remainingMs,
+  settleSpeech, speechStopTime, startSpeech, syncCompatFields,
 };

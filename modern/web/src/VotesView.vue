@@ -34,6 +34,18 @@ const historyLoading = ref(false)
 const historyError = ref(false)
 const historyRetry = ref(0)
 const records = computed(() => (editable.value ?? history.value)?.records ?? [])
+const groupByBallot = ref(false)
+const ballotRank: Record<string, number> = { pending: 0, yes: 1, no: 2, abstain: 3 }
+const displayedRecords = computed(() => {
+  if (!groupByBallot.value) return records.value
+  return records.value
+    .map((entry, originalIndex) => ({ entry, originalIndex }))
+    .sort((a, b) => {
+      const rankDiff = (ballotRank[a.entry.ballot ?? 'pending'] ?? 0) - (ballotRank[b.entry.ballot ?? 'pending'] ?? 0)
+      return rankDiff !== 0 ? rankDiff : a.originalIndex - b.originalIndex
+    })
+    .map(({ entry }) => entry)
+})
 const cursor = ref<number | null>(null)
 const rollCall = ref<HTMLElement | null>(null)
 const pending = computed(() => {
@@ -63,7 +75,7 @@ watch([() => props.meetingId, activeId, () => round.value?.round, () => Boolean(
     let current = true
     onCleanup(() => { current = false })
     historyLoading.value = true
-    void request<VoteFrame>(`${meetingPath(meeting)}/votes/${id}/rounds/${number}`).then((result) => {
+    void request<VoteFrame>(`${meetingPath(meeting)}/votes/${encodeURIComponent(id)}/rounds/${number}`).then((result) => {
       if (current) history.value = result
     }).catch(() => {
       if (current) historyError.value = true
@@ -219,7 +231,7 @@ function rollCallKey(event: KeyboardEvent) {
         <span class="vote-round-state" :data-open="!round.closed">第 {{ round.round }} 轮 · {{ round.closed ? '已结束' : '进行中' }}</span>
         <div class="actions vote-detail-actions">
           <RecordDownload v-if="connected && round.closed"
-            :path="`${meetingPath(meetingId)}/votes/${vote.id}/rounds/${round.round}/ballots.csv`" label="下载本轮 CSV" />
+            :path="`${meetingPath(meetingId)}/votes/${encodeURIComponent(vote.id)}/rounds/${round.round}/ballots.csv`" label="下载本轮 CSV" />
           <button v-if="canRecord && editable && cursor === null" class="button" :disabled="!enabled || !editable.tally.pending"
             @click="beginRollCall">逐席计票</button>
           <button v-if="!vote.active" class="button" :disabled="!enabled" @click="startRound">开始第 {{ vote.rounds.length + 1 }} 轮</button>
@@ -249,8 +261,13 @@ function rollCallKey(event: KeyboardEvent) {
       </div>
       <p v-if="historyLoading" class="hint" role="status">正在读取该轮结果…</p>
       <button v-if="historyError" type="button" class="button button--quiet" @click="historyRetry++">重试读取该轮结果</button>
-      <ul v-if="records.length" class="legacy-list vote-records" :class="{ 'electronic-vote': vote.method === 'electronic' }" aria-label="逐席结果">
-        <li v-for="entry in records" :key="entry.name" class="legacy-row vote-record" :data-ballot="entry.ballot ?? 'pending'">
+      <div v-if="records.length" class="vote-sort-bar">
+        <button class="button button--quiet" type="button" :aria-pressed="groupByBallot" @click="groupByBallot = !groupByBallot">
+          {{ groupByBallot ? '当前：按票态分组（未投→赞→反→弃）' : '按票态分组排序' }}
+        </button>
+      </div>
+      <ul v-if="displayedRecords.length" class="legacy-list vote-records" :class="{ 'electronic-vote': vote.method === 'electronic' }" aria-label="逐席结果">
+        <li v-for="entry in displayedRecords" :key="entry.name" class="legacy-row vote-record" :data-ballot="entry.ballot ?? 'pending'">
           <span>{{ entry.name }}</span>
           <select v-if="canRecord" :aria-label="`${entry.name} 的投票`" :value="entry.ballot ?? ''" :disabled="!enabled"
             @change="changeBallot(entry, $event)">

@@ -7,11 +7,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { constants, createGzip, gunzip } from 'node:zlib';
 import { MODES, readMeeting } from '../local/model.js';
+import { convertLegacyToLocalDraft, readLegacySource } from '../common/legacy-import/index.js';
 
 const decode = promisify(gunzip);
 const fileKind = 'console-lite-meeting';
 const assetId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-const supportedType = /^(?:application\/pdf|image\/(?:png|jpeg|gif|webp|bmp))$/;
+const supportedType = /^(?:application\/pdf|text\/markdown|image\/(?:png|jpeg|gif|webp|bmp))$/;
 const maxDocumentBytes = 512 * 1024 * 1024;
 const maxJsonDocumentBytes = 64 * 1024 * 1024;
 
@@ -111,9 +112,13 @@ export class Documents {
     return id;
   }
 
+  attachmentPath(id) {
+    if (typeof id !== 'string' || !assetId.test(id)) throw new Error('附件编号无效。');
+    return join(this.assets, id);
+  }
+
   readAttachment(id) {
-    if (!assetId.test(id)) throw new Error('附件编号无效。');
-    return readFile(join(this.assets, id));
+    return readFile(this.attachmentPath(id));
   }
 
   async open(path) {
@@ -168,6 +173,78 @@ export class Documents {
     }
     this.path = path;
     return { draft, filename: this.filename, dirty: false };
+  }
+
+  async readLegacyConferences(sourcePath) {
+    const { conferences } = await readLegacySource(sourcePath);
+    if (!conferences.length) throw new Error('未在旧版数据中找到可导入的委员会。');
+    return conferences;
+  }
+
+  async inspectLegacy(sourcePath) {
+    const conferences = await this.readLegacyConferences(sourcePath);
+    return conferences.map((conf) => ({
+      id: conf.id,
+      name: conf.name,
+      seatCount: conf.seats.length,
+      timerCount: conf.timers.length,
+      speakerListCount: conf.speakerLists.length,
+      voteCount: conf.votes.length,
+      fileCount: conf.files.length,
+      warnings: conf.warnings,
+    }));
+  }
+
+  async importLegacyConference(target) {
+    await mkdir(this.assets, { recursive: true });
+    const converted = convertLegacyToLocalDraft(target);
+    const meeting = readMeeting(converted.meeting);
+    const warnings = [...converted.warnings];
+    const maxMarkdownBytes = 10 * 1024 * 1024;
+    const maxSingleAttachmentBytes = 100 * 1024 * 1024;
+    // base64 膨胀约 4/3，预留安全预算确保后续保存 .clmeeting 不会超过 512 MiB 归档上限
+    const maxTotalRawBytes = Math.floor(maxDocumentBytes * 0.72);
+    const createdIds = [];
+    const files = [];
+    let totalRawBytes = 0;
+    try {
+      for (const att of converted.attachments) {
+        const limit = att.kind === 'markdown' ? maxMarkdownBytes : maxSingleAttachmentBytes;
+        if (att.bytes.byteLength <= 0 || att.bytes.byteLength > limit) {
+          warnings.push(`资料「${att.name}」超出单文件大小上限，已跳过。`);
+          continue;
+        }
+        if (totalRawBytes + att.bytes.byteLength > maxTotalRawBytes) {
+          warnings.push(`会议附件总大小超出归档上限，已跳过「${att.name}」。`);
+          continue;
+        }
+        const id = await this.putAttachment(Buffer.from(att.bytes.buffer, att.bytes.byteOffset, att.bytes.byteLength));
+        createdIds.push(id);
+        files.push({ id, name: att.name, type: att.type, page: 1 });
+        totalRawBytes += att.bytes.byteLength;
+      }
+    } catch (error) {
+      for (const id of createdIds) {
+        await rm(join(this.assets, id), { force: true }).catch(() => {});
+      }
+      throw error;
+    }
+    this.path = null;
+    return {
+      draft: { meeting, mode: 'cover', files, selected: files[0]?.id ?? null },
+      filename: null,
+      dirty: true,
+      warnings,
+    };
+  }
+
+  async importLegacy(sourcePath, conferenceId) {
+    const conferences = await this.readLegacyConferences(sourcePath);
+    const target = conferenceId
+      ? conferences.find((item) => item.id === conferenceId)
+      : conferences[0];
+    if (!target) throw new Error('未找到指定的旧版委员会。');
+    return this.importLegacyConference(target);
   }
 
   async save(value, path) {

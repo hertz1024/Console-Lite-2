@@ -52,6 +52,15 @@
         </section>
 
         <section data-editor="timer" hidden>
+          <div class="collection-bar">
+            <div class="search-field" id="timer-search-wrap" hidden>
+              <i class="material-icons" aria-hidden="true">search</i>
+              <input id="timer-search" type="search" aria-label="搜索计时器" placeholder="搜索计时器">
+            </div>
+            <button id="timer-new" class="embedded" type="button">新建计时器<i class="material-icons" aria-hidden="true">add</i></button>
+          </div>
+          <p id="timer-expired-notice" class="feedback" role="status"></p>
+          <ul id="timer-list" class="list record-list compact-picker" aria-label="计时器列表"></ul>
           <div class="timer-readout">
             <strong id="timer-reading" class="timer-reading">01:30</strong>
             <div class="timer-actions">
@@ -75,6 +84,14 @@
         </section>
 
         <section data-editor="speakers" hidden>
+          <div class="collection-bar">
+            <div class="search-field" id="speaker-list-search-wrap" hidden>
+              <i class="material-icons" aria-hidden="true">search</i>
+              <input id="speaker-list-search" type="search" aria-label="搜索发言名单" placeholder="搜索发言名单">
+            </div>
+            <button id="speaker-list-new" class="embedded" type="button">新建发言名单<i class="material-icons" aria-hidden="true">add</i></button>
+          </div>
+          <ul id="speaker-lists-picker" class="list record-list compact-picker" aria-label="发言名单列表"></ul>
           <div class="speaker-desk">
             <div id="speech-clocks" class="speech-clocks">
               <span title="个人剩余"><i class="material-icons" aria-hidden="true">person</i><strong data-speech-clock="current">01:30</strong></span>
@@ -88,8 +105,9 @@
           </div>
           <p id="speech-status" class="field-hint" role="status"></p>
           <details id="speech-settings">
-            <summary><i class="material-icons" aria-hidden="true">edit</i>设置发言时长</summary>
+            <summary><i class="material-icons" aria-hidden="true">edit</i>设置发言时长与名单名</summary>
             <form id="speech-form" class="timer-fields">
+              <label>名单名称<input id="speech-list-name" maxlength="100" required></label>
               <label>每位发言（秒）<input id="speech-each" type="number" inputmode="numeric" min="1" max="86399" required></label>
               <label>全组时长（分:秒）<input id="speech-total" inputmode="text" placeholder="00:00 表示不限" required pattern="[0-9]{1,4}:[0-5][0-9]"></label>
               <button type="submit">应用并重置计时</button>
@@ -97,10 +115,12 @@
           </details>
           <ol id="speaker-list" class="list record-list"></ol>
           <form id="speaker-form" class="inline-form">
-            <input id="speaker-name" maxlength="100" required list="seat-names" placeholder="添加发言席位" aria-label="添加发言席位">
+            <div class="ac-wrap">
+              <input id="speaker-name" maxlength="100" required autocomplete="off" placeholder="添加发言席位（支持拼音，Tab 补全）" aria-label="添加发言席位">
+              <ul id="speaker-ac" class="ac-dropdown" role="listbox" aria-label="拼音补全候选" hidden></ul>
+            </div>
             <button class="embedded" type="submit">添加<i class="material-icons" aria-hidden="true">add</i></button>
           </form>
-          <datalist id="seat-names"></datalist>
         </section>
 
         <section data-editor="seats" hidden>
@@ -108,7 +128,10 @@
             <summary><i class="material-icons" aria-hidden="true">edit</i>编辑全部席位</summary>
             <form id="seat-bulk-form">
               <label>席位名单，每行一个<textarea id="seat-bulk-names" rows="6"></textarea></label>
-              <button type="submit">保存席位名单</button>
+              <div class="row-tools">
+                <button id="seat-sort-pinyin" type="button">按拼音排序</button>
+                <button type="submit">保存席位名单</button>
+              </div>
             </form>
           </details>
           <div class="row-tools"><span id="seat-total">0 个席位</span><button class="embedded" id="present-all" type="button">未点名设为出席</button></div>
@@ -120,10 +143,17 @@
         </section>
 
         <section data-editor="files" hidden>
-          <label class="drop-files" id="file-drop" for="stage-files">
-            <i class="material-icons" aria-hidden="true">add</i>添加文件
-          </label>
-          <input id="stage-files" class="file-picker" aria-label="选择投影文件" type="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple>
+          <div class="collection-bar">
+            <label class="drop-files" id="file-drop" for="stage-files">
+              <i class="material-icons" aria-hidden="true">add</i>添加文件
+            </label>
+            <div class="search-field" id="file-search-wrap" hidden>
+              <i class="material-icons" aria-hidden="true">search</i>
+              <input id="file-search" type="search" aria-label="搜索文件" placeholder="搜索文件名">
+            </div>
+          </div>
+          <input id="stage-files" class="file-picker" aria-label="选择投影文件" type="file" accept=".pdf,application/pdf,.md,.markdown,text/markdown,image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple>
+          <input id="replace-file-input" class="file-picker" aria-label="选择替换文件" type="file">
           <div id="file-pager" class="file-pager" hidden>
             <div class="row-tools">
               <strong id="file-page-number"></strong>
@@ -132,6 +162,16 @@
                 <button type="button" id="file-next">下一页</button>
               </div>
             </div>
+          </div>
+          <div id="file-md-pager" class="file-pager" hidden>
+            <div class="row-tools">
+              <strong>Markdown 文档</strong>
+              <div class="record-actions">
+                <button type="button" id="file-md-prev">上一屏</button>
+                <button type="button" id="file-md-next">下一屏</button>
+              </div>
+            </div>
+            <div id="file-md-preview" class="local-md-preview"></div>
           </div>
           <p id="file-status" role="status" class="field-hint"></p>
           <ul id="stage-file-list" class="list record-list"></ul>
@@ -166,7 +206,10 @@
             </div>
             <p id="vote-need-attendance" class="field-hint" hidden>请先在席位页点名。</p>
             <div id="vote-round-panel" hidden>
-              <div id="vote-tally" class="desk-tally" aria-label="票数" aria-live="polite"></div>
+              <div class="row-tools">
+                <div id="vote-tally" class="desk-tally" aria-label="票数" aria-live="polite"></div>
+                <button class="vote-action" id="vote-sort-toggle" type="button" aria-pressed="false">按票态分组排序</button>
+              </div>
               <div id="roll-call" class="roll-call" tabindex="0" role="group" aria-label="逐席计票" hidden>
                 <div class="row-tools">
                   <div><span>请唱票</span> <strong id="roll-call-seat" aria-live="polite"></strong></div>

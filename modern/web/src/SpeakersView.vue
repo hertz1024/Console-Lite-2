@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { createPinyinTrie, resolvePinyinAC } from '../../common/pinyin.js'
 import type { Command, ControlSnapshot, Seat, SpeakerList } from './api'
 import { formatClock, speechState } from './speech'
 
@@ -32,6 +33,15 @@ const needsRepublish = computed(() => {
 })
 const atEnd = computed(() => !list.value || list.value.currentIndex >= list.value.entries.length)
 
+const search = ref('')
+const filteredLists = computed(() => {
+  const query = search.value.trim().toLowerCase()
+  if (!query) return props.lists
+  return props.lists.filter(item => item.name.toLowerCase().includes(query))
+})
+
+const seatTrie = computed(() => createPinyinTrie(props.seats.map(seat => seat.name)))
+
 const creating = ref(false)
 const newName = ref('')
 const newEachMin = ref(1)
@@ -48,7 +58,23 @@ const editTotalMin = ref(0)
 const editTotalSec = ref(0)
 const editError = ref('')
 
+// 添加框拼音补全
 const speakerName = ref('')
+const addAcOpen = ref(false)
+const addAcIndex = ref(0)
+const addAcItems = computed(() => addAcOpen.value ? resolvePinyinAC(seatTrie.value, speakerName.value, 5) : [])
+
+// 行内改名与拼音补全
+const editingEntryIndex = ref<number | null>(null)
+const editingEntryName = ref('')
+const editAcOpen = ref(false)
+const editAcIndex = ref(0)
+const editAcItems = computed(() => editAcOpen.value ? resolvePinyinAC(seatTrie.value, editingEntryName.value, 5) : [])
+const entryEditInput = ref<HTMLInputElement[] | null>(null)
+
+// 拖拽重排状态
+const draggingIndex = ref<number | null>(null)
+const dragOverIndex = ref<number | null>(null)
 
 function listState(item: SpeakerList) {
   return speechState(item.speech, props.now)
@@ -76,6 +102,28 @@ watch(activeId, () => {
   editingSettings.value = false
   editError.value = ''
   speakerName.value = ''
+  addAcOpen.value = false
+  draggingIndex.value = null
+  dragOverIndex.value = null
+  cancelEntryEdit()
+})
+
+watch(() => list.value?.entries, (entries) => {
+  draggingIndex.value = null
+  dragOverIndex.value = null
+  if (editingEntryIndex.value !== null && (!entries || editingEntryIndex.value >= entries.length)) {
+    cancelEntryEdit()
+  }
+})
+
+watch(addAcItems, (items) => {
+  if (!items.length) addAcIndex.value = 0
+  else if (addAcIndex.value >= items.length) addAcIndex.value = items.length - 1
+})
+
+watch(editAcItems, (items) => {
+  if (!items.length) editAcIndex.value = 0
+  else if (editAcIndex.value >= items.length) editAcIndex.value = items.length - 1
 })
 
 function openSettings() {
@@ -143,7 +191,128 @@ async function addSpeaker() {
   const trimmed = speakerName.value.trim()
   if (!target || !trimmed || !props.enabled) return
   const accepted = await props.submit({ type: 'speakers.add', listId: target.id, name: trimmed })
-  if (accepted) speakerName.value = ''
+  if (accepted) {
+    speakerName.value = ''
+    addAcOpen.value = false
+  }
+}
+
+function handleAddKeydown(event: KeyboardEvent) {
+  if (event.isComposing) return
+  if (!addAcItems.value.length) return
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    addAcIndex.value = (addAcIndex.value + 1) % addAcItems.value.length
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    addAcIndex.value = (addAcIndex.value - 1 + addAcItems.value.length) % addAcItems.value.length
+  } else if (event.key === 'Tab') {
+    event.preventDefault()
+    speakerName.value = addAcItems.value[addAcIndex.value] ?? speakerName.value
+    addAcOpen.value = false
+  } else if (event.key === 'Escape') {
+    addAcOpen.value = false
+  }
+}
+
+function applyAddAC(entry: string) {
+  speakerName.value = entry
+  addAcOpen.value = false
+}
+
+async function startEntryEdit(index: number, currentName: string) {
+  if (!props.enabled) return
+  editingEntryIndex.value = index
+  editingEntryName.value = currentName
+  editAcOpen.value = false
+  await nextTick()
+  const el = entryEditInput.value?.[0]
+  el?.focus()
+  el?.select()
+}
+
+function cancelEntryEdit() {
+  editingEntryIndex.value = null
+  editingEntryName.value = ''
+  editAcOpen.value = false
+}
+
+function handleEditKeydown(event: KeyboardEvent) {
+  if (event.isComposing) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (editAcItems.value.length) {
+      editAcOpen.value = false
+    } else {
+      cancelEntryEdit()
+    }
+    return
+  }
+  if (!editAcItems.value.length) return
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    editAcIndex.value = (editAcIndex.value + 1) % editAcItems.value.length
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    editAcIndex.value = (editAcIndex.value - 1 + editAcItems.value.length) % editAcItems.value.length
+  } else if (event.key === 'Tab') {
+    event.preventDefault()
+    editingEntryName.value = editAcItems.value[editAcIndex.value] ?? editingEntryName.value
+    editAcOpen.value = false
+  }
+}
+
+async function commitEntryEdit(index: number) {
+  const target = list.value
+  if (!target || !props.enabled || editingEntryIndex.value !== index) return
+  const nextName = editingEntryName.value.trim()
+  const original = target.entries[index]
+  if (!nextName) {
+    const accepted = await props.submit({ type: 'speakers.remove', listId: target.id, index })
+    if (accepted) cancelEntryEdit()
+    return
+  }
+  if (nextName === original) {
+    cancelEntryEdit()
+    return
+  }
+  const accepted = await props.submit({ type: 'speakers.edit', listId: target.id, index, name: nextName })
+  if (accepted) cancelEntryEdit()
+}
+
+function onDragStart(index: number, event: DragEvent) {
+  if (!props.enabled) return
+  cancelEntryEdit()
+  draggingIndex.value = index
+  dragOverIndex.value = index
+  event.dataTransfer?.setData('text/plain', String(index))
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+function onDragOver(index: number, event: DragEvent) {
+  if (draggingIndex.value === null) return
+  event.preventDefault()
+  dragOverIndex.value = index
+}
+
+function onDrop(targetIndex: number) {
+  const fromIndex = draggingIndex.value
+  draggingIndex.value = null
+  dragOverIndex.value = null
+  if (fromIndex === null || fromIndex === targetIndex || !list.value || !props.enabled) return
+  void props.submit({ type: 'speakers.reorder', listId: list.value.id, fromIndex, toIndex: targetIndex })
+}
+
+function onDragEnd() {
+  draggingIndex.value = null
+  dragOverIndex.value = null
+}
+
+function moveEntry(fromIndex: number, offset: number) {
+  const target = list.value
+  const toIndex = fromIndex + offset
+  if (!target || !props.enabled || toIndex < 0 || toIndex >= target.entries.length) return
+  void props.submit({ type: 'speakers.reorder', listId: target.id, fromIndex, toIndex })
 }
 
 function advance(startTimer: boolean) {
@@ -204,8 +373,15 @@ function listSummary(item: SpeakerList) {
         <button type="button" class="button button--quiet" @click="creating = false">取消</button>
       </div>
     </form>
-    <ul v-if="lists.length" class="legacy-list" aria-label="发言名单列表">
-      <li v-for="item in lists" :key="item.id">
+    <div v-if="lists.length > 1 || search" class="search-bar" role="search">
+      <span class="material-icons" aria-hidden="true">search</span>
+      <input v-model="search" type="search" aria-label="搜索发言名单" placeholder="搜索名单名称" @keydown.esc="search = ''">
+      <button v-if="search" class="button button--quiet" type="button" aria-label="清除搜索" @click="search = ''">
+        <span class="material-icons" aria-hidden="true">close</span>
+      </button>
+    </div>
+    <ul v-if="filteredLists.length" class="legacy-list" aria-label="发言名单列表">
+      <li v-for="item in filteredLists" :key="item.id">
         <button type="button" class="legacy-row summary-row"
           :class="{ 'legacy-row--active': item.id === effectivePublishedId || listState(item).running }"
           @click="activeId = item.id">
@@ -216,7 +392,7 @@ function listSummary(item: SpeakerList) {
         </button>
       </li>
     </ul>
-    <p v-else class="hint">无发言名单</p>
+    <p v-else class="hint">{{ search ? '无搜索结果' : '无发言名单' }}</p>
   </section>
 
   <section v-else class="view-section speaker-detail" aria-labelledby="speaker-list-title">
@@ -300,21 +476,74 @@ function listSummary(item: SpeakerList) {
     <p v-if="state?.totalExpired" class="hint speech-expired-hint">全组发言时间已用完。</p>
 
     <ol v-if="list.entries.length" class="legacy-list speaker-queue-list" aria-label="发言顺序">
-      <li v-for="(entry, index) in list.entries" :key="index" class="legacy-row"
-        :class="{ 'legacy-row--active': index === list.currentIndex }">
-        <span>{{ entry }}</span>
-        <span v-if="index === list.currentIndex" class="queue-member-state">当前发言</span>
-        <span v-else-if="index < list.currentIndex" class="queue-member-state">已发言</span>
-        <span v-else class="queue-member-state">待发言</span>
-        <button class="button button--quiet" :disabled="!enabled"
-          @click="submit({ type: 'speakers.remove', listId: list.id, index })">移除</button>
+      <li v-for="(entry, index) in list.entries" :key="`${index}-${entry}`"
+        class="legacy-row speaker-entry-row"
+        :class="{
+          'legacy-row--active': index === list.currentIndex,
+          'speaker-entry-row--dragging': draggingIndex === index,
+          'speaker-entry-row--drop-target': dragOverIndex === index && draggingIndex !== null && draggingIndex !== index,
+        }"
+        :draggable="enabled && editingEntryIndex !== index"
+        @dragstart="onDragStart(index, $event)"
+        @dragover="onDragOver(index, $event)"
+        @drop.prevent="onDrop(index)"
+        @dragend="onDragEnd">
+        <form v-if="editingEntryIndex === index" class="speaker-inline-edit" @submit.prevent="commitEntryEdit(index)">
+          <div class="ac-field">
+            <input ref="entryEditInput" v-model="editingEntryName" maxlength="120" aria-label="修改发言席位"
+              placeholder="留空提交即移除" :disabled="!enabled"
+              @input="editAcOpen = true" @blur="editAcOpen = false"
+              @keydown="handleEditKeydown">
+            <ul v-if="editAcItems.length" class="ac-menu" role="listbox" aria-label="席位拼音补全">
+              <li v-for="(item, acIdx) in editAcItems" :key="item" role="option" :aria-selected="acIdx === editAcIndex">
+                <button type="button" class="ac-option" :class="{ 'ac-option--active': acIdx === editAcIndex }"
+                  @mousedown.prevent="editingEntryName = item; editAcOpen = false">
+                  <span>{{ item }}</span>
+                  <span v-if="acIdx === editAcIndex" class="ac-tab-hint">Tab</span>
+                </button>
+              </li>
+            </ul>
+          </div>
+          <button class="button button--primary" type="submit" :disabled="!enabled">确认</button>
+          <button class="button button--quiet" type="button" @click="cancelEntryEdit">取消</button>
+        </form>
+        <template v-else>
+          <button type="button" class="speaker-entry-name" :disabled="!enabled" :title="enabled ? '点击修改席位名称，可拖拽调整顺序' : undefined"
+            @click="startEntryEdit(index, entry)">{{ entry }}</button>
+          <span v-if="index === list.currentIndex" class="queue-member-state">当前发言</span>
+          <span v-else-if="index < list.currentIndex" class="queue-member-state">已发言</span>
+          <span v-else class="queue-member-state">待发言</span>
+          <div class="speaker-entry-actions">
+            <button class="button button--quiet" type="button" :disabled="!enabled || index === 0"
+              :aria-label="`上移 ${entry}`" @click="moveEntry(index, -1)">↑</button>
+            <button class="button button--quiet" type="button" :disabled="!enabled || index === list.entries.length - 1"
+              :aria-label="`下移 ${entry}`" @click="moveEntry(index, 1)">↓</button>
+            <button class="button button--quiet" type="button" :disabled="!enabled"
+              @click="submit({ type: 'speakers.remove', listId: list.id, index })">移除</button>
+          </div>
+        </template>
       </li>
     </ol>
     <p v-else class="hint speaker-empty">无发言席位</p>
 
     <form class="speaker-form" @submit.prevent="addSpeaker">
-      <label>发言席位<input v-model="speakerName" list="speaker-seats" maxlength="120" required :disabled="!enabled"></label>
-      <datalist id="speaker-seats"><option v-for="seat in seats" :key="seat.name" :value="seat.name"></option></datalist>
+      <div class="ac-field">
+        <label>发言席位
+          <input v-model="speakerName" maxlength="120" required autocomplete="off"
+            placeholder="输入席位名或拼音（Tab 补全）" :disabled="!enabled"
+            @input="addAcOpen = true" @focus="addAcOpen = true" @blur="addAcOpen = false"
+            @keydown="handleAddKeydown">
+        </label>
+        <ul v-if="addAcItems.length" class="ac-menu" role="listbox" aria-label="拼音补全候选">
+          <li v-for="(item, acIdx) in addAcItems" :key="item" role="option" :aria-selected="acIdx === addAcIndex">
+            <button type="button" class="ac-option" :class="{ 'ac-option--active': acIdx === addAcIndex }"
+              @mousedown.prevent="applyAddAC(item)">
+              <span>{{ item }}</span>
+              <span v-if="acIdx === addAcIndex" class="ac-tab-hint">Tab</span>
+            </button>
+          </li>
+        </ul>
+      </div>
       <button class="button button--primary" type="submit" :disabled="!enabled || !speakerName.trim()">
         <span class="material-icons" aria-hidden="true">add</span> 添加发言席位
       </button>

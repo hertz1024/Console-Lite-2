@@ -26,10 +26,12 @@ test('previous meeting files upgrade without changing the roster, votes or timer
     seats: [{ name: '中国', status: 'present', vote: 'yes' }, { name: '法国', status: 'absent', vote: 'pending' }],
   };
   const meeting = readMeeting(file);
-  assert.equal(meeting.version, 3);
+  assert.equal(meeting.version, 4);
   assert.equal(meeting.currentSpeaker, '中国');
   assert.deepEqual(meeting.seats, file.seats.map(({ name, status }) => ({ name, status })));
   assert.deepEqual(meeting.timer, file.timer);
+  assert.equal(meeting.timers.length, 1);
+  assert.equal(meeting.speakerLists.length, 1);
   assert.deepEqual(meeting.speech, createSpeech());
   assert.equal(meeting.votes[0].rule, 'legacy-two-thirds');
   assert.equal(meeting.votes[0].rounds[0].closed, false);
@@ -78,4 +80,29 @@ test('freezing projection or exporting a meeting preserves a point-in-time snaps
   assert.equal(frozen.speech.total.deadline, null);
   assert.equal(live.speech.total.deadline, 121_000);
   assert.equal(meeting.speech.current.deadline, 31_000);
+});
+
+test('v4 meeting preserves multiple timers and multiple speaker lists across export/import', () => {
+  const meeting = initialMeeting();
+  meeting.timers.push({ id: 't2', label: '自由磋商', duration: 300, remainingMs: 180_000, deadline: null });
+  meeting.selectedTimerId = 't2';
+  meeting.speakerLists.push({
+    id: 'sp2',
+    name: '有主持核心磋商',
+    entries: ['中国', '法国'],
+    currentIndex: 0,
+    speech: createSpeech(60, 300),
+  });
+  meeting.selectedSpeakerListId = 'sp2';
+  const roundtrip = readMeeting(exportMeeting(meeting));
+  assert.equal(roundtrip.version, 4);
+  assert.equal(roundtrip.timers.length, 2);
+  assert.equal(roundtrip.selectedTimerId, 't2');
+  assert.equal(roundtrip.timer.label, '自由磋商');
+  assert.equal(roundtrip.speakerLists.length, 2);
+  assert.equal(roundtrip.selectedSpeakerListId, 'sp2');
+  assert.equal(roundtrip.currentSpeaker, '中国');
+  assert.deepEqual(roundtrip.speakers, ['法国']);
+  assert.equal(buildScene(roundtrip, 'timer', null, { timerId: 't2' }).timer.label, '自由磋商');
+  assert.equal(buildScene(roundtrip, 'speakers', null, { speakerListId: 'sp2' }).listName, '有主持核心磋商');
 });

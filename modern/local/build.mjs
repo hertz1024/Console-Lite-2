@@ -57,10 +57,28 @@ const pack = {
   assets: pdfAssets,
 };
 const pdfRuntime = gzipSync(JSON.stringify(pack)).toString('base64');
-const [template, styles, projectLicense, fontLicense, notoLicense, pdfLicense, ...legacy] = await Promise.all([
+const pkgRoot = (specifier) => {
+  try {
+    return new URL('./', pathToFileURL(require.resolve(`${specifier}/package.json`)));
+  } catch {
+    return fromLocal(`../node_modules/${specifier}/`);
+  }
+};
+const [
+  template, styles, projectLicense, fontLicense, notoLicense, pdfLicense,
+  pinyinLicense, markdownLicense, entitiesLicense, linkifyLicense, mdurlLicense, punycodeLicense, ucMicroLicense,
+  ...legacy
+] = await Promise.all([
   ...['index.html', 'style.css', '../../LICENSE', '../../fonts/LICENSE_APACHE.txt', '../../fonts/LICENSE_OFL.txt']
     .map((name) => readFile(fromLocal(name), 'utf8')),
   readPdf('LICENSE', 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('pinyin-pro')), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('markdown-it')), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('entities')), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('linkify-it')), 'utf8'),
+  readFile(new URL('LICENSE', pkgRoot('mdurl')), 'utf8'),
+  readFile(new URL('LICENSE-MIT.txt', pkgRoot('punycode.js')), 'utf8'),
+  readFile(new URL('LICENSE.txt', pkgRoot('uc.micro')), 'utf8'),
   ...legacyStyles.map((name) => readFile(fromLocal(name), 'utf8')),
 ]);
 const fonts = [
@@ -83,9 +101,20 @@ if (desktop) {
   }
 }
 const script = (await inlineScript(fromLocal('app.js'), 'ConsoleLite')).replace(/<\/script/gi, '<\\/script');
-const notices = [projectLicense, `Roboto and Material Icons by Google\n${fontLicense}`,
-  ...(desktop ? [`Noto Sans CJK\n${notoLicense}`] : []), `Mozilla PDF.js\n${pdfLicense}`, ...pdfLicenses]
-  .join('\n\n').replaceAll('-->', '--&gt;');
+const notices = [
+  projectLicense,
+  `Roboto and Material Icons by Google\n${fontLicense}`,
+  ...(desktop ? [`Noto Sans CJK\n${notoLicense}`] : []),
+  `Mozilla PDF.js\n${pdfLicense}`,
+  `pinyin-pro (MIT)\n${pinyinLicense}`,
+  `markdown-it (MIT)\n${markdownLicense}`,
+  `entities (BSD-2-Clause)\n${entitiesLicense}`,
+  `linkify-it (MIT)\n${linkifyLicense}`,
+  `mdurl (MIT)\n${mdurlLicense}`,
+  `punycode.js (MIT)\n${punycodeLicense}`,
+  `uc.micro (MIT)\n${ucMicroLicense}`,
+  ...pdfLicenses,
+].join('\n\n').replaceAll('-->', '--&gt;');
 const css = [...fontStyles, ...legacy.map((style) => style.replace(/^@import .*;\s*/gm, '').replace(/@font-face\s*\{[^}]*\}/g, '')), viewportCss, styles].join('\n');
 const output = template
   .replace(/<!doctype html>/i, (doctype) => `${doctype}\n<!--\n${notices}\n-->`)

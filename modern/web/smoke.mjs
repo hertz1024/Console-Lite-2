@@ -215,7 +215,9 @@ async function download(page, label) {
     await app.evaluate(({ dialog }, output) => {
       globalThis.recordPath = null;
       dialog.showSaveDialog = async (_window, options) => {
-        if (!/^console-lite-[a-z\d-]+\.(?:csv|html|json)$/i.test(options.defaultPath)) throw new Error('Invalid filename');
+        if (!options.defaultPath || !/\.(?:csv|html|json|pdf|png|jpe?g|gif|webp|md|markdown)$/i.test(options.defaultPath)) {
+          throw new Error('Invalid filename: ' + options.defaultPath);
+        }
         const filePath = output + '/' + options.defaultPath;
         globalThis.recordPath = filePath;
         return { canceled: false, filePath };
@@ -325,6 +327,9 @@ try {
   await editor.getByText('将移除 观察席。这些席位的终端授权也会撤销。').waitFor();
   await capture(editor, 'cloud-roster-removal.png');
   await editorRoster.fill(latestRoster + '\n加拿大');
+  await button(editor, '按拼音排序').click();
+  assert.equal((await editorRoster.inputValue()).split('\n')[0], '巴西');
+  await editorRoster.fill(latestRoster + '\n加拿大');
   await button(editor, '保存席位').click();
   await editorRoster.waitFor({ state: 'hidden' });
   await owner.getByRole('checkbox', { name: '加拿大 出席' }).waitFor();
@@ -355,10 +360,29 @@ try {
   await owner.getByRole('group', { name: /全组时长/ }).getByLabel('秒').fill('0');
   await button(owner, '创建名单').click();
   await owner.getByRole('heading', { name: '主发言名单' }).waitFor();
-  await owner.getByLabel('发言席位').fill('法国');
+  // 验证拼音 Trie 自动补全（输入简拼 fg -> 法国，Tab 补全）
+  const speakerInput = owner.getByLabel('发言席位');
+  await speakerInput.fill('fg');
+  await owner.getByRole('listbox', { name: '拼音补全候选' }).getByText('法国', { exact: true }).waitFor();
+  await speakerInput.press('Tab');
+  assert.equal(await speakerInput.inputValue(), '法国');
   await button(owner, '添加发言席位').click();
-  await owner.getByLabel('发言席位').fill('巴西');
+  await speakerInput.fill('巴西');
   await button(owner, '添加发言席位').click();
+  // 验证行内改名与顺序调整（先上移再还原，并改名再改回）
+  await owner.getByRole('button', { name: '上移 巴西', exact: true }).click();
+  await owner.locator('.speaker-queue-list .speaker-entry-name').first().getByText('巴西', { exact: true }).waitFor();
+  await owner.getByRole('button', { name: '下移 巴西', exact: true }).click();
+  await owner.locator('.speaker-queue-list .speaker-entry-name').first().getByText('法国', { exact: true }).waitFor();
+  await owner.locator('.speaker-queue-list .speaker-entry-name').nth(1).click();
+  const inlineEdit = owner.getByLabel('修改发言席位');
+  await inlineEdit.fill('巴西联邦');
+  await button(owner.locator('.speaker-inline-edit'), '确认').click();
+  await owner.locator('.speaker-queue-list .speaker-entry-name').nth(1).getByText('巴西联邦', { exact: true }).waitFor();
+  await owner.locator('.speaker-queue-list .speaker-entry-name').nth(1).click();
+  await owner.getByLabel('修改发言席位').fill('巴西');
+  await button(owner.locator('.speaker-inline-edit'), '确认').click();
+  await owner.locator('.speaker-queue-list .speaker-entry-name').nth(1).getByText('巴西', { exact: true }).waitFor();
   await button(owner, '发布发言名单').click();
   await projector.locator('.screen-list-name').getByText('主发言名单', { exact: true }).waitFor();
   await projector.locator('.screen-current').getByText('法国', { exact: true }).waitFor();
@@ -409,6 +433,29 @@ try {
   await navigate(owner, '主页');
   await owner.locator('.home-view').getByRole('button', { name: /主发言名单/ }).waitFor();
 
+  // 验证多独立计时器、搜索过滤与发布
+  await navigate(owner, '计时器');
+  await button(owner, '添加计时器').click();
+  const createTimerForm = owner.getByRole('form', { name: '创建计时器' });
+  await createTimerForm.getByLabel('显示名').fill('自由磋商');
+  await createTimerForm.getByLabel('分钟').fill('3');
+  await createTimerForm.getByLabel('秒').fill('0');
+  await button(createTimerForm, '创建').click();
+  const timerList = owner.getByRole('list', { name: '计时器列表' });
+  await timerList.getByText('自由磋商', { exact: true }).waitFor();
+  await owner.getByLabel('搜索计时器').fill('自由');
+  assert.equal(await timerList.locator('> li').count(), 1);
+  await owner.getByLabel('清除搜索').click();
+  assert.equal(await timerList.locator('> li').count(), 2);
+  const caucusRow = timerList.locator('> li').filter({ hasText: '自由磋商' });
+  await button(caucusRow, '发布计时器').click();
+  await projector.locator('.timer-face--projection').getByText('自由磋商', { exact: true }).waitFor();
+  await button(caucusRow, '开始').click();
+  await navigate(owner, '主页');
+  await owner.locator('.home-view').getByRole('button', { name: /自由磋商/ }).waitFor();
+  await navigate(owner, '计时器');
+  await button(timerList.locator('> li').filter({ hasText: '自由磋商' }), '暂停').click();
+
   await navigate(owner, '文件');
   const filePicker = owner.getByLabel('选择资料文件');
   const pdfBuffer = testPdf();
@@ -446,9 +493,26 @@ try {
     return Boolean(img && img.complete && img.naturalWidth > 0);
   });
   await button(owner, '文件列表').click();
-  const emojiFileBase = '议程' + 'a'.repeat(117) + '😀';
-  await filePicker.setInputFiles({ name: `${emojiFileBase}.png`, mimeType: 'image/png', buffer: pngBuffer });
-  await owner.getByRole('heading', { name: emojiFileBase }).waitFor();
+  // 验证 Markdown 安全放映、原地覆盖替换与原文件下载
+  const mdV1 = Buffer.from('# 决议草案 1.0\n\n<script>window.__xss=1</script>\n\n' + '条款说明段落。\n\n'.repeat(40), 'utf8');
+  await filePicker.setInputFiles({ name: '决议草案.md', mimeType: 'text/markdown', buffer: mdV1 });
+  await owner.getByRole('heading', { name: '决议草案.md' }).waitFor();
+  await owner.locator('.markdown-body h1').getByText('决议草案 1.0', { exact: true }).waitFor();
+  await button(owner, '发布到投影').click();
+  await projector.locator('.markdown-body h1').getByText('决议草案 1.0', { exact: true }).waitFor();
+  assert.equal(await projector.evaluate(() => Boolean(window.__xss)), false);
+  await button(owner, '下一屏').click();
+  await projector.waitForFunction(() => (document.querySelector('.file-markdown-view')?.scrollTop ?? 0) > 0);
+  const mdV2 = Buffer.from('# 决议草案 2.0\n\n已修订的新版本正文。', 'utf8');
+  await owner.getByLabel('选择替换文件').setInputFiles({ name: '决议草案-改.md', mimeType: 'text/markdown', buffer: mdV2 });
+  await projector.locator('.markdown-body h1').getByText('决议草案 2.0', { exact: true }).waitFor();
+  assert.match(await download(owner, '下载原文件'), /决议草案 2\.0/);
+  await button(owner, '文件列表').click();
+  // 主名 116 码点（末位恰为 4 字节 emoji）+ 冗余字符 + .png，验证按码点截断既不劈断代理对又保留扩展名，且原生桌面壳可下载。
+  const expectedEmojiFile = '议程' + 'a'.repeat(113) + '😀.png';
+  await filePicker.setInputFiles({ name: '议程' + 'a'.repeat(113) + '😀bcdef.png', mimeType: 'image/png', buffer: pngBuffer });
+  await owner.getByRole('heading', { name: expectedEmojiFile }).waitFor();
+  assert.ok((await download(owner, '下载原文件')).length > 0);
   owner.once('dialog', (dialog) => dialog.accept());
   await button(owner, '删除资料').click();
   await owner.getByRole('list', { name: '会议资料列表' }).waitFor();
@@ -490,6 +554,8 @@ try {
   await button(owner, '结束本轮').click();
   await projector.getByText('第 1 轮 · 已结束', { exact: true }).waitFor();
   await owner.getByRole('list', { name: '逐席结果' }).getByText('巴西', { exact: true }).waitFor();
+  await button(owner, '按票态分组排序').click();
+  await button(owner, '当前：按票态分组（未投→赞→反→弃）').click();
 
   await button(owner, '开始第 2 轮').click();
   await editor.getByText('第 2 轮 · 进行中', { exact: true }).waitFor();
@@ -505,6 +571,8 @@ try {
   await owner.getByLabel('轮次', { exact: true }).selectOption({ label: '第 1 轮' });
   await expectCount(owner, 'no', 1);
   await owner.getByRole('list', { name: '逐席结果' }).getByText('巴西', { exact: true }).waitFor();
+  await button(owner, '按票态分组排序').click();
+  await button(owner, '当前：按票态分组（未投→赞→反→弃）').click();
   assert.match(await download(owner, '下载本轮 CSV'), /"巴西","反对"/);
   await editor.setViewportSize({ width: 390, height: 844 });
   await capture(editor, 'cloud-mobile.png');

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { sortSeatNamesByPinyin } from '../../common/pinyin.js'
 import type { Command, ControlSnapshot, Seat } from './api'
 
 const props = defineProps<{
@@ -45,6 +46,11 @@ const removed = computed(() => {
 function loadLatest() {
   draft.value = null
   error.value = ''
+}
+
+function sortByPinyin() {
+  if (!props.enabled || !names.value.length) return
+  roster.value = sortSeatNamesByPinyin(names.value).join('\n')
 }
 
 watch(() => props.rosterRevision, () => {
@@ -137,6 +143,9 @@ async function confirmRename(seat: Seat) {
       </p>
       <p v-if="error" class="notice notice--warning" role="alert">{{ error }}</p>
       <div class="actions roster-actions">
+        <button class="button button--quiet" type="button" :disabled="!enabled || names.length < 2 || stale" @click="sortByPinyin">
+          按拼音排序
+        </button>
         <button v-if="stale" class="button" type="button" :disabled="!enabled" @click="loadLatest">载入最新名单</button>
         <button class="button button--primary" type="submit" :disabled="!enabled || !changed || stale">
           保存席位 <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
