@@ -51,7 +51,7 @@ watch([list, () => props.speakerList?.currentIndex], ([element]) => {
             <span class="queue-member-state">{{ entry.ballot ? ballots[entry.ballot] : '未投' }}</span>
           </li>
         </ul>
-        <div class="projected-vote-progress" aria-hidden="true">
+        <div v-if="vote.records.length" class="projected-vote-progress" aria-hidden="true">
           <span v-for="ballot in ballotOrder" :key="ballot" :data-ballot="ballot"
             :style="{ width: (vote.tally[ballot] * 100 / vote.records.length) + '%' }"></span>
           <span v-if="vote.target !== null && vote.target <= vote.records.length" class="vote-target-marker"

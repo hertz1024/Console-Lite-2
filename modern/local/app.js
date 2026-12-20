@@ -60,6 +60,13 @@ function detectLocalFileKind(source) {
   if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(source.type)) {
     return { kind: 'image', type: source.type };
   }
+  if (!source.type) {
+    if (lower.endsWith('.png')) return { kind: 'image', type: 'image/png' };
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return { kind: 'image', type: 'image/jpeg' };
+    if (lower.endsWith('.gif')) return { kind: 'image', type: 'image/gif' };
+    if (lower.endsWith('.webp')) return { kind: 'image', type: 'image/webp' };
+    if (lower.endsWith('.bmp')) return { kind: 'image', type: 'image/bmp' };
+  }
   return null;
 }
 
@@ -858,8 +865,8 @@ async function consoleApp() {
   }
 
   function setDuration(duration) {
-    if (duration < 1 || duration > MAX_TIMER_SECONDS) {
-      report('请设置至少 1 秒的倒计时。', true);
+    if (!Number.isInteger(duration) || duration < 1 || duration > MAX_TIMER_SECONDS) {
+      report('请设置 1 秒至 23 小时 59 分 59 秒的整数倒计时。', true);
       return;
     }
     const timer = activeTimer(meeting);
@@ -1213,13 +1220,17 @@ async function consoleApp() {
   function removeSpeakerAt(activeList, index) {
     editingSpeakerIndex = null;
     activeList.entries.splice(index, 1);
-    if (index < activeList.currentIndex) {
+    if (activeList.entries.length === 0) {
+      pauseSpeech(activeList.speech);
+      activeList.speech.current = createClock(activeList.speech.current.duration);
+      activeList.currentIndex = -1;
+    } else if (index < activeList.currentIndex) {
       activeList.currentIndex -= 1;
     } else if (index === activeList.currentIndex) {
       pauseSpeech(activeList.speech);
       activeList.speech.current = createClock(activeList.speech.current.duration);
       if (activeList.currentIndex >= activeList.entries.length) {
-        activeList.currentIndex = activeList.entries.length ? activeList.entries.length : -1;
+        activeList.currentIndex = activeList.entries.length;
       }
     }
     meetingChanged('speakers', true, activeList.id);
@@ -1306,7 +1317,12 @@ async function consoleApp() {
       report('请输入发言名单名称。', true);
       return;
     }
-    if (!Number.isInteger(total) || total > MAX_TIMER_SECONDS) {
+    if (!Number.isInteger(each) || each < 1 || each > MAX_TIMER_SECONDS) {
+      report('每位发言时长须为 1 秒至 23 小时 59 分 59 秒的整数。', true);
+      return;
+    }
+    if (!Number.isInteger(minutes) || !Number.isInteger(seconds) || minutes < 0 || seconds < 0 || seconds > 59
+        || !Number.isInteger(total) || total < 0 || total > MAX_TIMER_SECONDS) {
       report('全组时长不能超过 23 小时 59 分 59 秒。', true);
       return;
     }
@@ -1707,13 +1723,14 @@ async function consoleApp() {
   byId('file-md-prev').addEventListener('click', () => stepLocalMarkdown(-1));
   byId('file-md-next').addEventListener('click', () => stepLocalMarkdown(1));
   fileMdPreview.addEventListener('scroll', () => {
-    if (mdSuppressScroll || selectedFile?.kind !== 'markdown' || !selectedFile.frame) return;
+    const targetFile = selectedFile;
+    if (mdSuppressScroll || targetFile?.kind !== 'markdown' || !targetFile.frame) return;
     clearTimeout(mdScrollTimer);
     mdScrollTimer = setTimeout(() => {
-      if (selectedFile?.kind !== 'markdown' || !selectedFile.frame) return;
+      if (selectedFile !== targetFile || !targetFile.frame) return;
       const maxScroll = fileMdPreview.scrollHeight - fileMdPreview.clientHeight;
       const ratio = maxScroll > 0 ? fileMdPreview.scrollTop / maxScroll : 0;
-      syncMarkdownScroll(selectedFile, ratio);
+      syncMarkdownScroll(targetFile, ratio);
     }, 150);
   });
 
@@ -1730,12 +1747,14 @@ async function consoleApp() {
     if (!fileMdPager.hidden) {
       const renderKey = `${file.localKey}:${file.frame.version ?? 1}`;
       if (fileMdPreview.dataset.renderedKey !== renderKey) {
+        clearTimeout(mdScrollTimer);
         fileMdPreview.innerHTML = file.frame.html || '';
         fileMdPreview.dataset.renderedKey = renderKey;
         const maxScroll = Math.max(0, fileMdPreview.scrollHeight - fileMdPreview.clientHeight);
         setLocalPreviewScrollTop(Math.round(maxScroll * Math.max(0, Math.min(1, file.scrollRatio ?? 0))));
       }
     } else {
+      clearTimeout(mdScrollTimer);
       fileMdPreview.dataset.renderedKey = '';
     }
     byId('file-status').textContent = file?.loading ? `正在准备 ${file.name}…` : file?.error ?? '';
@@ -1871,6 +1890,7 @@ async function consoleApp() {
   }
 
   function selectFile(file) {
+    clearTimeout(mdScrollTimer);
     selectedFile = file;
     renderFiles();
     updatePreview();
@@ -1879,16 +1899,19 @@ async function consoleApp() {
   }
 
   async function prepareFile(file, page) {
-    if (file.loading || !files.includes(file)) return;
+    if (!files.includes(file)) return;
+    if (file.loading && file.loadingPage === page) return;
     const seq = ++prepareSeq;
     file.prepareSeq = seq;
     file.loading = true;
+    file.loadingPage = page;
     file.error = '';
     if (selectedFile === file) {
       refreshFileControls();
       if (mode === 'files') byId('publish').disabled = true;
     }
-    const stale = () => !files.includes(file) || file.prepareSeq !== seq || seq !== prepareSeq;
+    // 按单文件序号判断过期，避免切换查看其他文件时误丢弃正在后台准备或替换投影中的文件。
+    const stale = () => !files.includes(file) || file.prepareSeq !== seq;
     try {
       if (!file.source) {
         const bytes = await desktop.readAttachment(file.id);
@@ -2180,7 +2203,7 @@ async function consoleApp() {
           report(opened.filename ? `已打开 ${opened.filename}` : '已导入本地版会议');
         }
       } else if (command === 'import-legacy-tar' || command === 'import-legacy-dir') {
-        const imported = await desktop.importLegacy(command === 'import-legacy-dir' ? 'dir' : 'tar', path);
+        const imported = await desktop.importLegacy(command === 'import-legacy-dir' ? 'dir' : 'tar');
         if (imported) {
           useDraft(imported);
           const warn = imported.warnings?.length ? `（${imported.warnings.length} 条提示：${imported.warnings[0]}）` : '';

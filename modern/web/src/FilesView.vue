@@ -42,6 +42,7 @@ const previewPage = ref(1)
 const previewScroll = ref(0)
 let uploadController: AbortController | null = null
 let pendingScrollSync: { fileId: string; ratio: number } | null = null
+let scrollSyncInFlight = false
 
 onUnmounted(() => {
   uploadController?.abort()
@@ -108,7 +109,7 @@ watch(() => props.publishedFile, (published) => {
 })
 
 watch(() => props.enabled, (isEnabled) => {
-  if (!isEnabled || !pendingScrollSync) return
+  if (!isEnabled || scrollSyncInFlight || !pendingScrollSync) return
   const pending = pendingScrollSync
   pendingScrollSync = null
   if (file.value?.id === pending.fileId && file.value.kind === 'markdown' && isPublished.value) {
@@ -324,13 +325,16 @@ function goPage(nextPage: number) {
 }
 
 async function flushMarkdownScroll(fileId: string, ratio: number) {
-  const accepted = await props.submit({ type: 'projection.file-scroll', fileId, scrollRatio: ratio })
-  if (!accepted) {
-    // 若因 commandBusy 暂时跳过，保留最新滚动位置待下次空闲补发
-    if (file.value?.id === fileId && isPublished.value) {
-      pendingScrollSync = { fileId, ratio }
+  scrollSyncInFlight = true
+  try {
+    const accepted = await props.submit({ type: 'projection.file-scroll', fileId, scrollRatio: ratio })
+    if (!accepted) {
+      // 4xx/5xx 拒绝或失败时不回写旧值、不自动死循环重试；仅丢弃过期队列交由顶部状态提示处理。
+      if (pendingScrollSync?.fileId === fileId) pendingScrollSync = null
+      return
     }
-    return
+  } finally {
+    scrollSyncInFlight = false
   }
   if (pendingScrollSync && pendingScrollSync.fileId === fileId && pendingScrollSync.ratio !== ratio) {
     const next = pendingScrollSync
@@ -345,7 +349,8 @@ function handleMarkdownScroll(ratio: number) {
   previewScroll.value = ratio
   const target = file.value
   if (!target || target.kind !== 'markdown' || !isPublished.value) return
-  if (!props.enabled) {
+  if (scrollSyncInFlight || !props.enabled) {
+    // 仅在提交忙碌期间记录最新的本地滚动目标，不覆盖失败分支。
     pendingScrollSync = { fileId: target.id, ratio }
     return
   }

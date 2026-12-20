@@ -22,6 +22,9 @@ async function loadEngine() {
       port.addEventListener('message', resolve, { once: true });
       port.addEventListener('error', reject, { once: true });
     });
+  } catch (error) {
+    port.terminate();
+    throw error;
   } finally {
     URL.revokeObjectURL(workerUrl);
   }
@@ -36,7 +39,10 @@ async function loadEngine() {
 }
 
 export async function openPdf(file) {
-  const { pdfjs, worker, BinaryDataFactory } = await (engine ??= loadEngine());
+  const { pdfjs, worker, BinaryDataFactory } = await (engine ??= loadEngine().catch((error) => {
+    engine = undefined;
+    throw error;
+  }));
   const task = pdfjs.getDocument({
     data: new Uint8Array(await file.arrayBuffer()),
     worker, BinaryDataFactory,
@@ -46,7 +52,7 @@ export async function openPdf(file) {
   try {
     return await task.promise;
   } catch (error) {
-    await task.destroy();
+    await task.destroy().catch(() => {});
     throw error;
   }
 }

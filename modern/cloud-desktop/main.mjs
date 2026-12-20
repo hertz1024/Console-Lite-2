@@ -90,44 +90,71 @@ function createController() {
   });
 }
 
+function safeUrl(value) {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+let connecting = false;
+let pendingDisplayMove = null;
+
 async function connect(value) {
+  if (connecting) return '正在连接服务器，请稍候。';
   let url;
   try {
     url = connectionUrl(value);
   } catch {
     return '请使用 HTTPS 服务器地址或有效的会议邀请链接。';
   }
+  connecting = true;
+  const previousOrigin = origin;
   try {
     const health = await net.fetch(new URL('/api/health', url).href, { redirect: 'error', signal: AbortSignal.timeout(5000) });
     if (!health.ok || (await health.json()).status !== 'ok') throw new Error('Service unavailable');
-    if (origin !== url.origin) projector?.close();
-    if (settings.endpoint && new URL(settings.endpoint).origin !== url.origin) {
+    if (!controller || controller.isDestroyed()) return null;
+    if (previousOrigin && previousOrigin !== url.origin) projector?.close();
+    origin = url.origin;
+    await controller.loadURL(url.href);
+    const savedEndpoint = safeUrl(settings.endpoint);
+    if (!savedEndpoint || savedEndpoint.origin !== url.origin) {
       remember('controller', undefined);
       remember('projector', undefined);
     }
-    origin = url.origin;
     remember('endpoint', url.origin + '/');
-    await controller.loadURL(url.href);
     rememberMeeting('controller', url.href);
     return null;
   } catch {
+    origin = previousOrigin;
     return '无法连接 Console Lite 云端服务，请检查地址和网络。';
+  } finally {
+    connecting = false;
   }
 }
 
 function betweenDisplays(win, display) {
+  if (pendingDisplayMove) {
+    win.removeListener('leave-full-screen', pendingDisplayMove);
+    pendingDisplayMove = null;
+  }
   const move = () => {
+    pendingDisplayMove = null;
+    if (win.isDestroyed()) return;
     win.setPosition(display.bounds.x + 24, display.bounds.y + 24);
     win.setFullScreen(true);
   };
   if (win.isFullScreen()) {
+    pendingDisplayMove = move;
     win.once('leave-full-screen', move);
     win.setFullScreen(false);
   } else move();
 }
 
 async function openProjector(destination, display) {
-  const url = destination ?? (settings.projector ? new URL(settings.projector) : null);
+  const url = destination ?? safeUrl(settings.projector);
   if (!controller || !url || url.origin !== origin) {
     if (controller) await dialog.showMessageBox(controller, { message: '请先从「设备与权限」打开一份投影邀请。' });
     return;
@@ -175,8 +202,11 @@ async function openProjector(destination, display) {
   try {
     await win.loadURL(url.href);
   } catch {
-    if (!win.isDestroyed()) win.close();
-    if (controller) await dialog.showMessageBox(controller, { message: '无法打开会场投影。' });
+    if (win.isDestroyed() || projector !== win) return;
+    win.close();
+    if (controller && !controller.isDestroyed()) {
+      await dialog.showMessageBox(controller, { message: '无法打开会场投影。' });
+    }
   }
 }
 

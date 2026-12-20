@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker, screen } from 'electron';
-import { copyFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { access, copyFile } from 'node:fs/promises';
+import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Documents } from './documents.mjs';
 import { sanitizeFilename, validateAttachmentBytes } from './helpers.mjs';
@@ -89,11 +89,7 @@ function createController() {
   controller = makeWindow({ title, minWidth: 560, minHeight: 400 });
   const win = controller;
   win.on('page-title-updated', (event) => event.preventDefault());
-  win.on('close', (event) => {
-    if (canClose || !loaded || win.webContents.isCrashed()) return;
-    event.preventDefault();
-    if (closing) return;
-    closing = true;
+  const scheduleCloseTimeout = () => {
     clearCloseTimer();
     closeTimer = setTimeout(async () => {
       closeTimer = null;
@@ -113,8 +109,18 @@ function createController() {
         canClose = true;
         if (quitting) app.quit();
         else win.close();
+      } else if (closing) {
+        // 用户选择继续等待时重新安排超时提示，避免窗口永久无法关闭
+        scheduleCloseTimeout();
       }
     }, 5000);
+  };
+  win.on('close', (event) => {
+    if (canClose || !loaded || win.webContents.isCrashed()) return;
+    event.preventDefault();
+    if (closing) return;
+    closing = true;
+    scheduleCloseTimeout();
     command('flush');
   });
   win.on('closed', () => {
@@ -137,17 +143,26 @@ function sendProjection() {
   if (projectorReady) projector?.webContents.send('projection:frame', onAir);
 }
 
+let pendingDisplayMove = null;
+
 function openProjection(action = 'open', display = null) {
   if (!controller) return;
   if (projector) {
     if (action === 'toggle') projector.close();
     else if (display) {
+      if (pendingDisplayMove) {
+        projector.removeListener('leave-full-screen', pendingDisplayMove);
+        pendingDisplayMove = null;
+      }
       const position = () => {
+        pendingDisplayMove = null;
+        if (!projector || projector.isDestroyed()) return;
         const { x, y } = display.bounds;
-        projector?.setPosition(x + 24, y + 24);
-        projector?.setFullScreen(true);
+        projector.setPosition(x + 24, y + 24);
+        projector.setFullScreen(true);
       };
       if (projector.isFullScreen()) {
+        pendingDisplayMove = position;
         projector.once('leave-full-screen', position);
         projector.setFullScreen(false);
       } else position();
@@ -279,10 +294,13 @@ controllerHandle('document:put-attachment', (bytes) => documents.putAttachment(v
 controllerHandle('document:read-attachment', (id) => documents.readAttachment(id));
 controllerHandle('document:export-attachment', async (id, name) => {
   const sourcePath = documents.attachmentPath(id);
+  await access(sourcePath);
   const safeName = sanitizeFilename(typeof name === 'string' ? name : '附件', '附件');
+  const ext = extname(safeName).slice(1).toLowerCase();
   const { canceled, filePath } = await dialog.showSaveDialog(controller, {
     title: '保存资料原文件',
     defaultPath: safeName,
+    ...(ext && /^[a-z0-9]{1,10}$/.test(ext) ? { filters: [{ name: `${ext.toUpperCase()} 文件`, extensions: [ext] }] } : {}),
   });
   if (canceled || !filePath) return false;
   await copyFile(sourcePath, filePath);

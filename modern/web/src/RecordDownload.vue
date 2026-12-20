@@ -30,8 +30,12 @@ const MIME_EXT: Record<string, string> = {
   'text/markdown': '.md',
 }
 
-function ensureDownloadExtension(name: string, contentType: string | null): string {
-  if (/\.(?:csv|html|json|pdf|png|jpe?g|gif|webp|md|markdown)$/i.test(name)) return name
+function ensureDownloadExtension(path: string, name: string, contentType: string | null): string {
+  const isMeetingFile = /\/files\/[^/]+\/content(?:\?|$)/.test(path)
+  const validExt = isMeetingFile
+    ? /\.(?:pdf|png|jpe?g|gif|webp|md|markdown)$/i
+    : /\.(?:csv|html|json)$/i
+  if (validExt.test(name)) return name
   const mime = (contentType || '').split(';')[0]?.trim().toLowerCase() ?? ''
   const ext = MIME_EXT[mime]
   return ext ? `${name}${ext}` : name
@@ -47,7 +51,7 @@ async function download(event: MouseEvent) {
     const response = await fetch(props.path, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(30000) })
     const rawName = parseFilename(response.headers.get('Content-Disposition')) || props.fallbackName
     if (!response.ok || !rawName) throw new Error('Record unavailable')
-    const name = ensureDownloadExtension(rawName, response.headers.get('Content-Type'))
+    const name = ensureDownloadExtension(props.path, rawName, response.headers.get('Content-Type'))
     await nativeSave(props.path, name, new Uint8Array(await response.arrayBuffer()))
   } catch {
     error.value = true

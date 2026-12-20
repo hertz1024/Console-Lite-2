@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { RenderTask } from 'pdfjs-dist'
 import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { renderSafeMarkdown } from '../../common/markdown.js'
 import { meetingPath, type MeetingFileKind } from './api'
 import { loadPdfFromUrl, renderPdfPage, type LoadedPdf } from './pdf'
 
@@ -33,9 +32,10 @@ let renderSequence = 0
 let resizeTimer: number | undefined
 let scrollTimer: number | undefined
 let externalScrollTimer: number | undefined
-let mdController: AbortController | null = null
+let fetchController: AbortController | null = null
 let applyingExternalScroll = false
 let lastLocalScrollAt = 0
+let renderPromise: Promise<void> | null = null
 
 const contentUrl = computed(() => {
   const base = `${meetingPath(props.meetingId)}/files/${encodeURIComponent(props.fileId)}/content`
@@ -85,8 +85,8 @@ function disposeDoc() {
   clearScrollTimer()
   clearExternalScrollTimer()
   cancelRender()
-  mdController?.abort()
-  mdController = null
+  fetchController?.abort()
+  fetchController = null
   if (loadedPdf.value) {
     void loadedPdf.value.destroy().catch(() => {})
     loadedPdf.value = null
@@ -140,17 +140,39 @@ async function draw() {
   if (props.kind !== 'pdf' || !loadedPdf.value || !canvas.value || !container.value) return
   const sequence = ++renderSequence
   cancelRender()
+  // 等待前一次同一 canvas 上的渲染任务彻底退出后再开启新任务，避免 PDF.js 抛出并发 canvas 冲突。
+  if (renderPromise) {
+    await renderPromise.catch(() => {})
+    if (sequence !== renderSequence || props.kind !== 'pdf' || !loadedPdf.value || !canvas.value || !container.value) return
+  }
   const rect = container.value.getBoundingClientRect()
   const width = rect.width || (props.projection ? window.innerWidth : 720)
   const height = rect.height || (props.projection ? window.innerHeight * 0.8 : 480)
+  const run = (async () => {
+    try {
+      const safePage = Math.max(1, Math.min(props.page, loadedPdf.value!.doc.numPages))
+      const rendered = await renderPdfPage(
+        loadedPdf.value!.doc,
+        safePage,
+        canvas.value!,
+        width,
+        height,
+        (task) => {
+          if (sequence === renderSequence) currentTask = task
+          else task?.cancel()
+        },
+        () => sequence !== renderSequence,
+      )
+      if (rendered && sequence === renderSequence) error.value = ''
+    } catch {
+      if (sequence === renderSequence) error.value = '无法渲染此 PDF 页面。'
+    }
+  })()
+  renderPromise = run
   try {
-    const safePage = Math.max(1, Math.min(props.page, loadedPdf.value.doc.numPages))
-    const rendered = await renderPdfPage(loadedPdf.value.doc, safePage, canvas.value, width, height, (task) => {
-      if (sequence === renderSequence) currentTask = task
-    })
-    if (rendered && sequence === renderSequence) error.value = ''
-  } catch {
-    if (sequence === renderSequence) error.value = '无法渲染此 PDF 页面。'
+    await run
+  } finally {
+    if (renderPromise === run) renderPromise = null
   }
 }
 
@@ -166,9 +188,12 @@ watch([contentUrl, () => props.kind], async ([url, kind]) => {
   if (kind === 'markdown') {
     loading.value = true
     const controller = new AbortController()
-    mdController = controller
+    fetchController = controller
     try {
-      const response = await fetch(url, { credentials: 'same-origin', cache: 'no-cache', signal: controller.signal })
+      const [response, { renderSafeMarkdown }] = await Promise.all([
+        fetch(url, { credentials: 'same-origin', cache: 'no-cache', signal: controller.signal }),
+        import('../../common/markdown.js'),
+      ])
       if (!response.ok) throw new Error('HTTP ' + response.status)
       const text = await response.text()
       if (sequence !== loadSequence) return
@@ -185,8 +210,10 @@ watch([contentUrl, () => props.kind], async ([url, kind]) => {
     return
   }
   loading.value = true
+  const controller = new AbortController()
+  fetchController = controller
   try {
-    const loaded = await loadPdfFromUrl(url)
+    const loaded = await loadPdfFromUrl(url, controller.signal)
     if (sequence !== loadSequence) {
       await loaded.destroy().catch(() => {})
       return

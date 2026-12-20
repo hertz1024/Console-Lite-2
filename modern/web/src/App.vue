@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   ApiError, meetingPath, request,
   type BatchInviteRequest, type BatchInviteResult, type Command, type CommandRequest, type ControlSnapshot, type Device, type Invitation,
@@ -11,12 +11,14 @@ import AttendanceStrip from './AttendanceStrip.vue'
 import ProjectedContent from './ProjectedContent.vue'
 import RecordDownload from './RecordDownload.vue'
 import FilesView from './FilesView.vue'
-import SeatsView from './SeatsView.vue'
-import SpeakersView from './SpeakersView.vue'
 import VotesView from './VotesView.vue'
 import VoteTally from './VoteTally.vue'
 import VoterView from './VoterView.vue'
 import { formatClock, speechState } from './speech'
+
+// 懒加载含拼音词典的视图，大幅压缩代表投票端与投影端首屏 JS 体积。
+const SeatsView = defineAsyncComponent(() => import('./SeatsView.vue'))
+const SpeakersView = defineAsyncComponent(() => import('./SpeakersView.vue'))
 
 const roles: Record<Role, string> = { owner: '管理员', editor: '编辑', projector: '投影', voter: '席位' }
 const venueClient = (window as Window & { consoleLiteCloud?: boolean }).consoleLiteCloud === true
@@ -386,9 +388,12 @@ async function openMeeting(operation: 'create' | 'recover' | 'join') {
 }
 
 function switchEntryMode(nextMode: 'create' | 'recover' | 'import') {
-  if (accessBusy.value || legacyBusy.value) return
-  legacyController?.abort()
-  legacyController = null
+  if (accessBusy.value) return
+  if (legacyBusy.value) {
+    legacyController?.abort()
+    legacyController = null
+    legacyBusy.value = false
+  }
   mode.value = nextMode
   resetNotice()
 }
@@ -781,11 +786,40 @@ function dateTime(timestamp: number) {
   return new Date(timestamp).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
 }
 
+function hasActiveClock(): boolean {
+  const current = snapshot.value
+  if (!current) return false
+  if (current.published?.deadlineMs !== null && current.published?.deadlineMs !== undefined) return true
+  if (current.publishedSpeakerList
+      && (current.publishedSpeakerList.speech.current.deadlineMs !== null || current.publishedSpeakerList.speech.total.deadlineMs !== null)) {
+    return true
+  }
+  if (current.role === 'owner' || current.role === 'editor') {
+    if (current.timers.some((item) => item.deadlineMs !== null)) return true
+    if (current.speakerLists.some((item) => item.speech.current.deadlineMs !== null || item.speech.total.deadlineMs !== null)) {
+      return true
+    }
+  }
+  return false
+}
+
 onMounted(() => {
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
   if (meetingId.value) connect(meetingId.value)
-  clockInterval = window.setInterval(() => { clock.value = performance.now() }, 100)
+  let idleTicks = 0
+  clockInterval = window.setInterval(() => {
+    if (hasActiveClock()) {
+      idleTicks = 0
+      clock.value = performance.now()
+      return
+    }
+    idleTicks += 1
+    if (idleTicks >= 10) {
+      idleTicks = 0
+      clock.value = performance.now()
+    }
+  }, 100)
   deviceInterval = window.setInterval(() => {
     if (activeSection.value === 'devices' && !adminBusy.value) void loadAccess()
   }, 7000)
@@ -1134,13 +1168,13 @@ onUnmounted(() => {
         <template v-else>
           <h1>委员会</h1>
           <div class="mode-switch mode-switch--three" role="group" aria-label="委员会入口">
-            <button class="button" :aria-pressed="mode === 'create'" :disabled="accessBusy || legacyBusy" @click="switchEntryMode('create')">
+            <button class="button" :aria-pressed="mode === 'create'" :disabled="accessBusy" @click="switchEntryMode('create')">
               <span class="material-icons" aria-hidden="true">add</span> 创建委员会
             </button>
-            <button class="button" :aria-pressed="mode === 'recover'" :disabled="accessBusy || legacyBusy" @click="switchEntryMode('recover')">
+            <button class="button" :aria-pressed="mode === 'recover'" :disabled="accessBusy" @click="switchEntryMode('recover')">
               <span class="material-icons" aria-hidden="true">vpn_key</span> 恢复管理
             </button>
-            <button class="button" :aria-pressed="mode === 'import'" :disabled="accessBusy || legacyBusy" @click="switchEntryMode('import')">
+            <button class="button" :aria-pressed="mode === 'import'" :disabled="accessBusy" @click="switchEntryMode('import')">
               <span class="material-icons" aria-hidden="true">archive</span> 导入旧版
             </button>
           </div>

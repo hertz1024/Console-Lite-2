@@ -387,7 +387,9 @@ dialog form[method='dialog'] { text-align: right; }
 .projector-controls button { font-size: 14px; }
 .projector-controls span:empty { display: none; }
 body[data-desktop] .projector { -webkit-app-region: drag; }
-body[data-desktop] .projector-controls { -webkit-app-region: no-drag; }
+body[data-desktop] .projector-controls,
+body[data-desktop] .stage-file-markdown,
+body[data-desktop] .stage[data-mode='vote'] .stage-records { -webkit-app-region: no-drag; }
 
 @media (max-width: 680px) {
   :root { --desk-padding: 1.5rem; }

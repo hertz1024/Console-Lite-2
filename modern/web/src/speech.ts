@@ -24,8 +24,8 @@ export function speechState(speech: SpeechTimers, now: number) {
   const currentExpired = currentMs === 0
   const totalExpired = hasTotal && totalMs === 0
   const canResume = !running
-    && speech.current.remainingMs > 0
-    && speech.current.remainingMs < speech.current.durationMs
+    && !currentExpired
+    && currentMs < speech.current.durationMs
     && !totalExpired
   return { currentMs, totalMs, hasTotal, running, currentExpired, totalExpired, canResume }
 }

@@ -66,6 +66,7 @@ const addAcItems = computed(() => addAcOpen.value ? resolvePinyinAC(seatTrie.val
 
 // 行内改名与拼音补全
 const editingEntryIndex = ref<number | null>(null)
+const editingOriginalName = ref('')
 const editingEntryName = ref('')
 const editAcOpen = ref(false)
 const editAcIndex = ref(0)
@@ -111,7 +112,7 @@ watch(activeId, () => {
 watch(() => list.value?.entries, (entries) => {
   draggingIndex.value = null
   dragOverIndex.value = null
-  if (editingEntryIndex.value !== null && (!entries || editingEntryIndex.value >= entries.length)) {
+  if (editingEntryIndex.value !== null && (!entries || entries[editingEntryIndex.value] !== editingOriginalName.value)) {
     cancelEntryEdit()
   }
 })
@@ -223,6 +224,7 @@ function applyAddAC(entry: string) {
 async function startEntryEdit(index: number, currentName: string) {
   if (!props.enabled) return
   editingEntryIndex.value = index
+  editingOriginalName.value = currentName
   editingEntryName.value = currentName
   editAcOpen.value = false
   await nextTick()
@@ -233,6 +235,7 @@ async function startEntryEdit(index: number, currentName: string) {
 
 function cancelEntryEdit() {
   editingEntryIndex.value = null
+  editingOriginalName.value = ''
   editingEntryName.value = ''
   editAcOpen.value = false
 }
@@ -550,7 +553,7 @@ function listSummary(item: SpeakerList) {
     </form>
 
     <div class="actions queue-actions speaker-secondary-actions">
-      <button class="button button--quiet" :disabled="!enabled || (!list.entries.length && !state?.canResume)" @click="resetQueue">重置名单与计时</button>
+      <button class="button button--quiet" :disabled="!enabled || (!list.entries.length && !state?.canResume && !state?.totalExpired && !(list.speech.total.durationMs > 0 && list.speech.total.remainingMs < list.speech.total.durationMs))" @click="resetQueue">重置名单与计时</button>
       <button class="button button--quiet button--danger" :disabled="!enabled || isPublished" @click="deleteList">删除名单</button>
       <span v-if="isPublished" class="hint">正在投影的名单不可删除。</span>
     </div>

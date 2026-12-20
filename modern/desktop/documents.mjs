@@ -107,6 +107,7 @@ export class Documents {
   }
 
   async putAttachment(data) {
+    await mkdir(this.assets, { recursive: true });
     const id = randomUUID();
     await writeFile(join(this.assets, id), data, { flag: 'wx' });
     return id;

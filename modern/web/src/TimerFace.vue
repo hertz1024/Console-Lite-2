@@ -20,7 +20,7 @@ const state = computed(() => {
 })
 const face = computed(() => formatClock(remaining.value))
 const duration = computed(() => formatClock(props.timer.durationMs))
-const progress = computed(() => Math.min(1, remaining.value / props.timer.durationMs))
+const progress = computed(() => props.timer.durationMs > 0 ? Math.min(1, remaining.value / props.timer.durationMs) : 0)
 </script>
 
 <template>
