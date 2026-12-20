@@ -1,0 +1,1060 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import {
+  ApiError, meetingPath, request,
+  type BatchInviteRequest, type BatchInviteResult, type Command, type CommandRequest, type ControlSnapshot, type Device, type Invitation,
+  type Ballot, type InvitationDetails, type InvitationRequest, type MeetingAccess, type OwnerAccess, type Role, type Snapshot,
+} from './api'
+import TimerFace from './TimerFace.vue'
+import AttendanceStrip from './AttendanceStrip.vue'
+import ProjectedContent from './ProjectedContent.vue'
+import RecordDownload from './RecordDownload.vue'
+import FilesView from './FilesView.vue'
+import SeatsView from './SeatsView.vue'
+import SpeakersView from './SpeakersView.vue'
+import VotesView from './VotesView.vue'
+import VoteTally from './VoteTally.vue'
+import VoterView from './VoterView.vue'
+import { formatClock, speechState } from './speech'
+
+const roles: Record<Role, string> = { owner: '管理员', editor: '编辑', projector: '投影', voter: '席位' }
+const venueClient = (window as Window & { consoleLiteCloud?: boolean }).consoleLiteCloud === true
+const sections = [
+  { id: 'home', label: '主页', icon: 'home' },
+  { id: 'seats', label: '席位', icon: 'event_seat' },
+  { id: 'speakers', label: '发言名单', icon: 'record_voice_over' },
+  { id: 'timer', label: '计时器', icon: 'timer' },
+  { id: 'files', label: '文件', icon: 'folder' },
+  { id: 'votes', label: '投票', icon: 'thumbs_up_down' },
+  { id: 'projection', label: '投影', icon: 'cast' },
+  { id: 'devices', label: '设备与权限', icon: 'devices' },
+] as const
+const activeSection = ref<(typeof sections)[number]['id'] | 'record'>('home')
+const activeVoteId = ref('')
+const activeSpeakerListId = ref('')
+const activeFileId = ref('')
+const hash = new URLSearchParams(location.hash.slice(1))
+const inviteToken = ref(hash.get('invite') ?? '')
+const meetingId = ref(inviteToken.value ? '' : (hash.get('meeting') ?? ''))
+if (inviteToken.value) history.replaceState(null, '', location.pathname)
+
+const snapshot = shallowRef<Snapshot | null>(null)
+const connected = ref(false)
+const revokedProjector = ref(false)
+const mode = ref<'create' | 'recover'>('create')
+const title = ref('')
+const recoveryId = ref(meetingId.value)
+const recoveryInput = ref('')
+const recoveryKey = ref('')
+type RecoveryAttempt = { meetingId: string; key: string; attempt: string }
+const pendingRecovery = shallowRef<RecoveryAttempt | null>(null)
+const invitation = shallowRef<Invitation | null>(null)
+const batchInvitations = shallowRef<BatchInviteResult | null>(null)
+const invites = shallowRef<InvitationDetails[]>([])
+const inviteSeat = ref('')
+const devices = shallowRef<Device[]>([])
+const loadingAccess = ref(false)
+const confirmRevoke = ref('')
+const confirmInviteRevoke = ref('')
+const confirmDeleteMeeting = ref(false)
+const deleteConfirmInput = ref('')
+const accessBusy = ref(false)
+const adminBusy = ref(false)
+const commandBusy = ref(false)
+const pendingCommand = shallowRef<CommandRequest | null>(null)
+const message = ref('')
+const problem = ref('')
+
+const timerLabel = ref('')
+const minutes = ref(1)
+const seconds = ref(0)
+const clock = ref(performance.now())
+let serverAtSample = Date.now()
+let sampledAt = clock.value
+let stream: EventSource | null = null
+let reachabilityCheck: number | undefined
+let clockInterval: number | undefined
+let deviceInterval: number | undefined
+let accessLoad = 0
+let inviteAttempt = ''
+
+const serverNow = computed(() => serverAtSample + clock.value - sampledAt)
+const control = computed(() => snapshot.value?.role === 'owner' || snapshot.value?.role === 'editor' ? snapshot.value : null)
+const voter = computed(() => snapshot.value?.role === 'voter' ? snapshot.value : null)
+const isOwner = computed(() => control.value?.role === 'owner')
+const archivedAt = computed(() => control.value?.archivedAt ?? voter.value?.archivedAt)
+const projector = computed(() => snapshot.value?.role === 'projector' || revokedProjector.value)
+const published = computed(() => snapshot.value?.published)
+const publishedSpeakerList = computed(() => snapshot.value?.publishedSpeakerList)
+const publishedVote = computed(() => snapshot.value?.publishedVote)
+const publishedFile = computed(() => snapshot.value?.publishedFile)
+const openVotes = computed(() => control.value?.votes.filter(vote => vote.active) ?? [])
+const closedRounds = computed(() => control.value?.votes.reduce(
+  (count, vote) => count + vote.rounds.filter(round => round.closed).length, 0,
+) ?? 0)
+const activeSpeakerLists = computed(() => (control.value?.speakerLists ?? []).filter(item =>
+  item.id === publishedSpeakerList.value?.id
+  || speechState(item.speech, serverNow.value).running
+  || item.currentIndex < item.entries.length))
+const visibleSections = computed(() => sections.filter(section => isOwner.value || section.id !== 'devices'))
+const canSend = computed(() => connected.value && !commandBusy.value && !pendingCommand.value)
+const canCommand = computed(() => canSend.value && !archivedAt.value)
+const canAdmin = computed(() => connected.value && !adminBusy.value && isOwner.value)
+const canInvite = computed(() => canAdmin.value && !archivedAt.value)
+const durationMs = computed(() => (Number(minutes.value) * 60 + Number(seconds.value)) * 1000)
+const draftRunning = computed(() => {
+  const deadline = control.value?.draft.deadlineMs
+  return typeof deadline === 'number' && deadline > serverNow.value
+})
+const draftFinished = computed(() => {
+  const draft = control.value?.draft
+  return draft ? (draft.deadlineMs === null ? draft.remainingMs === 0 : !draftRunning.value) : false
+})
+const draftCanResume = computed(() => {
+  const draft = control.value?.draft
+  return draft && draft.deadlineMs === null && draft.remainingMs < draft.durationMs && !draftFinished.value
+})
+function formatInviteUrl(token: string) {
+  const url = new URL(location.pathname, location.origin)
+  url.hash = new URLSearchParams({ invite: token }).toString()
+  return url.toString()
+}
+const invitationUrl = computed(() => invitation.value ? formatInviteUrl(invitation.value.token) : '')
+const matchingRecovery = computed(() => {
+  const pending = pendingRecovery.value
+  return pending?.meetingId === recoveryId.value.trim().toLowerCase()
+    && pending.key === recoveryInput.value.trim() ? pending : null
+})
+
+function newAttempt() {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+    .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+}
+
+function resetNotice() {
+  message.value = ''
+  problem.value = ''
+}
+
+function report(error: unknown, fallback: string) {
+  const explanations: Record<string, string> = {
+    ACCESS_REQUIRED: '此设备已失去会议访问权限。',
+    FORBIDDEN: '当前设备没有执行此操作的权限。',
+    INVITE_INVALID: '邀请已使用、已失效或无效。',
+    INVITE_UNAVAILABLE: '邀请已使用、已过期或已撤销，请查看最新列表。',
+    RECOVERY_INVALID: '会议 ID 或恢复密钥不正确。',
+    STALE_REVISION: '其他设备已更新会议，请确认最新状态后再操作。',
+    STALE_ROSTER: '其他设备已更新席位名单。请载入最新名单后再保存。',
+    INVALID_REQUEST: '请检查填写的内容。',
+    DEVICE_NOT_FOUND: '该设备已移除。',
+    VOTE_NOT_FOUND: '未找到此表决。',
+    VOTE_ROUND_NOT_FOUND: '未找到该轮表决。',
+    VOTE_NO_ATTENDEES: '请先在席位页完成点名。',
+    VOTE_ROUND_OPEN: '请先结束当前轮。',
+    VOTE_ROUND_NOT_OPEN: '该轮已结束或尚未开启。',
+    VOTE_ROUND_LIMIT_REACHED: '已达到预定轮数，确认后方可继续开启下一轮。',
+    MEETING_ARCHIVED: '会议已封存，请重新开放后再修改。',
+    MEETING_ALREADY_OPEN: '会议已经开放。',
+    MEETING_VOTE_OPEN: '请先结束进行中的表决，再封存会议。',
+    VOTE_SEAT_NOT_FOUND: '此席位不在本项表决名单内。',
+    ELECTRONIC_VOTE_OPEN: '请先结束正在进行的电子表决。',
+    ELECTRONIC_BALLOT_REQUIRED: '本轮由代表席位终端提交选票。',
+    STALE_BALLOT: '此席位的选票已更新，请同步后重试。',
+    SEAT_NOT_FOUND: '未找到此席位。',
+    SEAT_NAME_TAKEN: '已存在同名席位。',
+    SPEAKER_LIST_NOT_FOUND: '未找到此发言名单。',
+    SPEAKER_LIST_LIMIT: '发言名单数量已达到上限。',
+    SPEAKER_LIST_PUBLISHED: '此发言名单正在投影，请先切换或清空投影后再删除。',
+    SPEAKER_LIMIT: '发言名单已达到人数上限。',
+    SPEAKER_NOT_FOUND: '未找到此发言者。',
+    SPEAKER_QUEUE_END: '发言名单已到末尾。',
+    SPEECH_TOTAL_EXHAUSTED: '全组发言时间已用完。',
+    FILE_NOT_FOUND: '未找到此资料文件。',
+    FILE_PUBLISHED: '此资料正在投影，请先切换或清空投影后再删除。',
+    FILE_NOT_PUBLISHED: '此资料当前未在投影。',
+    FILE_PAGE_OUT_OF_RANGE: '页码超出此文件范围。',
+    FILE_LIMIT: '会议资料数量或总容量已达到上限。',
+    FILE_TOO_LARGE: '单个资料文件不能超过 20 MB。',
+    INVALID_FILE_TYPE: '仅支持有效的 PDF 或 PNG／JPEG／GIF／WebP 图片。',
+    RATE_LIMITED: '操作过于频繁，请稍后再试。',
+  }
+  problem.value = error instanceof ApiError && error.code ? explanations[error.code] ?? fallback : fallback
+}
+
+function fillTimerForm(value: NonNullable<typeof control.value>['draft']) {
+  timerLabel.value = value.label === 'Timer' ? '计时器' : value.label
+  minutes.value = Math.floor(value.durationMs / 60000)
+  seconds.value = Math.floor(value.durationMs / 1000) % 60
+}
+
+function applySnapshot(incoming: Snapshot) {
+  const previous = snapshot.value
+  const sameRole = previous?.role === incoming.role
+  const sameGrant = sameRole && (incoming.role === 'projector'
+    || (previous.role !== 'projector' && previous.grantId === incoming.grantId))
+  if (incoming.meetingId !== meetingId.value || (sameGrant && incoming.revision < previous.revision)) return
+  if (previous && !sameGrant) {
+    recoveryKey.value = ''
+    invitation.value = null
+    batchInvitations.value = null
+    devices.value = []
+    pendingCommand.value = null
+    if (incoming.role !== 'owner' && (activeSection.value === 'devices' || activeSection.value === 'record')) {
+      activeSection.value = 'home'
+    }
+  }
+  if (incoming.role === 'owner' || incoming.role === 'editor') {
+    const draft = control.value?.draft
+    if (!draft || !sameGrant || (timerLabel.value === (draft.label === 'Timer' ? '计时器' : draft.label)
+      && durationMs.value === draft.durationMs)) fillTimerForm(incoming.draft)
+  }
+  serverAtSample = incoming.serverNow
+  sampledAt = performance.now()
+  clock.value = sampledAt
+  snapshot.value = incoming
+}
+
+function stopStream() {
+  stream?.close()
+  stream = null
+  window.clearTimeout(reachabilityCheck)
+  connected.value = false
+}
+
+function returnHome() {
+  stopStream()
+  meetingId.value = ''
+  inviteToken.value = ''
+  inviteAttempt = ''
+  snapshot.value = null
+  recoveryId.value = ''
+  recoveryKey.value = ''
+  recoveryInput.value = ''
+  pendingRecovery.value = null
+  invitation.value = null
+  batchInvitations.value = null
+  inviteSeat.value = ''
+  devices.value = []
+  invites.value = []
+  accessLoad += 1
+  loadingAccess.value = false
+  confirmRevoke.value = ''
+  confirmInviteRevoke.value = ''
+  confirmDeleteMeeting.value = false
+  deleteConfirmInput.value = ''
+  pendingCommand.value = null
+  activeSection.value = 'home'
+  activeVoteId.value = ''
+  activeSpeakerListId.value = ''
+  activeFileId.value = ''
+  revokedProjector.value = false
+  mode.value = 'create'
+  history.replaceState(null, '', location.pathname)
+  resetNotice()
+}
+
+function endAccess() {
+  const wasOwner = isOwner.value
+  const previousMeetingId = meetingId.value
+  const wasProjector = projector.value
+  returnHome()
+  revokedProjector.value = wasProjector
+  if (wasOwner && previousMeetingId) {
+    recoveryId.value = previousMeetingId
+    mode.value = 'recover'
+  }
+  problem.value = '此设备已失去会议访问权限。'
+}
+
+async function probeAccess(source: EventSource, id: string) {
+  if (source !== stream || connected.value) return
+  try {
+    const fresh = await request<Snapshot>(meetingPath(id))
+    if (source !== stream || connected.value) return
+    applySnapshot(fresh)
+    if (source.readyState === EventSource.CLOSED) connect(id)
+  } catch (error) {
+    if (source !== stream || connected.value) return
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+      endAccess()
+      return
+    }
+  }
+  if (source === stream && !connected.value) {
+    reachabilityCheck = window.setTimeout(() => void probeAccess(source, id), 3000)
+  }
+}
+
+function connect(id: string) {
+  stopStream()
+  const source = new EventSource(`${meetingPath(id)}/events`)
+  stream = source
+  source.addEventListener('snapshot', event => {
+    if (source !== stream) return
+    let incoming: Snapshot
+    try {
+      incoming = JSON.parse((event as MessageEvent<string>).data) as Snapshot
+    } catch {
+      return
+    }
+    const wasConnected = connected.value
+    applySnapshot(incoming)
+    connected.value = true
+    if (!wasConnected && activeSection.value === 'devices') void loadAccess()
+  })
+  source.addEventListener('revoked', () => {
+    if (source === stream) endAccess()
+  })
+  source.addEventListener('error', () => {
+    if (source !== stream) return
+    connected.value = false
+    window.clearTimeout(reachabilityCheck)
+    reachabilityCheck = window.setTimeout(() => void probeAccess(source, id), 1200)
+  })
+}
+
+function onOffline() {
+  if (stream) stopStream()
+}
+
+function onOnline() {
+  if (meetingId.value && !connected.value) connect(meetingId.value)
+}
+
+async function openMeeting(operation: 'create' | 'recover' | 'join') {
+  if (accessBusy.value) return
+  resetNotice()
+  accessBusy.value = true
+  let recovery: RecoveryAttempt | undefined
+  try {
+    let access: MeetingAccess
+    if (operation === 'create') {
+      access = await request<OwnerAccess>('/api/meetings', 'POST', { title: title.value.trim() })
+    } else if (operation === 'recover') {
+      recovery = matchingRecovery.value ?? {
+        meetingId: recoveryId.value.trim().toLowerCase(), key: recoveryInput.value.trim(), attempt: newAttempt(),
+      }
+      access = await request<OwnerAccess>(`${meetingPath(recovery.meetingId)}/recover`, 'POST', {
+        recoveryKey: recovery.key, attempt: recovery.attempt,
+      })
+    } else {
+      inviteAttempt ||= newAttempt()
+      access = await request<MeetingAccess>('/api/invites/redeem', 'POST', { token: inviteToken.value, attempt: inviteAttempt })
+    }
+    meetingId.value = access.meetingId
+    applySnapshot(access.snapshot)
+    recoveryKey.value = 'recoveryKey' in access ? (access as OwnerAccess).recoveryKey : ''
+    inviteToken.value = ''
+    inviteAttempt = ''
+    recoveryInput.value = ''
+    pendingRecovery.value = null
+    history.replaceState(null, '', `#${new URLSearchParams({ meeting: access.meetingId })}`)
+    connect(access.meetingId)
+  } catch (error) {
+    if (recovery && (!(error instanceof ApiError) || error.status >= 500)) {
+      pendingRecovery.value = recovery
+    } else {
+      if (recovery) pendingRecovery.value = null
+      report(error, operation === 'join' ? '未收到加入确认。请留在此窗口，连接恢复后再次确认加入。'
+        : '连接中断，未收到操作结果，请检查网络后再试。')
+    }
+  } finally {
+    accessBusy.value = false
+  }
+}
+
+async function configureTimer() {
+  if (!timerLabel.value.trim() || !Number.isInteger(durationMs.value) || durationMs.value < 1000
+    || durationMs.value > 86400000) {
+    problem.value = '请填写计时名称，时长须为 1 秒至 24 小时。'
+    return
+  }
+  await sendCommand({ type: 'timer.configure', label: timerLabel.value.trim(), durationMs: durationMs.value })
+}
+
+async function sendCommand(command?: Command, commandId?: string): Promise<ControlSnapshot | null> {
+  const active = control.value ?? voter.value
+  if (!active || !connected.value || commandBusy.value || (command && pendingCommand.value)) return null
+  if (command && active.role === 'voter' && !active.activeBallot) return null
+  let envelope = pendingCommand.value
+  if (!envelope) {
+    if (!command) return null
+    envelope = {
+      commandId: commandId ?? crypto.randomUUID(),
+      expectedRevision: active.revision,
+      ...(active.role === 'voter' ? { expectedBallotVersion: active.activeBallot!.version } : {}),
+      command,
+    }
+  }
+  const closingTally = envelope.command.type === 'votes.close' && control.value
+    ? (() => {
+        const { voteId, round } = envelope.command
+        const targetVote = control.value.votes.find(v => v.id === voteId)
+        const tally = targetVote?.active?.round === round
+          ? targetVote.active.tally
+          : targetVote?.rounds.find(r => r.round === round)?.tally
+        return tally ? { ...tally } : null
+      })()
+    : null
+  commandBusy.value = true
+  resetNotice()
+  try {
+    const { snapshot: confirmed } = await request<{ snapshot: Snapshot }>(
+      `${meetingPath(active.meetingId)}/commands`, 'POST', envelope,
+    )
+    if ((control.value ?? voter.value)?.grantId !== active.grantId) return null
+    applySnapshot(confirmed)
+    pendingCommand.value = null
+    if (envelope.command.type === 'timer.configure' && control.value) fillTimerForm(control.value.draft)
+    if (envelope.command.type === 'seats.replace') message.value = '席位名单已保存。'
+    if (envelope.command.type === 'seats.rename') message.value = '席位名称已更新，已加入终端保持有效。'
+    if (envelope.command.type === 'projection.publish' || envelope.command.type === 'projection.publish-vote'
+      || envelope.command.type === 'projection.publish-file') message.value = '已发布到投影。'
+    if (envelope.command.type === 'projection.clear') message.value = '已清空现场投影。'
+    if (envelope.command.type === 'meeting.reopen') message.value = '会议已重新开放。'
+    if (envelope.command.type === 'votes.close' && closingTally && (confirmed.role === 'owner' || confirmed.role === 'editor')) {
+      const { voteId, round } = envelope.command
+      const closedVote = confirmed.votes.find(v => v.id === voteId)
+      const nextTally = closedVote?.rounds.find(r => r.round === round)?.tally
+      if (nextTally && (
+        nextTally.yes !== closingTally.yes
+        || nextTally.no !== closingTally.no
+        || nextTally.abstain !== closingTally.abstain
+        || nextTally.pending !== closingTally.pending
+      )) {
+        message.value = '本轮已结束（封票前已计入最新抵达的选票）'
+      }
+    }
+    return confirmed.role === 'owner' || confirmed.role === 'editor' ? confirmed : null
+  } catch (error) {
+    if ((control.value ?? voter.value)?.grantId !== active.grantId) return null
+    const unresolved = !(error instanceof ApiError) || error.status >= 500
+    pendingCommand.value = unresolved ? envelope : null
+    if (error instanceof ApiError && ['STALE_REVISION', 'STALE_BALLOT', 'STALE_ROSTER'].includes(error.code ?? '')) {
+      connect(active.meetingId)
+    }
+    report(error, unresolved ? '未收到指令确认。连接恢复后可用同一指令重试。' : '服务器未接受这条指令。')
+    return null
+  } finally {
+    commandBusy.value = false
+  }
+}
+
+function changeLifecycle() {
+  if (!isOwner.value || !canSend.value) return
+  if (archivedAt.value) {
+    if (window.confirm('重新开放后，已授权的设备可以继续操作。确认重新开放？')) {
+      void sendCommand({ type: 'meeting.reopen' })
+    }
+  } else if (!openVotes.value.length && window.confirm('封存会暂停计时并撤销未使用的邀请。已发布的画面仍可查看。确认封存？')) {
+    void sendCommand({ type: 'meeting.archive' })
+  }
+}
+
+async function deleteCurrentMeeting() {
+  const active = control.value
+  if (!active || !isOwner.value || !canAdmin.value) return
+  if (deleteConfirmInput.value.trim() !== active.title) return
+  resetNotice()
+  adminBusy.value = true
+  try {
+    await request(meetingPath(active.meetingId), 'DELETE')
+    returnHome()
+    message.value = '会议已永久删除。'
+  } catch (error) {
+    report(error, '删除会议失败，请稍后重试。')
+  } finally {
+    adminBusy.value = false
+  }
+}
+
+function submitBallot(ballot: Ballot) {
+  const active = voter.value?.activeBallot
+  if (active) void sendCommand({ type: 'votes.cast', voteId: active.voteId, round: active.round, ballot })
+}
+
+async function loadAccess(): Promise<boolean> {
+  const active = control.value
+  if (!active || !isOwner.value || !connected.value) return false
+  const requestNumber = ++accessLoad
+  const stillCurrent = () => requestNumber === accessLoad && control.value?.grantId === active.grantId
+  loadingAccess.value = true
+  const path = meetingPath(active.meetingId)
+  try {
+    const [joined, unused] = await Promise.all([
+      request<{ devices: Device[] }>(`${path}/devices`),
+      request<{ invites: InvitationDetails[] }>(`${path}/invites`),
+    ])
+    if (!stillCurrent()) return false
+    devices.value = joined.devices
+    invites.value = unused.invites
+    if (invitation.value && !unused.invites.some(({ id }) => id === invitation.value?.id)) invitation.value = null
+    return true
+  } catch (error) {
+    if (stillCurrent()) report(error, '暂时无法更新设备与邀请。')
+    return false
+  } finally {
+    if (stillCurrent()) loadingAccess.value = false
+  }
+}
+
+async function createInvite(input: InvitationRequest) {
+  await updateInvite('create', input)
+}
+
+async function createBatchInvites(input: BatchInviteRequest) {
+  if (!canInvite.value) return
+  const grantId = control.value!.grantId
+  resetNotice()
+  adminBusy.value = true
+  try {
+    if (!await loadAccess()) return
+    const active = control.value
+    if (!active || active.grantId !== grantId || !isOwner.value || !connected.value || active.archivedAt) return
+    const joinedSeatIds = new Set(devices.value.filter(d => d.role === 'voter' && d.seatId).map(d => d.seatId!))
+    const joinedSeatNames = new Set(devices.value.filter(d => d.role === 'voter' && d.seat).map(d => d.seat!))
+    const targetSeats = active.seats.filter((seat) => {
+      if (input.scope === 'present' && seat.status !== 'present') return false
+      if (input.scope === 'selected' && !input.seatIds?.includes(seat.id)) return false
+      if (input.skipJoined !== false && (joinedSeatIds.has(seat.id) || joinedSeatNames.has(seat.name))) return false
+      return true
+    })
+    const targetSeatIds = new Set(targetSeats.map(seat => seat.id))
+    const targetSeatNames = new Set(targetSeats.map(seat => seat.name))
+    const hasOverwrittenInvites = invites.value.some((item) => item.role === 'voter' && (
+      (item.seatId && targetSeatIds.has(item.seatId)) || targetSeatNames.has(item.seat)
+    ))
+    if (hasOverwrittenInvites && !window.confirm('部分目标席位存在未使用的邀请，批量生成将覆盖并使旧邀请失效，确认继续？')) {
+      return
+    }
+    const path = `${meetingPath(active.meetingId)}/invites/batch`
+    accessLoad += 1
+    const result = await request<BatchInviteResult>(path, 'POST', input)
+    if (control.value?.grantId !== grantId) return
+    batchInvitations.value = result
+    invitation.value = null
+    if (!result.invitations.length) {
+      message.value = result.skippedJoined ? `没有需要新发邀请的席位（已跳过 ${result.skippedJoined} 个已入场席位）。` : '没有符合条件的席位。'
+    } else {
+      message.value = result.skippedJoined
+        ? `已生成 ${result.invitations.length} 条独立席位邀请（跳过 ${result.skippedJoined} 个已入场席位）。`
+        : `已生成 ${result.invitations.length} 条独立席位邀请。`
+    }
+  } catch (error) {
+    if (control.value?.grantId === grantId) report(error, '批量生成席位邀请失败，请查看邀请列表。')
+  } finally {
+    adminBusy.value = false
+    if (control.value?.grantId === grantId) void loadAccess()
+  }
+}
+
+function batchInviteText(result: BatchInviteResult) {
+  return result.invitations.map(item => `${item.role === 'voter' ? item.seat : roles[item.role]}\t${formatInviteUrl(item.token)}`).join('\n')
+}
+
+function downloadBatchInvites(result: BatchInviteResult) {
+  const contents = `Console Lite 逐席独立邀请清单\n\n${batchInviteText(result)}\n`
+  const url = URL.createObjectURL(new Blob([contents], { type: 'text/plain;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'console-lite-seat-invites.txt'
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+async function updateInvite(action: 'create' | 'reissue' | 'revoke', input: InvitationRequest | InvitationDetails) {
+  if (!canInvite.value) return
+  const active = control.value!
+  const path = `${meetingPath(active.meetingId)}/invites`
+  resetNotice()
+  adminBusy.value = true
+  accessLoad += 1
+  try {
+    if (action === 'create') {
+      const issued = await request<Invitation>(path, 'POST', input)
+      if (control.value?.grantId === active.grantId) invitation.value = issued
+    } else if ('id' in input) {
+      const target = `${path}/${encodeURIComponent(input.id)}`
+      if (action === 'reissue') {
+        const issued = await request<Invitation>(`${target}/reissue`, 'POST')
+        if (control.value?.grantId !== active.grantId) return
+        invitation.value = issued
+        message.value = '新邀请已生成，旧链接已失效。'
+      } else {
+        await request(target, 'DELETE')
+        if (control.value?.grantId !== active.grantId) return
+        if (invitation.value?.id === input.id) invitation.value = null
+        message.value = '已撤销未使用的邀请。'
+      }
+    }
+  } catch (error) {
+    if (control.value?.grantId === active.grantId) report(error, '未收到操作确认，请查看邀请列表。')
+  } finally {
+    adminBusy.value = false
+    if (control.value?.grantId === active.grantId) {
+      confirmInviteRevoke.value = ''
+      void loadAccess()
+    }
+  }
+}
+
+function openVenueProjector() {
+  if (venueClient && invitation.value?.role === 'projector') window.open(invitationUrl.value, 'console-lite-projector')
+}
+
+async function revokeDevice(device: Device) {
+  if (!canAdmin.value || device.current) return
+  const active = control.value!
+  resetNotice()
+  adminBusy.value = true
+  try {
+    await request(`${meetingPath(active.meetingId)}/devices/${encodeURIComponent(device.id)}`, 'DELETE')
+    if (control.value?.grantId !== active.grantId) return
+    devices.value = devices.value.filter(item => item.id !== device.id)
+    message.value = '已撤销该设备的访问权限。'
+  } catch (error) {
+    if (control.value?.grantId === active.grantId) report(error, '未收到撤销确认，请查看设备列表。')
+  } finally {
+    if (control.value?.grantId === active.grantId) {
+      confirmRevoke.value = ''
+      void loadAccess()
+    }
+    adminBusy.value = false
+  }
+}
+
+async function copy(value: string, label: string) {
+  resetNotice()
+  try {
+    await navigator.clipboard.writeText(value)
+    message.value = `已复制${label}。`
+  } catch {
+    problem.value = '浏览器禁止了自动复制。请选择内容手动复制。'
+  }
+}
+
+function downloadRecovery() {
+  const contents = `Console Lite 会议恢复凭据\n会议 ID：${meetingId.value}\n恢复密钥：${recoveryKey.value}\n`
+  const url = URL.createObjectURL(new Blob([contents], { type: 'text/plain;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'console-lite-recovery.txt'
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function dateTime(timestamp: number) {
+  return new Date(timestamp).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
+}
+
+onMounted(() => {
+  window.addEventListener('online', onOnline)
+  window.addEventListener('offline', onOffline)
+  if (meetingId.value) connect(meetingId.value)
+  clockInterval = window.setInterval(() => { clock.value = performance.now() }, 100)
+  deviceInterval = window.setInterval(() => {
+    if (activeSection.value === 'devices' && !adminBusy.value) void loadAccess()
+  }, 7000)
+})
+
+watch(activeSection, section => {
+  if (section === 'devices') void loadAccess()
+  if (section !== 'record') {
+    confirmDeleteMeeting.value = false
+    deleteConfirmInput.value = ''
+  }
+})
+
+watch(archivedAt, value => {
+  if (!value) return
+  invitation.value = null
+  batchInvitations.value = null
+  invites.value = []
+  confirmInviteRevoke.value = ''
+  accessLoad += 1
+  loadingAccess.value = false
+})
+
+watch(() => control.value?.rosterRevision, () => {
+  if (activeSection.value === 'devices' && !adminBusy.value) void loadAccess()
+})
+
+watch(() => control.value?.files, files => {
+  if (activeFileId.value && !files?.some(item => item.id === activeFileId.value)) {
+    activeFileId.value = ''
+  }
+})
+
+watch(() => control.value?.speakerLists, lists => {
+  if (activeSpeakerListId.value && !lists?.some(item => item.id === activeSpeakerListId.value)) {
+    activeSpeakerListId.value = ''
+  }
+})
+
+onUnmounted(() => {
+  stopStream()
+  window.removeEventListener('online', onOnline)
+  window.removeEventListener('offline', onOffline)
+  window.clearInterval(clockInterval)
+  window.clearInterval(deviceInterval)
+})
+</script>
+
+<template>
+  <VoterView v-if="voter" :state="voter" :connected="connected" :enabled="canCommand"
+    :pending="Boolean(pendingCommand)" :problem="problem" @vote="submitBallot" @retry="sendCommand()"
+    @cancel="pendingCommand = null; resetNotice()" @leave="returnHome" />
+  <main v-else-if="projector" class="projector">
+    <ProjectedContent :meeting-id="snapshot?.meetingId" :committee="snapshot?.title" :timer="published"
+      :speaker-list="publishedSpeakerList" :vote="publishedVote" :file="publishedFile" :now="serverNow" :attendance="snapshot?.attendance"
+      :status="connected ? undefined : revokedProjector ? '设备访问权限已撤销'
+        : snapshot ? '连接中断 · 显示上次确认画面' : '正在等待会议连接'">
+      <template v-if="revokedProjector" #status-action>
+        <button class="button button--quiet" @click="returnHome">返回首页</button>
+      </template>
+    </ProjectedContent>
+  </main>
+
+  <div v-else class="application">
+    <main v-if="control" class="workspace">
+      <div class="workspace-heading">
+        <h1>{{ control.title }}</h1>
+        <div class="topbar-tools">
+          <span>{{ roles[control.role] }}</span>
+          <span class="status" :data-online="connected" role="status">{{ connected ? '已同步' : '连接中断' }}</span>
+          <button v-if="isOwner" class="button button--quiet" :aria-pressed="activeSection === 'record'"
+            @click="activeSection = activeSection === 'record' ? 'home' : 'record'">会议记录</button>
+          <button class="button button--quiet" @click="returnHome">委员会入口</button>
+        </div>
+      </div>
+
+      <section v-if="isOwner && recoveryKey" class="recovery" aria-labelledby="recovery-title">
+        <div>
+          <h2 id="recovery-title">保存恢复密钥</h2>
+          <p>新设备可用委员会 ID 和此密钥恢复管理。关闭前请妥善保存。</p>
+        </div>
+        <div class="meeting-id">
+          <span>委员会 ID</span>
+          <code>{{ meetingId }}</code>
+          <button class="button button--quiet" @click="copy(meetingId, '委员会 ID')">复制</button>
+        </div>
+        <input class="secret" aria-label="恢复密钥" readonly :value="recoveryKey" @focus="($event.target as HTMLInputElement).select()">
+        <div class="actions">
+          <button class="button" @click="copy(recoveryKey, '恢复密钥')">复制密钥</button>
+          <button class="button" @click="downloadRecovery">下载恢复凭据</button>
+          <button class="button button--primary" @click="recoveryKey = ''">已保存</button>
+        </div>
+      </section>
+      <div class="notices" aria-live="polite">
+        <p v-if="!connected" class="notice notice--warning">连接中断，正在尝试重新同步。会议操作暂不可用。</p>
+        <p v-if="archivedAt" class="notice notice--readonly">已封存 · 当前会议为只读状态</p>
+        <p v-if="problem" class="notice notice--warning">{{ problem }}</p>
+        <p v-if="message" class="notice">{{ message }}</p>
+        <div v-if="pendingCommand" class="actions retry">
+          <button class="button" :disabled="!connected || commandBusy" @click="sendCommand()">重试指令</button>
+          <button class="button button--quiet" @click="pendingCommand = null; resetNotice()">关闭提示</button>
+        </div>
+      </div>
+
+      <div v-if="activeSection === 'home'" class="view-section home-view">
+        <section>
+          <h2><button class="summary-heading" @click="activeSection = 'speakers'; activeSpeakerListId = ''">活跃发言名单</button></h2>
+          <template v-if="activeSpeakerLists.length">
+            <button v-for="item in activeSpeakerLists" :key="item.id" class="legacy-row summary-row legacy-row--active"
+              @click="activeSpeakerListId = item.id; activeSection = 'speakers'">
+              <span>{{ item.name }}</span>
+              <span v-if="item.entries[item.currentIndex]" class="queue-member-state">{{ item.entries[item.currentIndex] }}</span>
+              <span class="home-speech-time">
+                {{ formatClock(speechState(item.speech, serverNow).currentMs) }}
+                <template v-if="item.speech.total.durationMs > 0">
+                  / {{ formatClock(speechState(item.speech, serverNow).totalMs ?? 0) }}
+                </template>
+              </span>
+            </button>
+          </template>
+          <p v-else class="hint">无活跃发言名单</p>
+        </section>
+        <section>
+          <h2><button class="summary-heading" @click="activeSection = 'timer'">活跃计时器</button></h2>
+          <button v-if="draftRunning" class="legacy-row summary-row legacy-row--active" @click="activeSection = 'timer'">
+            <TimerFace :timer="control.draft" :now="serverNow" />
+          </button>
+          <p v-else class="hint">无活跃计时器</p>
+        </section>
+        <section>
+          <h2><button class="summary-heading" @click="activeSection = 'votes'; activeVoteId = ''">活跃投票</button></h2>
+          <template v-if="openVotes.length">
+            <button v-for="vote in openVotes" :key="vote.id" class="legacy-row summary-row legacy-row--active"
+              @click="activeVoteId = vote.id; activeSection = 'votes'">
+              <span>{{ vote.title }}</span>
+              <VoteTally v-if="vote.active" :result="vote.active" />
+            </button>
+          </template>
+          <p v-else class="hint">无活跃投票</p>
+        </section>
+      </div>
+
+      <section v-else-if="activeSection === 'timer'" class="view-section" aria-labelledby="timer-title">
+        <h2 id="timer-title">计时器</h2>
+        <div class="legacy-row timer-row" :class="{ 'legacy-row--active': draftRunning, 'draft-face--offline': !connected }">
+          <TimerFace :timer="control.draft" :now="serverNow" />
+          <div class="actions timer-actions" aria-label="计时操作">
+            <button v-if="draftCanResume" class="button" :disabled="!canCommand" @click="sendCommand({ type: 'timer.start' })">
+              <span class="material-icons" aria-hidden="true">play_arrow</span> 继续
+            </button>
+            <button v-else class="button" :disabled="!canCommand || draftRunning" @click="sendCommand({ type: 'timer.start' })">
+              <span class="material-icons" aria-hidden="true">play_arrow</span> {{ draftFinished ? '重新开始' : '开始' }}
+            </button>
+            <button class="button" :disabled="!canCommand || !draftRunning" @click="sendCommand({ type: 'timer.pause' })">
+              <span class="material-icons" aria-hidden="true">pause</span> 暂停
+            </button>
+            <button class="button" :disabled="!canCommand" @click="sendCommand({ type: 'timer.reset' })">
+              <span class="material-icons" aria-hidden="true">replay</span> 重置
+            </button>
+            <button class="button button--primary" :disabled="!canCommand" @click="sendCommand({ type: 'projection.publish' })">
+              <span class="material-icons" aria-hidden="true">cast</span> 发布计时器
+            </button>
+          </div>
+        </div>
+        <p v-if="!connected" class="hint">上次确认状态，剩余时间为估算值。</p>
+        <form class="timer-form" @submit.prevent="configureTimer">
+          <label class="timer-form-label">显示名<input v-model="timerLabel" maxlength="120" required :disabled="!canCommand"></label>
+          <label>分钟<input v-model.number="minutes" type="number" min="0" max="1440" step="1" required :disabled="!canCommand"></label>
+          <label>秒<input v-model.number="seconds" type="number" min="0" max="59" step="1" required :disabled="!canCommand"></label>
+          <button class="button" type="submit" :disabled="!canCommand">
+            应用设置 <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
+          </button>
+        </form>
+        <p class="hint">发布后，已选计时器的开始、暂停和重置即时同步。修改显示名或时长后，重新发布即可更新投影。</p>
+      </section>
+
+      <SeatsView v-else-if="activeSection === 'seats'" :key="control.grantId" :enabled="canCommand"
+        :seats="control.seats" :roster-revision="control.rosterRevision" :submit="sendCommand" />
+      <SpeakersView v-else-if="activeSection === 'speakers'" v-model:active-id="activeSpeakerListId"
+        :enabled="canCommand" :seats="control.seats ?? []" :lists="control.speakerLists"
+        :published-list-id="publishedSpeakerList?.id" :published-list="publishedSpeakerList" :now="serverNow" :submit="sendCommand" />
+      <FilesView v-else-if="activeSection === 'files'" v-model:active-id="activeFileId"
+        :meeting-id="control.meetingId" :files="control.files" :published-file="publishedFile"
+        :enabled="canCommand" :connected="connected" :submit="sendCommand" :on-uploaded="applySnapshot" />
+      <VotesView v-else-if="activeSection === 'votes'" v-model:active-id="activeVoteId" :meeting-id="control.meetingId"
+        :votes="control.votes" :published="publishedVote" :enabled="canCommand" :connected="connected" :submit="sendCommand" />
+
+      <section v-else-if="activeSection === 'record' && isOwner" class="view-section meeting-record" aria-labelledby="record-title">
+        <div class="section-heading record-heading">
+          <div>
+            <h2 id="record-title">会议记录</h2>
+            <p class="hint">{{ archivedAt ? '封存于 ' + dateTime(archivedAt) : '会议开放中' }}</p>
+          </div>
+          <button class="button record-action" :disabled="!canSend || (!archivedAt && !!openVotes.length)" @click="changeLifecycle">
+            {{ archivedAt ? '重新开放' : '封存会议' }}
+          </button>
+        </div>
+        <p v-if="openVotes.length" class="hint">请先结束进行中的表决，再封存会议。</p>
+        <ul class="legacy-list record-exports" aria-label="可导出的会议记录">
+          <li class="legacy-row">
+            <div><strong>完整记录</strong><p class="hint">出席、发言名单和已结束的表决</p></div>
+            <RecordDownload v-if="connected" :path="`${meetingPath(control.meetingId)}/record/meeting.html`" label="下载 HTML" />
+          </li>
+          <li class="legacy-row">
+            <div><strong>逐席表决</strong><p class="hint">{{ closedRounds ? closedRounds + ' 轮已结束' : '暂无已结束的表决' }}</p></div>
+            <RecordDownload v-if="connected && closedRounds" :path="`${meetingPath(control.meetingId)}/record/ballots.csv`" label="下载 CSV" />
+          </li>
+          <li class="legacy-row">
+            <div><strong>整场备份</strong><p class="hint">不含密钥的完整 JSON 状态快照</p></div>
+            <RecordDownload v-if="connected" :path="`${meetingPath(control.meetingId)}/record/backup.json`" label="下载 JSON" />
+          </li>
+          <li class="legacy-row">
+            <div><strong>永久删除会议</strong><p class="hint">清除本场会议的全部数据、授权与资料，无法恢复</p></div>
+            <button class="button button--danger" type="button" :disabled="!canAdmin || confirmDeleteMeeting"
+              @click="confirmDeleteMeeting = true; deleteConfirmInput = ''">永久删除会议</button>
+          </li>
+        </ul>
+        <form v-if="confirmDeleteMeeting" class="roster-form" aria-label="确认永久删除会议" @submit.prevent="deleteCurrentMeeting">
+          <label>请输入委员会名称「{{ control.title }}」以确认永久删除
+            <input v-model="deleteConfirmInput" :placeholder="control.title" autocomplete="off" :disabled="!canAdmin">
+          </label>
+          <div class="actions">
+            <button class="button button--danger" type="submit"
+              :disabled="!canAdmin || deleteConfirmInput.trim() !== control.title">确认永久删除</button>
+            <button class="button button--quiet" type="button" :disabled="adminBusy"
+              @click="confirmDeleteMeeting = false; deleteConfirmInput = ''">取消</button>
+          </div>
+        </form>
+      </section>
+
+      <section v-else-if="activeSection === 'projection'" class="view-section" aria-labelledby="projection-title">
+        <div class="section-heading">
+          <h2 id="projection-title">现场投影</h2>
+          <button class="button" :disabled="!canCommand || (!published && !publishedSpeakerList && !publishedVote && !publishedFile)" @click="sendCommand({ type: 'projection.clear' })">
+            <span class="material-icons" aria-hidden="true">layers_clear</span> 清空投影
+          </button>
+        </div>
+        <div class="projection-preview" aria-label="现场投影预览">
+          <ProjectedContent :meeting-id="control.meetingId" :committee="control.title" :timer="published"
+            :speaker-list="publishedSpeakerList" :vote="publishedVote" :file="publishedFile"
+            :now="serverNow" :attendance="snapshot?.attendance" />
+        </div>
+      </section>
+
+      <section v-else-if="activeSection === 'devices' && isOwner" class="view-section devices" aria-labelledby="devices-title">
+        <div class="section-heading access-toolbar">
+          <h2 id="devices-title">设备与权限</h2>
+          <div class="actions">
+            <button class="button" :disabled="!canInvite" @click="createInvite({ role: 'editor' })">创建编辑邀请</button>
+            <button class="button" :disabled="!canInvite" @click="createInvite({ role: 'projector' })">创建投影邀请</button>
+          </div>
+        </div>
+        <form v-if="control.seats.length" class="seat-invite-form"
+          @submit.prevent="createInvite({ role: 'voter', seatId: inviteSeat })">
+          <label for="invite-seat">席位终端</label>
+          <select id="invite-seat" v-model="inviteSeat" :disabled="!canInvite">
+            <option value="" disabled>选择席位</option>
+            <option v-for="seat in control.seats" :key="seat.id" :value="seat.id">{{ seat.name }}</option>
+          </select>
+          <button class="button" type="submit" :disabled="!canInvite || !control.seats.some(seat => seat.id === inviteSeat)">创建席位邀请</button>
+          <button class="button" type="button" :disabled="!canInvite || !control.seats.some(seat => seat.status === 'present')"
+            @click="createBatchInvites({ scope: 'present', skipJoined: true })">批量生成出席席位邀请</button>
+          <button class="button button--quiet" type="button" :disabled="!canInvite"
+            @click="createBatchInvites({ scope: 'all', skipJoined: true })">批量生成全部未入场邀请</button>
+        </form>
+        <div v-if="batchInvitations && batchInvitations.invitations.length" class="batch-invitations" aria-label="批量席位邀请清单">
+          <div class="section-heading">
+            <p class="hint">已生成 {{ batchInvitations.invitations.length }} 条逐席独立邀请<template v-if="batchInvitations.skippedJoined">（跳过 {{ batchInvitations.skippedJoined }} 个已入场席位）</template></p>
+            <div class="actions">
+              <button class="button button--primary" type="button" @click="copy(batchInviteText(batchInvitations), '邀请清单')">复制全部清单</button>
+              <button class="button" type="button" @click="downloadBatchInvites(batchInvitations)">下载清单</button>
+              <button class="button button--quiet" type="button" @click="batchInvitations = null">关闭</button>
+            </div>
+          </div>
+          <ul class="legacy-list batch-invite-list">
+            <li v-for="item in batchInvitations.invitations" :key="item.id" class="legacy-row batch-invite-row">
+              <strong>{{ item.role === 'voter' ? item.seat : roles[item.role] }}</strong>
+              <input class="secret" readonly :aria-label="`${item.role === 'voter' ? item.seat : roles[item.role]} 邀请链接`"
+                :value="formatInviteUrl(item.token)" @focus="($event.target as HTMLInputElement).select()">
+              <button class="button button--quiet" type="button"
+                @click="copy(formatInviteUrl(item.token), (item.role === 'voter' ? item.seat : roles[item.role]) + '邀请链接')">复制</button>
+            </li>
+          </ul>
+        </div>
+        <div v-if="invitation" class="invitation">
+          <div class="invite-link">
+            <label for="invite-url">{{ roles[invitation.role] }}邀请链接</label>
+            <input id="invite-url" class="secret" readonly :value="invitationUrl" @focus="($event.target as HTMLInputElement).select()">
+          </div>
+          <div class="actions">
+            <button class="button button--primary" @click="copy(invitationUrl, '邀请链接')">复制链接</button>
+            <button v-if="venueClient && invitation.role === 'projector'" class="button" @click="openVenueProjector">打开会场投影</button>
+            <button class="button button--quiet" @click="invitation = null">关闭</button>
+          </div>
+          <p v-if="invitation.role === 'voter'" class="hint">授权席位：{{ invitation.seat }}</p>
+          <p class="hint">仅限一次加入，有效期至 {{ dateTime(invitation.expiresAt) }}</p>
+        </div>
+        <div class="access-lists">
+          <section aria-labelledby="pending-invites-heading">
+            <h3 id="pending-invites-heading" class="access-heading">未使用邀请</h3>
+            <ul v-if="invites.length" class="legacy-list invite-list" aria-label="未使用邀请">
+              <li v-for="item in invites" :key="item.id" class="legacy-row device-row">
+                <div>
+                  <strong>{{ item.role === 'voter' ? item.seat : roles[item.role] + '邀请' }}</strong>
+                  <small>有效期至 {{ dateTime(item.expiresAt) }}</small>
+                </div>
+                <div class="actions device-actions">
+                  <template v-if="confirmInviteRevoke === item.id">
+                    <button class="button button--danger" :disabled="!canAdmin" @click="updateInvite('revoke', item)">确认撤销邀请</button>
+                    <button class="button button--quiet" @click="confirmInviteRevoke = ''">取消</button>
+                  </template>
+                  <template v-else>
+                    <button class="button button--quiet" :title="'生成新链接并撤销旧链接'" :disabled="!canAdmin" @click="updateInvite('reissue', item)">换发链接</button>
+                    <button class="button button--quiet" :disabled="!canAdmin" @click="confirmInviteRevoke = item.id">撤销邀请</button>
+                  </template>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="hint">{{ loadingAccess ? '正在更新邀请…' : '没有未使用的邀请。' }}</p>
+          </section>
+          <section aria-labelledby="joined-devices-heading">
+            <h3 id="joined-devices-heading" class="access-heading">已加入设备</h3>
+            <ul v-if="devices.length" class="legacy-list device-list" aria-label="已加入设备">
+              <li v-for="device in devices" :key="device.id" class="legacy-row device-row" :class="{ 'legacy-row--active': device.current }">
+                <div>
+                  <strong>{{ device.current ? '当前设备' : device.seat || `设备 ${device.id.slice(-8)}` }}</strong>
+                  <small>{{ roles[device.role] }} · {{ dateTime(device.createdAt) }}</small>
+                </div>
+                <div class="actions device-actions">
+                  <template v-if="!device.current && confirmRevoke === device.id">
+                    <button class="button button--danger" :disabled="!canAdmin" @click="revokeDevice(device)">确认撤销</button>
+                    <button class="button button--quiet" @click="confirmRevoke = ''">取消</button>
+                  </template>
+                  <button v-else-if="!device.current" class="button button--quiet" :disabled="!canAdmin" @click="confirmRevoke = device.id">撤销访问</button>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="hint">{{ loadingAccess ? '正在读取设备列表…' : '等待设备列表同步。' }}</p>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <footer v-if="control" class="action-bar">
+      <div class="action-bar-inner">
+        <AttendanceStrip :attendance="control.attendance" />
+        <nav class="view-nav" aria-label="主席台">
+          <button v-for="section in visibleSections" :key="section.id" class="button nav-button" :aria-pressed="activeSection === section.id"
+            @click="activeSection = section.id">
+            <span class="material-icons" aria-hidden="true">{{ section.icon }}</span> {{ section.label }}
+          </button>
+        </nav>
+      </div>
+    </footer>
+
+    <main v-else class="entry">
+      <div class="brand">Console Lite</div>
+      <section class="entry-panel">
+        <template v-if="meetingId">
+          <h1>正在连接会议</h1>
+          <p>正在检查此设备的会议权限。</p>
+          <button class="button button--quiet" @click="returnHome">返回首页</button>
+        </template>
+        <template v-else-if="inviteToken">
+          <h1>接受邀请</h1>
+          <p>确认后，将在此设备使用邀请授予的会议权限。</p>
+          <p v-if="problem" class="notice notice--warning" role="alert">{{ problem }}</p>
+          <div class="actions">
+            <button class="button button--primary" :disabled="accessBusy" @click="openMeeting('join')">{{ accessBusy ? '正在加入…' : '确认加入' }}</button>
+            <button class="button" :disabled="accessBusy" @click="returnHome">取消</button>
+          </div>
+        </template>
+        <template v-else>
+          <h1>委员会</h1>
+          <div class="mode-switch" role="group" aria-label="委员会入口">
+            <button class="button" :aria-pressed="mode === 'create'" :disabled="accessBusy" @click="mode = 'create'; resetNotice()">
+              <span class="material-icons" aria-hidden="true">add</span> 创建委员会
+            </button>
+            <button class="button" :aria-pressed="mode === 'recover'" :disabled="accessBusy" @click="mode = 'recover'; resetNotice()">
+              <span class="material-icons" aria-hidden="true">vpn_key</span> 恢复管理
+            </button>
+          </div>
+          <p v-if="mode === 'recover' && matchingRecovery && !accessBusy" class="notice notice--warning" role="alert">
+            未收到恢复确认。请保留此窗口，连接恢复后在五分钟内重试。
+          </p>
+          <p v-else-if="problem" class="notice notice--warning" role="alert">{{ problem }}</p>
+          <p v-else-if="message" class="notice" role="status">{{ message }}</p>
+          <form v-if="mode === 'create'" class="entry-form" @submit.prevent="openMeeting('create')">
+            <label>委员会名<input v-model="title" required maxlength="120" :disabled="accessBusy"></label>
+            <button class="button button--primary" :disabled="accessBusy || !title.trim()">
+              {{ accessBusy ? '正在创建…' : '创建委员会' }} <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
+            </button>
+          </form>
+          <form v-else class="entry-form" @submit.prevent="openMeeting('recover')">
+            <label>委员会 ID<input v-model="recoveryId" required maxlength="100" autocomplete="off" spellcheck="false" :disabled="accessBusy"></label>
+            <label>恢复密钥<input v-model="recoveryInput" type="password" required autocomplete="off" :disabled="accessBusy"></label>
+            <p class="hint recovery-impact">恢复会更换密钥，并撤销现有设备和未使用的邀请。请准备重新邀请会场投影和协作设备。</p>
+            <button class="button button--primary" :disabled="accessBusy || !recoveryId.trim() || !recoveryInput.trim()">
+              {{ accessBusy ? '正在恢复…' : matchingRecovery ? '重试恢复' : '恢复管理' }}
+            </button>
+          </form>
+        </template>
+      </section>
+    </main>
+  </div>
+</template>

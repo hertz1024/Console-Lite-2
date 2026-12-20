@@ -1,0 +1,3 @@
+:root {
+  --console-ui-font: clamp(14px, min(calc(12px + 0.5vw), calc(11.5px + 0.75vh)), 24px);
+}
