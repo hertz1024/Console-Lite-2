@@ -8,7 +8,7 @@
   },
   "scripts": {
     "check": "cf workers types && tsc --noEmit",
-    "dev": "cf dev",
+    "dev": "cf dev --mode local",
     "build": "cf build",
     "deploy": "cf deploy",
     "test": "node test/cloudflare.e2e.mjs"

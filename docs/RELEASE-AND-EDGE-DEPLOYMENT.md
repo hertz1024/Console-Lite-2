@@ -2,7 +2,7 @@
 
 本文档记录 Console Lite 下一阶段生产交付、低成本边缘云端架构与自动化发版的已确认设计方案。
 
-> **当前状态**：阶段一（双端自动化发版、`v2.0.0-rc.1`、NSIS/DMG 封装与默认云端地址注入）与阶段二（Cloudflare 边缘后端、双协议协商与浏览器端旧版 `.tar` 导入）代码均已完成独立审查并合入 `master`，Cloudflare 工程已迁移至 `cf` CLI（`cloudflare.config.ts`）。当前仍待完成：Cloudflare 线上部署（创建生产 R2 桶、绑定域名与 `cf deploy`）、远端 CI 三平台实跑验收、`v2.0.0-rc.2` 升版，以及阶段三公网实机压测与 `v2.0.0` 正式发布。
+> **当前状态**：阶段一（双端自动化发版、`v2.0.0-rc.1`、NSIS/DMG 封装与默认云端地址注入）与阶段二（Cloudflare 边缘后端、双协议协商与浏览器端旧版 `.tar` 导入）代码均已完成独立审查并合入 `master`；Cloudflare 工程已迁移至 `cf` CLI（`cloudflare.config.ts`）并已正式部署上线至 **`https://console.hertzmun.xyz`**（`console-lite-files` `APAC` R2 桶、SQLite Durable Objects、Logs/Traces/Issues 可观测性与边缘公开 `POST` WAF 限流规则已落地；GitHub 变量 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN` 已配置）。当前仍待完成：远端 CI 三平台实跑验收、`v2.0.0-rc.2` 升版，以及阶段三公网实机压测与 `v2.0.0` 正式发布。
 
 ## 核心决策总览
 
@@ -24,7 +24,7 @@
 
 - **入口 Worker**：承载构建后的云端前端静态资源（Workers Static Assets）及 `/api/*` 路由，负责安全响应头（CSP、同源校验、基础边缘限流）和路由分发。
 - **会议状态分片（1 会议 = 1 Durable Object）**：每个 `meetingId` 映射到独立的 Durable Object（启用 SQLite 存储后端），单实例内部串行执行该会议的全部命令事务、电子表决写票、席位权限校验与快照生成，消除跨会场锁竞争与单库连接池瓶颈。
-- **附件对象存储（Cloudflare R2）**：会议 PDF、图片与 Markdown 原文按 `meetings/<meetingId>/files/<fileId>` 存入私有 R2 Bucket。下载请求经 Worker 鉴权（校验 `HttpOnly` + `SameSite=Strict` Cookie）后流式返回，既不暴露公开外链，又享受 R2 零出站流量费。
+- **附件对象存储（Cloudflare R2）**：会议 PDF、图片与 Markdown 原文按不可变随机键 `meetings/<meetingId>/files/<fileId>-v<version>-<blobId>` 存入私有 R2 Bucket（防并发原地替换覆写或误删），由 DO 私有表 `file_blobs` 维护映射。下载请求经 Worker 鉴权（校验 `HttpOnly` + `SameSite=Strict` + `Secure` Cookie）后流式返回，既不暴露公开外链，又享受 R2 零出站流量费。
 
 ### 1.2 双后端共享与目录边界
 

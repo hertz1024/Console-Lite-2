@@ -12,7 +12,7 @@
 
 ## 前置条件
 
-1. 已注册 Cloudflare 账号并开启 Workers Paid 计划（启用 SQLite Durable Objects 与 R2）。
+1. 已注册 Cloudflare 账号并开启 R2（存储与零出站流量费）。Workers **Free Plan** 即可运行 SQLite Durable Objects（单实例上限 1 GB），如预计大型大赛高并发周末超出每日免费额度，可按需开启 Workers Paid 计划。
 2. 本机已安装 Node.js 24+。
 
 ## 本地开发与端到端测试
@@ -28,14 +28,16 @@ cd cloudflare
 npm ci
 npm run check
 
-# 3. 本地启动（cf dev 读取 cloudflare.config.ts，本地模拟 Workers + SQLite Durable Objects + R2 + Static Assets）
+# 3. 本地启动（cf dev --mode local 省略生产 domains/WEB_ORIGIN，本地模拟 Workers + SQLite Durable Objects + R2 + Static Assets）
 npm run dev
 
 # 4. 运行全链路端到端集成测试（含 WebSocket 广播、R2 上传/替换/下载、浏览器旧版 .tar 导入与 DO Alarm 自动回收）
 npm test
 ```
 
-## 生产部署步骤
+## 生产部署现状与步骤
+
+官方生产实例已部署于 **`https://console.hertzmun.xyz`**（Worker `console-lite-cloud`，R2 桶 `console-lite-files` / `APAC`，`WEB_ORIGIN=https://console.hertzmun.xyz`，已启用 `observability` 的 Logs、5% Traces 与 Issues，并已在 `hertzmun.xyz` 配置公开 `POST` 边缘 WAF 限流规则）。本地开发请使用 `npm run dev`（显式 `--mode local`，避免锁死生产 `WEB_ORIGIN`）。如需自行另建实例，步骤如下：
 
 1. **创建私有 R2 存储桶**（只需执行一次）：
 
@@ -60,7 +62,9 @@ npm test
    npm run deploy
    ```
 
-4. **建议配置 Cloudflare WAF 边缘限流规则**（零代码防恶意建会/刷爆配额）：
-   - 对 `POST /api/meetings` 与 `POST /api/meetings/import-structured`：按 IP 限制每 10 分钟最多 20 次；
-   - 对 `POST /api/meetings/*/recover`：按 IP 限制每 10 分钟最多 15 次；
-   - 对 `POST /api/invites/redeem`：按 IP 限制每 10 分钟最多 60 次（如大型会场统一出口 NAT，可适当放宽兑换限流）。
+4. **Cloudflare WAF 边缘限流规则**（零代码防恶意建会/刷爆配额）：
+   - **Free Plan**（当前官方域名 `hertzmun.xyz` 已启用）：`http_ratelimit` 额度为 1 条（10 秒窗口、Block 10 秒），已合并保护 `console.hertzmun.xyz` 上的公开 `POST` 入口（`/api/meetings`、`/api/meetings/import-structured`、`/api/invites/redeem`、`*/recover`），阈值 30 次/10 秒。
+   - **Pro 及以上计划**（可按接口拆分更细粒度阈值）：
+     - 对 `POST /api/meetings` 与 `POST /api/meetings/import-structured`：按 IP 限制每 10 分钟最多 20 次；
+     - 对 `POST /api/meetings/*/recover`：按 IP 限制每 10 分钟最多 15 次；
+     - 对 `POST /api/invites/redeem`：按 IP 限制每 10 分钟最多 60 次（如大型会场统一出口 NAT，可适当放宽兑换限流）。

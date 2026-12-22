@@ -4,7 +4,7 @@
 
 **云端保存权威会议状态。Console Lite Cloud 是独立的桌面客户端，主持、协作、代表席位和会场投影均使用会议级授权。**
 
-2026-12-20 更新：Console Lite Cloud `0.3.0` 已在 `0.2.0` 基础上按遗留基线补齐多独立计时器与搜索过滤、席位拼音排序、发言名单拼音 Trie 自动补全／拖拽重排／行内改名、投票票态分组视图、Markdown (`.md`) 安全放映与滚屏同步、文件同类型原地覆盖替换与原文件下载，以及旧版 LevelDB／tar 数据包在线检视与导入建会。云服务商、域名、费用与数据保留期限仍待实际公网部署前确定。
+2026-12-22 更新：Console Lite Cloud 已在多独立计时器、席位拼音排序、发言名单拼音 Trie 自动补全／拖拽重排／行内改名、投票票态分组视图、Markdown (`.md`) 安全放映与滚屏同步、文件同类型原地覆盖替换与原文件下载、旧版 LevelDB／`.tar` 数据包导入建会的基础上，完成 **Cloudflare 边缘无服务器主部署上线**（`https://console.hertzmun.xyz`，Workers + SQLite Durable Objects + WebSocket Hibernation + `APAC` 私有 R2 `console-lite-files`，默认未封存连续 30 天无操作或封存满 14 天由 DO Alarm 自动清理，GitHub 变量 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN` 已配置）。同时完整保留 `modern/server/`（Node.js 24 + Express 5 + PostgreSQL 16 + SSE）供高校或组委会私有化部署；双后端共享领域规则与前端，前端按 `/api/health` 自动协商 WebSocket / SSE 与旧版 `.tar` 导入模式。
 
 ## 1. 用户流程
 
@@ -115,7 +115,7 @@ PostgreSQL 行锁可用于协调同一会议的并发修改，见 [官方文档]
 
 上传先暂存、检查大小与类型、校验内容后再发布引用；Markdown/PDF 等预览沿用现代化文档中的隔离与净化要求。清理孤立上传不得删除仍被正式会议引用的对象。
 
-会议具有活动、封存、删除状态，后台备份与用户可导出包分开管理。数据保留期限、长期不活动清理、配额数值和备份保留须在公开上线前确定并对创建者展示；本次架构选择不等于授权立即执行任何历史数据清理。
+会议具有活动、封存、删除状态，后台备份与用户可导出包分开管理。官方 Cloudflare 主部署已明示并启用数据自动回收（未封存连续 30 天无操作、已封存满 14 天连同 R2 附件彻底销毁），沿用单文件 20 MB、Markdown 2 MB、单会议 100 MB、40 份上限；高校/组委会自建 PostgreSQL 私有化实例可自行设定清理周期（`npm run db:cleanup`）、限额与备份策略。
 
 ## 8. 第一开发闭环与验收
 
@@ -134,4 +134,4 @@ PostgreSQL 行锁可用于协调同一会议的并发修改，见 [官方文档]
 | 断网与计时 | 区分已确认、待确认、离线估算，重连后与服务端一致 |
 | 旧数据 | 副本导入保持业务含义、顺序和附件完整性，源数据不受失败影响 |
 
-现代新版位于 `modern/`，2019 原始旧版已归档至 `legacy` 分支。本文也记录了后续能力，交付以 [新版使用说明](../modern/README.md) 列出的实际范围为准；上线位置、配额与保留政策在公开部署前确定。
+现代新版位于 `modern/`，2019 原始旧版已归档至 `legacy` 分支。本文部分章节（第 4–5 节）记录的是 Node.js + PostgreSQL + SSE 私有化部署链路；Cloudflare 边缘主部署（`https://console.hertzmun.xyz`）使用 Workers + SQLite Durable Objects + WebSocket Hibernation + R2（详见 [Cloudflare 部署说明](../modern/cloudflare/README.md)）。实际交付范围与命令以 [新版使用说明](../modern/README.md) 为准。

@@ -29,7 +29,7 @@ npm run start:desktop
 
 运行 `npm run build:local` 生成 `dist/local/Console-Lite-Local.html`。用 Chrome 或 Edge 打开。底栏、名单和投影与桌面版共用同一界面。用右上角「会议文件」导入导出 JSON，PDF、Markdown (`.md`) 和图片单独保留。
 
-本地运行使用 Electron `45.3.3` 和 PDF.js `6.5.438`。两种本地形态均可离线使用。桌面版与 CLI（`npm run import:legacy`）支持只读导入原版 Electron 的 LevelDB／tar 数据包。上屏资料支持 PDF、Markdown (`.md`) 和图片。
+本地运行使用 Electron `45.8.2` 和 PDF.js `6.5.438`。两种本地形态均可离线使用。桌面版与 CLI（`npm run import:legacy`）支持只读导入原版 Electron 的 LevelDB／tar 数据包。上屏资料支持 PDF、Markdown (`.md`) 和图片。
 
 ## 独立云端客户端与双云端后端
 

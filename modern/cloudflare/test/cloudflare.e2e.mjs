@@ -75,6 +75,7 @@ async function startCfDev({ vars = {} } = {}) {
   const args = [
     cfBin,
     'dev',
+    '--mode', 'local',
     '--',
     '--ip', '127.0.0.1',
     '--port', String(port),

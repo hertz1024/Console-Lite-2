@@ -3,7 +3,7 @@
 面向模拟联合国会议的现代化主席台与会场投影系统，延续原版 Console Lite 的极简白底设计语言、主席台工作流与会场视觉节奏。
 
 > **分支说明**
-> - `master`：当前维护的**现代新版**（Node.js 24+、Electron 45、Vue 3、TypeScript、Vite 8、PostgreSQL 16）。
+> - `master`：当前维护的**现代新版**（Node.js 24+、Electron 45、Vue 3、TypeScript、Vite 8；Cloudflare Workers + SQLite Durable Objects + R2 边缘主部署与 Node.js + PostgreSQL 16 私有化双后端）。
 > - `legacy`：2019 年原始 Electron 3 + Vue 2 旧版源码归档（提交 `13ef0b1`），仅供历史参考与迁移对照。
 
 ## 版本形态
@@ -39,7 +39,9 @@ npm run build
 - `modern/`：现代新版全部源码（`common/`、`server/`、`cloudflare/`、`web/`、`local/`、`desktop/`、`cloud-desktop/`）
 - `fonts/`、`images/`：共享字体与桌面应用图标资产（含 Apache 2.0 与 SIL OFL 1.1 许可证）
 - `docs/`：现代化梳理、架构决策、产品延续基线与版本设计文档
-- `.github/workflows/modern.yml`：跨平台（Ubuntu / Windows / macOS）自动化测试与双端打包工作流
+- `.github/workflows/modern.yml`：跨平台（Ubuntu / Windows / macOS）自动化测试、双后端验证与打包工作流
+- `.github/workflows/release.yml`：Tag 触发的跨平台安装包 / 便携包 / 校验和自动化发布流水线
+- `.github/dependabot.yml`、`.semgrep/console-lite.yml`、`.gitleaks.toml`：依赖更新与静态安全/密钥扫描配置
 
 ## 文档索引
 
