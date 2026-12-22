@@ -108,7 +108,7 @@ async function startCfDev({ vars = {} } = {}) {
     };
   } catch (error) {
     await stopProcessTree(child);
-    throw new Error(`${error.message}\ncf dev logs:\n${logs}`);
+    throw new Error(`${error.message}\ncf dev logs:\n${logs}`, { cause: error });
   }
 }
 
