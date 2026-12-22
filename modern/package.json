@@ -49,24 +49,24 @@
     "markdown-it": "^15.1.1",
     "pg": "^8.23.1",
     "pinyin-pro": "^3.29.5",
-    "tsx": "^4.23.15",
-    "vue": "^3.5.45",
+    "tsx": "^4.23.16",
+    "vue": "^3.5.48",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^24.19.2",
     "@types/pg": "^8.23.1",
-    "@vitejs/plugin-vue": "^6.0.11",
+    "@vitejs/plugin-vue": "^6.1.2",
     "fast-check": "^5.0.1",
     "knip": "^6.57.0",
     "oxlint": "^1.99.0",
     "pdfjs-dist": "6.5.438",
     "pixelmatch": "^8.0.0",
-    "playwright": "^1.65.1",
+    "playwright": "^1.66.1",
     "pngjs": "^7.0.0",
     "typescript": "^5.9.3",
-    "vite": "^8.3.8",
-    "vue-tsc": "^3.3.14"
+    "vite": "^8.4.4",
+    "vue-tsc": "^3.4.3"
   }
 }
