@@ -184,7 +184,7 @@ jobs:
           cache-dependency-path: |
             modern/package-lock.json
             modern/desktop/package-lock.json
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/electron-cache
           key: electron-${{ matrix.target }}-${{ hashFiles('modern/desktop/package-lock.json') }}
