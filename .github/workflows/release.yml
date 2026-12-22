@@ -261,7 +261,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Clean rehearsal binaries before hardened release packaging
-        run: node -e "import('node:fs/promises').then((fs) => Promise.all([fs.rm('dist/desktop', { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }), fs.rm('dist/cloud-desktop', { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })]))"
+        run: |
+          node -e "import('node:fs/promises').then((fs) => Promise.all([fs.rm('dist/desktop', { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }), fs.rm('dist/cloud-desktop', { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })]))"
       - name: Package hardened local desktop release
         run: npm run package:desktop:installer
         env:
