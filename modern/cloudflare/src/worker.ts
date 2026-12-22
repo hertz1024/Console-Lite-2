@@ -332,6 +332,40 @@ async function callDoJson<T>(
   return { status: response.status, data };
 }
 
+async function proxyDoJson(
+  stub: DurableObjectStub,
+  path: string,
+  origin: string,
+  options: { method?: string; token?: string; body?: unknown; extraHeaders?: Record<string, string> } = {},
+): Promise<Response> {
+  const headers = new Headers();
+  if (options.token) headers.set('X-Console-Token', options.token);
+  let body: string | undefined;
+  if (options.body !== undefined) {
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    body = JSON.stringify(options.body);
+  }
+  const response = await stub.fetch(`https://meeting.internal${path}`, {
+    method: options.method ?? 'GET',
+    headers,
+    body,
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null) as { error?: { code?: string; message?: string } } | null;
+    throw new AppError(
+      response.status,
+      data?.error?.code ?? 'INTERNAL_ERROR',
+      data?.error?.message ?? '服务暂时无法处理请求。',
+    );
+  }
+  const outHeaders = new Headers({
+    'Content-Type': response.headers.get('Content-Type') ?? 'application/json; charset=utf-8',
+    ...options.extraHeaders,
+  });
+  applySecurityHeaders(outHeaders, origin, true);
+  return new Response(response.body, { status: response.status, headers: outHeaders });
+}
+
 function parseQueryObject(searchParams: URLSearchParams): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of searchParams.entries()) {
@@ -483,8 +517,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
 
   if (subPath === '') {
     if (method === 'GET') {
-      const { data } = await callDoJson(stub, '/internal/snapshot', { token: grantToken });
-      return apiJson(data, origin);
+      return await proxyDoJson(stub, '/internal/snapshot', origin, { token: grantToken });
     }
     if (method === 'DELETE') {
       await callDoJson(stub, '/internal/meeting', { method: 'DELETE', token: grantToken });
@@ -496,26 +529,22 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
 
   if (method === 'POST' && subPath === '/commands') {
     const command = commandBody.parse(await readJsonBody(request));
-    const { data } = await callDoJson(stub, '/internal/commands', { method: 'POST', token: grantToken, body: command });
-    return apiJson(data, origin);
+    return await proxyDoJson(stub, '/internal/commands', origin, { method: 'POST', token: grantToken, body: command });
   }
 
   if (subPath === '/invites') {
     if (method === 'GET') {
-      const { data } = await callDoJson(stub, '/internal/invites', { token: grantToken });
-      return apiJson(data, origin);
+      return await proxyDoJson(stub, '/internal/invites', origin, { token: grantToken });
     }
     if (method === 'POST') {
       const input = createInviteBody.parse(await readJsonBody(request));
-      const { data } = await callDoJson(stub, '/internal/invites', { method: 'POST', token: grantToken, body: input });
-      return apiJson(data, origin, 201);
+      return await proxyDoJson(stub, '/internal/invites', origin, { method: 'POST', token: grantToken, body: input });
     }
   }
 
   if (method === 'POST' && subPath === '/invites/batch') {
     const input = createBatchInvitesBody.parse(await readJsonBody(request));
-    const { data } = await callDoJson(stub, '/internal/invites/batch', { method: 'POST', token: grantToken, body: input });
-    return apiJson(data, origin, 201);
+    return await proxyDoJson(stub, '/internal/invites/batch', origin, { method: 'POST', token: grantToken, body: input });
   }
 
   const inviteOpMatch = subPath.match(/^\/invites\/([^/]+)(\/reissue)?$/);
@@ -523,8 +552,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
     const inviteId = id.parse(decodePathParam(inviteOpMatch[1]!));
     const isReissue = Boolean(inviteOpMatch[2]);
     if (isReissue && method === 'POST') {
-      const { data } = await callDoJson(stub, `/internal/invites/${inviteId}/reissue`, { method: 'POST', token: grantToken });
-      return apiJson(data, origin, 201);
+      return await proxyDoJson(stub, `/internal/invites/${inviteId}/reissue`, origin, { method: 'POST', token: grantToken });
     }
     if (!isReissue && method === 'DELETE') {
       await callDoJson(stub, `/internal/invites/${inviteId}`, { method: 'DELETE', token: grantToken });
@@ -535,8 +563,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
   }
 
   if (method === 'GET' && subPath === '/devices') {
-    const { data } = await callDoJson(stub, '/internal/devices', { token: grantToken });
-    return apiJson(data, origin);
+    return await proxyDoJson(stub, '/internal/devices', origin, { token: grantToken });
   }
 
   const deviceDeleteMatch = subPath.match(/^\/devices\/([^/]+)$/);
@@ -567,8 +594,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
       applySecurityHeaders(headers, origin, true);
       return new Response(res.body, { status: 200, headers });
     }
-    const { data } = await callDoJson(stub, `/internal/votes/${voteId}/rounds/${round}`, { token: grantToken });
-    return apiJson(data, origin);
+    return await proxyDoJson(stub, `/internal/votes/${voteId}/rounds/${round}`, origin, { token: grantToken });
   }
 
   if (method === 'GET' && subPath === '/record/ballots.csv') {
@@ -604,9 +630,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
   }
 
   if (method === 'GET' && subPath === '/record/backup.json') {
-    const { data } = await callDoJson(stub, '/internal/record/backup.json', { token: grantToken });
-    return apiJson(data, origin, 200, {
-      'Content-Disposition': buildContentDisposition(`console-lite-${meetingId.slice(0, 8)}-backup.json`),
+    return await proxyDoJson(stub, '/internal/record/backup.json', origin, {
+      token: grantToken,
+      extraHeaders: {
+        'Content-Disposition': buildContentDisposition(`console-lite-${meetingId.slice(0, 8)}-backup.json`),
+      },
     });
   }
 
@@ -627,7 +655,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
 
     await env.FILES.put(prepared.r2Key, bytes, { httpMetadata: { contentType: mimeType } });
     try {
-      const { data: committed } = await callDoJson(stub, '/internal/files/commit-upload', {
+      return await proxyDoJson(stub, '/internal/files/commit-upload', origin, {
         method: 'POST',
         token: grantToken,
         body: {
@@ -640,7 +668,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
           pageCount: kind === 'pdf' ? (query.pageCount ?? 1) : 1,
         },
       });
-      return apiJson(committed, origin, 201);
     } catch (error) {
       await env.FILES.delete(prepared.r2Key).catch(() => {});
       throw error;
@@ -668,9 +695,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
 
     await env.FILES.put(prepared.r2Key, bytes, { httpMetadata: { contentType: mimeType } });
     try {
-      const { data: committed } = await callDoJson<{ file: unknown; snapshot: unknown }>(
+      return await proxyDoJson(
         stub,
         `/internal/files/${fileId}/commit-replace`,
+        origin,
         {
           method: 'POST',
           token: grantToken,
@@ -684,7 +712,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
           },
         },
       );
-      return apiJson({ file: committed.file, snapshot: committed.snapshot }, origin);
     } catch (error) {
       // 仅删除本次请求独享的随机键，绝不误删已提交版本
       await env.FILES.delete(prepared.r2Key).catch(() => {});
@@ -736,6 +763,9 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
 
     const headers = buildFileHeaders(meta);
     headers.set('Content-Type', meta.mimeType);
+    if (typeof object.size === 'number' && Number.isFinite(object.size) && object.size >= 0) {
+      headers.set('Content-Length', String(object.size));
+    }
     if (download) {
       headers.set('Content-Disposition', buildContentDisposition(meta.name));
     }
@@ -783,6 +813,7 @@ export default {
     }
     const assetResponse = await env.ASSETS.fetch(assetRequest);
     const headers = new Headers(assetResponse.headers);
+    // /assets/* 与 /pdfjs/* 不在 runWorkerFirst 内，由 ASSETS 结合 web/public/_headers 直接下发缓存头
     applySecurityHeaders(headers, origin, false);
     return new Response(assetResponse.body, {
       status: assetResponse.status,

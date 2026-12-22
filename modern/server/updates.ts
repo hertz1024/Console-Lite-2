@@ -4,9 +4,16 @@ import type { Snapshot } from './model.js';
 
 type Subscriber = {
   token: string;
-  receive(snapshot: Snapshot | null): void;
+  receive(snapshot: Snapshot | null, getFrame?: () => string): void;
   disconnect(): void;
 };
+
+/**
+ * 序列化 SSE 快照帧，供广播缓存与单连接首帧复用。
+ */
+export function formatSnapshotFrame(snapshot: Snapshot): string {
+  return `id: ${snapshot.revision}\nevent: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`;
+}
 
 type MeetingSubscriptions = {
   subscribers: Set<Subscriber>;
@@ -156,10 +163,41 @@ export class MeetingUpdates {
     meeting.pending = false;
     meeting.reading = true;
     const subscribers = [...meeting.subscribers];
+    const tokens = [...new Set(subscribers.map(({ token }) => token))];
+    if (!tokens.length) {
+      meeting.reading = false;
+      return;
+    }
     try {
-      const snapshots = await readSnapshots(this.pool, meetingId, subscribers.map(({ token }) => token));
+      const snapshots = await readSnapshots(this.pool, meetingId, tokens);
+      const serialized = new Map<string, string>();
+      let projectorFrame: string | undefined;
+      const frameGetterBySnapshot = new Map<Snapshot, () => string>();
+      const getFrameFor = (snapshot: Snapshot) => {
+        let getter = frameGetterBySnapshot.get(snapshot);
+        if (!getter) {
+          getter = () => {
+            if (snapshot.role === 'projector') {
+              projectorFrame ??= formatSnapshotFrame(snapshot);
+              return projectorFrame;
+            }
+            const key = `${snapshot.role}:${snapshot.grantId}`;
+            let frame = serialized.get(key);
+            if (frame === undefined) {
+              frame = formatSnapshotFrame(snapshot);
+              serialized.set(key, frame);
+            }
+            return frame;
+          };
+          frameGetterBySnapshot.set(snapshot, getter);
+        }
+        return getter;
+      };
       for (const subscriber of subscribers) {
-        if (meeting.subscribers.has(subscriber)) subscriber.receive(snapshots.get(subscriber.token) ?? null);
+        if (!meeting.subscribers.has(subscriber)) continue;
+        const snapshot = snapshots.get(subscriber.token) ?? null;
+        if (!snapshot) subscriber.receive(null);
+        else subscriber.receive(snapshot, getFrameFor(snapshot));
       }
     } catch {
       for (const subscriber of subscribers) {

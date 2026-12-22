@@ -98,14 +98,33 @@ export async function cleanupDatabase(pool: Pool, options: CleanupOptions = {}):
     return { dryRun, expiredInvites, expiredCommands, revokedGrants, archivedMeetings, inactiveMeetings };
   }
 
+  // 拆为三条单条件分批删除，精准命中 invitations_cleanup_{revoked,used,expires}_idx 三个部分索引。
   expiredInvites = await deleteInBatches(
     pool,
     `delete from invitations
      where ctid in (
        select ctid from invitations
-       where (revoked_at is not null and revoked_at < clock_timestamp() - make_interval(days => $1))
-          or (used_at is not null and used_at < clock_timestamp() - make_interval(days => $1))
-          or (used_at is null and expires_at < clock_timestamp() - make_interval(days => $1))
+       where revoked_at is not null and revoked_at < clock_timestamp() - make_interval(days => $1)
+       limit ${batchSize}
+     )`,
+    [inviteGraceDays],
+  );
+  expiredInvites += await deleteInBatches(
+    pool,
+    `delete from invitations
+     where ctid in (
+       select ctid from invitations
+       where used_at is not null and used_at < clock_timestamp() - make_interval(days => $1)
+       limit ${batchSize}
+     )`,
+    [inviteGraceDays],
+  );
+  expiredInvites += await deleteInBatches(
+    pool,
+    `delete from invitations
+     where ctid in (
+       select ctid from invitations
+       where used_at is null and expires_at < clock_timestamp() - make_interval(days => $1)
        limit ${batchSize}
      )`,
     [inviteGraceDays],

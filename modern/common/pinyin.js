@@ -1,6 +1,10 @@
 import { pinyin } from 'pinyin-pro';
 
 const MAX_COMBINATIONS = 64;
+const MAX_KEY_CACHE_SIZE = 2000;
+const pinyinKeysCache = new Map();
+const EN_COLLATOR = new Intl.Collator('en');
+const ZH_COLLATOR = new Intl.Collator('zh-CN');
 
 /**
  * 将单个字符规范化为用于前缀索引的小写字符。
@@ -79,6 +83,13 @@ function charPinyinOptions(ch) {
  * @returns {string[]}
  */
 function buildPinyinKeys(entry) {
+  const cached = pinyinKeysCache.get(entry);
+  if (cached) {
+    pinyinKeysCache.delete(entry);
+    pinyinKeysCache.set(entry, cached);
+    return cached;
+  }
+
   const keys = new Set();
   const compact = entry.replace(/\s+/g, '');
   if (compact) keys.add(compact);
@@ -125,7 +136,13 @@ function buildPinyinKeys(entry) {
 
   for (const key of fullPaths) if (key) keys.add(key);
   for (const key of initialPaths) if (key) keys.add(key);
-  return [...keys];
+  const result = [...keys];
+  if (pinyinKeysCache.size >= MAX_KEY_CACHE_SIZE) {
+    const oldest = pinyinKeysCache.keys().next().value;
+    pinyinKeysCache.delete(oldest);
+  }
+  pinyinKeysCache.set(entry, result);
+  return result;
 }
 
 /**
@@ -192,17 +209,17 @@ export function sortSeatNamesByPinyin(names) {
         return 1;
       }
       if (codeB > 127) return -1;
-      const cmp = a.original.charAt(i).localeCompare(b.original.charAt(i), 'en');
+      const cmp = EN_COLLATOR.compare(a.original.charAt(i), b.original.charAt(i));
       if (cmp !== 0) return cmp;
     }
 
     for (let i = 0; i < a.segments.length; ++i) {
       if (i === b.segments.length) return 1;
-      const cmp = a.segments[i].localeCompare(b.segments[i], 'en');
+      const cmp = EN_COLLATOR.compare(a.segments[i], b.segments[i]);
       if (cmp !== 0) return cmp;
     }
     if (a.segments.length < b.segments.length) return -1;
-    return a.original.localeCompare(b.original, 'zh-CN');
+    return ZH_COLLATOR.compare(a.original, b.original);
   });
 
   return decorated.map((item) => item.original);

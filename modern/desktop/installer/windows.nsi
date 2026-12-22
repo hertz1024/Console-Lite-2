@@ -1,5 +1,5 @@
 Unicode True
-SetCompressor /SOLID lzma
+SetCompressor lzma
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"

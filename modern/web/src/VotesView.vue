@@ -61,24 +61,59 @@ const keys = [
   { key: '0', ballot: 'skip' },
 ] as const
 
+const MAX_HISTORY_CACHE = 64
+const historyCache = new Map<string, VoteFrame>()
+let cachedMeetingId = props.meetingId
+
 watch(activeId, () => { selectedRound.value = 0 })
 watch(method, (value) => {
   if (value === 'electronic' && threshold.value === 'substantive') threshold.value = 'two-thirds'
 })
 watch([activeId, () => editable.value?.round], () => { cursor.value = null })
 watch([() => props.meetingId, activeId, () => round.value?.round, () => Boolean(round.value?.closed), historyRetry],
-  ([meeting, id, number, closed], _previous, onCleanup) => {
+  ([meeting, id, number, closed, retry], previous, onCleanup) => {
+    const prevRetry = previous?.[4]
+    const retryChanged = prevRetry !== undefined && retry !== prevRetry
+    if (meeting !== cachedMeetingId || retryChanged) {
+      historyCache.clear()
+      cachedMeetingId = meeting
+    }
     history.value = null
     historyLoading.value = false
     historyError.value = false
     if (!id || !number || !closed) return
+    const cacheKey = `${meeting}:${id}:${number}`
+    const cached = historyCache.get(cacheKey)
+    if (cached) {
+      historyCache.delete(cacheKey)
+      historyCache.set(cacheKey, cached)
+      history.value = cached
+      return
+    }
+    const controller = new AbortController()
     let current = true
-    onCleanup(() => { current = false })
+    onCleanup(() => {
+      current = false
+      controller.abort()
+    })
     historyLoading.value = true
-    void request<VoteFrame>(`${meetingPath(meeting)}/votes/${encodeURIComponent(id)}/rounds/${number}`).then((result) => {
-      if (current) history.value = result
+    void request<VoteFrame>(
+      `${meetingPath(meeting)}/votes/${encodeURIComponent(id)}/rounds/${number}`,
+      'GET',
+      undefined,
+      { signal: controller.signal },
+    ).then((result) => {
+      if (!current) return
+      historyCache.delete(cacheKey)
+      while (historyCache.size >= MAX_HISTORY_CACHE) {
+        const oldest = historyCache.keys().next().value
+        if (oldest === undefined) break
+        historyCache.delete(oldest)
+      }
+      historyCache.set(cacheKey, result)
+      history.value = result
     }).catch(() => {
-      if (current) historyError.value = true
+      if (current && !controller.signal.aborted) historyError.value = true
     }).finally(() => {
       if (current) historyLoading.value = false
     })

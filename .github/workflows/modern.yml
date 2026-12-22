@@ -20,6 +20,11 @@ on:
         required: false
         default: false
         type: boolean
+      full_macos_rehearsal:
+        description: 'Also run the full PostgreSQL cloud desktop rehearsal on macos-15 (installs postgresql@16 via Homebrew; macOS minutes are 10x)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -29,30 +34,134 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  # 纯 git diff 的变更路径分类：不引入任何第三方 Action，任何无法确定的情况（零 SHA、拉取失败、空 diff、
+  # 未知路径、workflow_dispatch）一律 fail-open 全跑，宁可多跑也不漏检。
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      verify: ${{ steps.classify.outputs.verify }}
+      backend: ${{ steps.classify.outputs.backend }}
+      cloudflare: ${{ steps.classify.outputs.cloudflare }}
+      semgrep: ${{ steps.classify.outputs.semgrep }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          verify=false; backend=false; cloudflare=false; semgrep=false
+          reason=""
+
+          full_run() {
+            verify=true; backend=true; cloudflare=true; semgrep=true
+            reason="$1"
+          }
+
+          range=""
+          case "$EVENT_NAME" in
+            pull_request)
+              range="${PR_BASE_SHA}...${PR_HEAD_SHA}"
+              base="$PR_BASE_SHA"
+              ;;
+            push)
+              base="$PUSH_BEFORE"
+              range="${PUSH_BEFORE}..${GITHUB_SHA}"
+              ;;
+            *)
+              base=""
+              ;;
+          esac
+
+          files=""
+          if [ -z "$range" ]; then
+            full_run "event '$EVENT_NAME' always runs everything"
+          elif [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
+            full_run "no usable base commit (first push or new branch)"
+          elif ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            full_run "base commit ${base} is not available (force push?)"
+          elif ! files="$(git diff --name-only --no-renames "$range")"; then
+            full_run "git diff ${range} failed"
+          elif [ -z "$files" ]; then
+            full_run "empty diff (empty commit or revert); cannot prove anything is safe to skip"
+          else
+            while IFS= read -r file; do
+              case "$file" in
+                modern/cloudflare/*)
+                  verify=true; cloudflare=true; semgrep=true ;;
+                # cloudflare/src 直接 import ../../server/*.js 与 ../../common 契约，前端产物（dist/cloud）也由其托管。
+                modern/server/* | modern/web/* | modern/common/*)
+                  verify=true; backend=true; cloudflare=true; semgrep=true ;;
+                # server 测试与 web/smoke 共用 local/test-pdf.mjs。
+                modern/local/test-pdf.mjs)
+                  verify=true; backend=true; semgrep=true ;;
+                # cloud-desktop/helpers.test.mjs 属于 test:cloud。
+                modern/cloud-desktop/*)
+                  verify=true; backend=true; semgrep=true ;;
+                modern/local/* | modern/desktop/* | modern/scripts/*)
+                  verify=true; semgrep=true ;;
+                .semgrep/* | .gitleaks.toml)
+                  verify=true; semgrep=true ;;
+                # local/build.mjs 与 vite.config.ts 会读取并内嵌根目录 LICENSE。
+                LICENSE)
+                  verify=true; backend=true; cloudflare=true ;;
+                .github/ISSUE_TEMPLATE/*)
+                  ;;
+                *)
+                  # modern 根配置（package*.json、tsconfig、vite、oxlint、knip…）、fonts/、images/、
+                  # .github/workflows/*、其它根文件及任何未知路径：全跑。
+                  full_run "shared or unclassified path: $file" ;;
+              esac
+            done <<< "$files"
+            [ -n "$reason" ] || reason="path-scoped run"
+          fi
+
+          {
+            echo "verify=$verify"
+            echo "backend=$backend"
+            echo "cloudflare=$cloudflare"
+            echo "semgrep=$semgrep"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Changed-path classification"
+            echo ""
+            echo "- reason: ${reason}"
+            echo "- verify (lint/deadcode/audit/gitleaks/check/unit tests): ${verify}"
+            echo "- backend (PostgreSQL tests + build:cloud + test:cloud): ${backend}"
+            echo "- cloudflare: ${cloudflare}"
+            echo "- semgrep: ${semgrep}"
+            if [ -n "$files" ]; then
+              echo ""
+              echo '```'
+              echo "$files"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   verify:
+    needs: [changes]
+    if: needs.changes.outputs.verify == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
       run:
         working-directory: modern
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: console_lite_test
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-        ports:
-          - 5432:5432
     env:
       TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/console_lite_test
+      RUN_BACKEND: ${{ needs.changes.outputs.backend }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -69,28 +178,101 @@ jobs:
       - run: npm run lint:deadcode
       - run: npm run audit:electron
       - run: npm run audit:deps
+      - name: Restore gitleaks tarball cache
+        id: gitleaks-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/gitleaks-cache/gitleaks_8.30.1_linux_x64.tar.gz
+          key: gitleaks-tarball-v8.30.1-${{ runner.os }}-x64
+      - name: Download gitleaks v8.30.1 tarball
+        if: steps.gitleaks-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitleaks-cache"
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks-cache/gitleaks_8.30.1_linux_x64.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+      - name: Verify checksum and extract gitleaks v8.30.1
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/gitleaks-cache/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
       - name: Run gitleaks secret scan
         shell: bash
         run: |
-          archive="$RUNNER_TEMP/gitleaks.tar.gz"
-          curl -fsSL -o "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" detect --no-git --source "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact
+          "$RUNNER_TEMP/gitleaks-bin/gitleaks" detect --no-git --source "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact
       - run: npm run check
       - run: npm run test:common
       - run: node --test local/model.test.js desktop/documents.test.mjs desktop/helpers.test.mjs
       - run: npm run build:local
-      - run: npm test
-      - run: npm run build:cloud
-      - run: npm exec -- playwright install --with-deps --only-shell chromium
-      - run: npm run test:cloud
+      # GitHub Actions services 不支持按 job outputs 设置 if 条件跳过；改用按需 docker run，
+      # 仅在 backend=true 时拉取并启动 postgres:16（不加 --rm 以便启动异常时保留 docker logs，由 if: always() 清理）。
+      - name: Start PostgreSQL 16 container
+        if: env.RUN_BACKEND == 'true'
+        shell: bash
+        run: |
+          docker rm -f console-lite-pg >/dev/null 2>&1 || true
+          docker run -d \
+            --name console-lite-pg \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=console_lite_test \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16
+          for i in $(seq 1 60); do
+            if [ "$(docker inspect -f '{{.State.Running}}' console-lite-pg 2>/dev/null || echo false)" != "true" ]; then
+              echo "PostgreSQL container exited unexpectedly." >&2
+              docker logs console-lite-pg >&2 || true
+              exit 1
+            fi
+            if docker exec console-lite-pg pg_isready -h 127.0.0.1 -p 5432 -U postgres -d console_lite_test >/dev/null 2>&1; then
+              echo "PostgreSQL 16 is ready (attempt ${i})."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Timed out waiting for PostgreSQL 16 to accept TCP connections." >&2
+          docker logs console-lite-pg >&2 || true
+          exit 1
+      # 注意：此步骤名称被 release.yml 的 skip_linux_verify 精确匹配，勿随意改名。
+      - name: Run PostgreSQL server tests (npm test)
+        if: env.RUN_BACKEND == 'true'
+        run: npm test
+      - name: Build cloud bundle
+        if: env.RUN_BACKEND == 'true'
+        run: npm run build:cloud
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        if: env.RUN_BACKEND == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium headless shell and system dependencies
+        if: env.RUN_BACKEND == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Install Playwright system dependencies (browser binaries restored from cache)
+        if: env.RUN_BACKEND == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npm exec -- playwright install-deps chromium
+      # 注意：此步骤名称被 release.yml 的 skip_linux_verify 精确匹配，勿随意改名。
+      - name: Run cloud smoke tests (test:cloud)
+        if: env.RUN_BACKEND == 'true'
+        run: npm run test:cloud
+      - name: Stop PostgreSQL 16 container
+        if: always() && env.RUN_BACKEND == 'true'
+        shell: bash
+        run: |
+          docker rm -f console-lite-pg >/dev/null 2>&1 || true
 
   semgrep:
+    needs: [changes]
+    if: needs.changes.outputs.semgrep == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Run Semgrep project security rules
         shell: bash
         run: |
@@ -101,6 +283,8 @@ jobs:
             semgrep scan --config .semgrep/console-lite.yml --error --disable-version-check --metrics=off modern
 
   cloudflare:
+    needs: [changes]
+    if: needs.changes.outputs.cloudflare == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -108,6 +292,8 @@ jobs:
         working-directory: modern
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -122,25 +308,61 @@ jobs:
       - name: Verify cf production bundle dry-run
         working-directory: modern/cloudflare
         run: npx --no-install cf deploy --dry-run
-      - run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium headless shell and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Install Playwright system dependencies (browser binaries restored from cache)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npm exec -- playwright install-deps chromium
       - run: npm run test:cloudflare
 
   local:
     if: github.event_name == 'workflow_dispatch' && inputs.run_desktop == true
-    runs-on: windows-2025
+    # local/smoke.mjs 仅在 Windows 上探测 Edge（existsSync 守卫），其余平台回退到 Playwright 的 channel: 'chromium'
+    # （完整 Chromium，需要 `playwright install chromium`，不是 --only-shell），因此 Linux 即可，无需 2x 的 Windows 分钟。
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
         working-directory: modern
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: modern/package-lock.json
       - run: npm ci
+      - name: Restore Playwright browser cache (full Chromium)
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-full-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm exec -- playwright install --with-deps chromium
+      - name: Install Playwright system dependencies (browser binaries restored from cache)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npm exec -- playwright install-deps chromium
       - run: npm run build:local
+      # headless Linux (ubuntu-latest) 默认缺少 CJK 字体，local/smoke.mjs 渲染中文时会回退到兜底字体产生字宽与布局差异；
+      # 安装 fonts-noto-cjk（--no-install-recommends，约 58 MB）匹配样式表中的 NotoSansCJK SC，已安装则跳过。
+      - name: Ensure CJK fonts are installed for local smoke layout parity
+        shell: bash
+        run: |
+          if [ "$(dpkg-query -W -f='${Status}' fonts-noto-cjk 2>/dev/null || true)" != "install ok installed" ]; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fonts-noto-cjk
+          fi
       - run: npm run test:local
       - uses: actions/upload-artifact@v7
         with:
@@ -163,12 +385,15 @@ jobs:
             target: darwin-arm64
             executable: Console Lite-darwin-arm64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-arm64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
-            rehearseCloudDb: true
+            # macOS 分钟按 10x 计费：默认只跑轻量 test:cloud-launcher，Linux/Windows 已覆盖完整 PostgreSQL 云端演练；
+            # 需要时通过 workflow_dispatch 的 full_macos_rehearsal 打开 brew install postgresql@16 + test:cloud。
+            rehearseCloudDb: ${{ inputs.full_macos_rehearsal == true }}
           - runner: macos-15-intel
             target: darwin-x64
             executable: Console Lite-darwin-x64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-x64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
-            # Homebrew 已停止提供 Intel macOS bottle，跳过现场源码编译 PostgreSQL，改用无数据库启动烟测
+            # Homebrew 已停止提供 Intel macOS bottle，跳过现场源码编译 PostgreSQL，改用无数据库启动烟测。
+            # 未来如需进一步节省 10x 的 macOS 配额，可评估在 macos-15 上交叉打包 darwin-x64。
             rehearseCloudDb: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -177,6 +402,8 @@ jobs:
         working-directory: modern
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -191,6 +418,7 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix desktop
       - run: npm run build:desktop
+      # 本工作流把 .zip 当作构建产物上传，因此这里保留归档（release.yml 的冒烟轮次才使用 CONSOLE_LITE_SKIP_ARCHIVE）。
       - run: npm run package:desktop
         env:
           electron_config_cache: ${{ runner.temp }}/electron-cache
@@ -235,7 +463,15 @@ jobs:
             [ -f "$cluster/server.log" ] && cat "$cluster/server.log"
             exit 1
           fi
-      - if: runner.os == 'macOS' && matrix.rehearseCloudDb
+      - name: Restore Playwright browser cache (macOS)
+        id: playwright-cache-macos
+        if: runner.os == 'macOS' && matrix.rehearseCloudDb
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium headless shell (macOS)
+        if: runner.os == 'macOS' && matrix.rehearseCloudDb && steps.playwright-cache-macos.outputs.cache-hit != 'true'
         run: npm exec -- playwright install --only-shell chromium
       - name: Run full cloud desktop E2E rehearsal
         if: matrix.rehearseCloudDb

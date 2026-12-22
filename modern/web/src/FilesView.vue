@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { ApiError, meetingPath, type Command, type ControlSnapshot, type MeetingFile, type PublishedFile } from './api'
 import FileStage from './FileStage.vue'
 import RecordDownload from './RecordDownload.vue'
-import { inspectPdfPages } from './pdf'
+import { inspectPdfPages, stashPdfHandoff } from './pdf'
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024
 const MAX_MARKDOWN_BYTES = 2 * 1024 * 1024
@@ -192,9 +192,10 @@ async function handleFileChange(event: Event) {
   const controller = new AbortController()
   uploadController = controller
   try {
+    const bodyBytes = await selected.arrayBuffer()
     let pageCount = 1
     if (contentType === 'application/pdf') {
-      pageCount = await inspectPdfPages(selected)
+      pageCount = await inspectPdfPages(bodyBytes)
     }
     const query = new URLSearchParams({ name: normalizeFileName(selected.name), pageCount: String(pageCount) })
     const signal = typeof AbortSignal.any === 'function'
@@ -206,13 +207,17 @@ async function handleFileChange(event: Event) {
       cache: 'no-store',
       signal,
       headers: { 'Content-Type': contentType },
-      body: await selected.arrayBuffer(),
+      body: bodyBytes,
     })
     if (!response.ok) {
       const payload = await response.json().catch(() => null)
       throw new ApiError(response.status, payload?.error?.code)
     }
     const result = await response.json() as { file: MeetingFile; snapshot: ControlSnapshot }
+    if (uploadController !== controller) return
+    if (contentType === 'application/pdf' && props.connected) {
+      stashPdfHandoff(props.meetingId, result.file.id, result.file.version, bodyBytes)
+    }
     props.onUploaded(result.snapshot)
     activeId.value = result.file.id
     previewPage.value = 1
@@ -252,9 +257,10 @@ async function performReplace(selected: File) {
   const controller = new AbortController()
   uploadController = controller
   try {
+    const bodyBytes = await selected.arrayBuffer()
     let pageCount = 1
     if (incomingKind === 'pdf') {
-      pageCount = await inspectPdfPages(selected)
+      pageCount = await inspectPdfPages(bodyBytes)
     }
     const query = new URLSearchParams({ pageCount: String(pageCount) })
     const signal = typeof AbortSignal.any === 'function'
@@ -266,13 +272,19 @@ async function performReplace(selected: File) {
       cache: 'no-store',
       signal,
       headers: { 'Content-Type': contentType },
-      body: await selected.arrayBuffer(),
+      body: bodyBytes,
     })
     if (!response.ok) {
       const payload = await response.json().catch(() => null)
       throw new ApiError(response.status, payload?.error?.code)
     }
     const result = await response.json() as { file: MeetingFile; snapshot: ControlSnapshot }
+    if (uploadController !== controller) return
+    const currentVersion = props.files.find(item => item.id === result.file.id)?.version ?? 1
+    const nextVersion = result.file.version ?? 1
+    if (incomingKind === 'pdf' && props.connected && activeId.value === target.id && currentVersion < nextVersion) {
+      stashPdfHandoff(props.meetingId, result.file.id, result.file.version, bodyBytes)
+    }
     props.onUploaded(result.snapshot)
     if (activeId.value === target.id) {
       if (target.kind === 'pdf') previewPage.value = Math.min(previewPage.value, result.file.pageCount)

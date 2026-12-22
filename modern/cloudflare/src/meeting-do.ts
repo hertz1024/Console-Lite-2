@@ -4,7 +4,7 @@ import { maxMeetingFileBytes, maxMeetingFileCount, type MeetingFile, type Meetin
 import {
   accessRequired, AppError, applyCommand, defaultTimer, formatScopedInviteToken, getAttendance, normalizeSeats, normalizeTimers,
   pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
-  type BatchInviteRequest, type CommandRequest, type InvitationDetails, type InvitationRequest,
+  type BatchInviteRequest, type CommandRequest, type ControlSnapshot, type InvitationDetails, type InvitationRequest,
   type Role, type Seat, type Snapshot, type SpeakerList, type StandaloneTimer, type StructuredImportRequest, type Timer,
 } from '../../server/model.js';
 import { ballotCsv, meetingRecordHtml, recordedRound, sealedRounds, type MeetingRecord } from '../../server/records.js';
@@ -36,6 +36,14 @@ type SqlMeetingRow = {
   published_vote: string | null;
   files: string;
   published_file: string | null;
+};
+
+type SqlFileReadMetaRow = {
+  id: string;
+  deleting_at: number | null;
+  files: string;
+  published_file: string | null;
+  r2_key: string | null;
 };
 
 type MeetingRow = {
@@ -95,9 +103,11 @@ type CommandRow = {
 const INVITE_TTL_MS = 60 * 60 * 1000;
 const RETRY_WINDOW_MS = 5 * 60 * 1000;
 const COMMAND_RETENTION_MS = 24 * 60 * 60 * 1000;
+const ALARM_UPDATE_THRESHOLD_MS = 60 * 60 * 1000;
 const DESTROY_RETRY_ALARM_MS = 60 * 1000;
 const MAX_WS_PER_MEETING = 500;
 const MAX_WS_PER_DEVICE = 8;
+const REVOKED_PAYLOAD = JSON.stringify({ type: 'revoked' });
 
 const newSecret = () => randomBytes(32).toString('base64url');
 const digest = (secret: string) => createHash('sha256').update(secret).digest('hex');
@@ -258,6 +268,9 @@ function errorResponse(error: unknown): Response {
  */
 export class MeetingDurableObject extends DurableObject<Env> {
   private schemaReady = false;
+  private hasPendingDeletes: boolean | null = null;
+  private lastScheduledAlarmMs: number | null = null;
+  private lastAlarmArchivedAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -375,6 +388,20 @@ export class MeetingDurableObject extends DurableObject<Env> {
     return meeting;
   }
 
+  private getFileReadMeta(fileId: string): SqlFileReadMetaRow | null {
+    if (!this.hasSchema()) return null;
+    const rows = this.ctx.storage.sql.exec<SqlFileReadMetaRow>(
+      `SELECT m.id, m.deleting_at, m.files, m.published_file, b.r2_key
+       FROM meeting m
+       LEFT JOIN file_blobs b ON b.file_id = ?
+       WHERE m.pk = 1`,
+      fileId,
+    ).toArray();
+    const row = rows[0];
+    if (!row || row.deleting_at !== null) return null;
+    return row;
+  }
+
   private findGrantByToken(token: string): GrantRow | null {
     return this.findGrantByHash(digest(token));
   }
@@ -443,31 +470,38 @@ export class MeetingDurableObject extends DurableObject<Env> {
         key, now,
       );
     }
+    this.hasPendingDeletes = true;
   }
 
   /**
-   * 尝试清理指定 R2 对象键以及此前因抖动记入 pending_r2_deletes 的补偿队列，永不抛出导致已提交写事务返回 500。
+   * 尝试清理 pending_r2_deletes 队列中已持久化的待删 R2 对象键，永不抛出导致已提交写事务返回 500。
    */
-  private async deleteR2KeysBestEffort(extraKeys: string[] = []): Promise<void> {
-    const keys = new Set(extraKeys);
-    if (this.hasSchema()) {
-      const pending = this.ctx.storage.sql.exec<{ r2_key: string }>(
-        'SELECT r2_key FROM pending_r2_deletes LIMIT 200',
-      ).toArray();
-      for (const row of pending) keys.add(row.r2_key);
-    }
-    if (keys.size === 0) return;
+  private async deleteR2KeysBestEffort(): Promise<void> {
+    if (this.hasPendingDeletes === false || !this.hasSchema()) return;
 
-    const list = [...keys];
+    const pending = this.ctx.storage.sql.exec<{ r2_key: string }>(
+      'SELECT r2_key FROM pending_r2_deletes LIMIT 200',
+    ).toArray();
+    if (pending.length === 0) {
+      this.hasPendingDeletes = false;
+      return;
+    }
+    this.hasPendingDeletes = true;
+
+    const list = pending.map((row) => row.r2_key);
     try {
       await this.env.FILES.delete(list);
       if (this.hasSchema()) {
         for (const key of list) {
           this.ctx.storage.sql.exec('DELETE FROM pending_r2_deletes WHERE r2_key = ?', key);
         }
+        const remaining = this.ctx.storage.sql.exec<{ c: number }>(
+          'SELECT 1 as c FROM pending_r2_deletes LIMIT 1',
+        ).toArray();
+        this.hasPendingDeletes = remaining.length > 0;
       }
     } catch {
-      this.enqueuePendingR2Deletes(extraKeys, Date.now());
+      // 键已预先持久化至 pending_r2_deletes，留待后续写入或 Alarm 补偿回收
     }
   }
 
@@ -475,8 +509,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM commands WHERE created_at < ?', now - COMMAND_RETENTION_MS);
   }
 
-  private computeExpirationMs(meeting: MeetingRow): number {
-    const retention = parseRetentionConfig(this.env);
+  private computeExpirationMs(meeting: MeetingRow, retention = parseRetentionConfig(this.env)): number {
     const inactiveDeadline = meeting.updated_at + retention.inactiveMs;
     if (meeting.archived_at !== null) {
       return Math.min(inactiveDeadline, meeting.archived_at + retention.archivedMs);
@@ -484,20 +517,32 @@ export class MeetingDurableObject extends DurableObject<Env> {
     return inactiveDeadline;
   }
 
-  private async scheduleRetentionAlarm(meeting: MeetingRow): Promise<void> {
-    const deadline = this.computeExpirationMs(meeting);
+  private async scheduleRetentionAlarm(meeting: MeetingRow, forceExact = false): Promise<void> {
+    const retention = parseRetentionConfig(this.env);
+    const deadline = this.computeExpirationMs(meeting, retention);
+    if (
+      !forceExact
+      && !retention.testRetentionActive
+      && this.lastScheduledAlarmMs !== null
+      && this.lastAlarmArchivedAt === meeting.archived_at
+      && Math.abs(deadline - this.lastScheduledAlarmMs) < ALARM_UPDATE_THRESHOLD_MS
+    ) {
+      return;
+    }
     await this.ctx.storage.setAlarm(deadline);
+    this.lastScheduledAlarmMs = deadline;
+    this.lastAlarmArchivedAt = meeting.archived_at;
   }
 
-  private broadcastUpdates(): void {
+  private broadcastUpdates(meetingOverride?: MeetingRow): void {
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
 
-    const meeting = this.getMeeting();
+    const meeting = meetingOverride ?? this.getMeeting();
     if (!meeting) {
       for (const ws of sockets) {
         try {
-          ws.send(JSON.stringify({ type: 'revoked' }));
+          ws.send(REVOKED_PAYLOAD);
           ws.close(4001, 'revoked');
         } catch {
           // 忽略已断开连接
@@ -514,13 +559,55 @@ export class MeetingDurableObject extends DurableObject<Env> {
       activeGrants.set(row.token_hash, row);
     }
 
-    // 预计算会议级公共视图，避免百人大会场广播 O(N^2) 席位查找
+    // 预计算会议级公共视图，避免百人大会场广播 O(N^2) 席位查找与重复序列化
     const seats = normalizeSeats(meeting.seats);
     const seatById = new Map(seats.filter((seat) => seat.id).map((seat) => [seat.id, seat]));
     const archive = meeting.archived_at ? { archivedAt: meeting.archived_at } : {};
     const attendance = getAttendance(seats);
     const normalizedTimers = normalizeTimers(meeting.timers, meeting.draft);
     let voteSummaries: ReturnType<typeof summarizeVotes> | undefined;
+    let sharedBase: {
+      meetingId: string;
+      title: string;
+      serverNow: number;
+      published: Timer | null;
+      publishedSpeakerList?: SpeakerList;
+      publishedVote?: VoteFrame;
+      publishedFile?: PublishedFile;
+      attendance?: ReturnType<typeof getAttendance>;
+    } | undefined;
+    let projectorPayload: string | undefined;
+    let controllerCommon: Omit<ControlSnapshot, 'role' | 'grantId'> | undefined;
+
+    const getSharedBase = () => (sharedBase ??= {
+      meetingId: meeting.id,
+      title: meeting.title,
+      serverNow: now,
+      published: meeting.published,
+      ...(meeting.published_speaker_list ? { publishedSpeakerList: meeting.published_speaker_list } : {}),
+      ...(meeting.published_vote ? { publishedVote: meeting.published_vote } : {}),
+      ...(meeting.published_file ? { publishedFile: meeting.published_file } : {}),
+      ...(attendance ? { attendance } : {}),
+    });
+
+    const getControllerCommon = (): Omit<ControlSnapshot, 'role' | 'grantId'> => {
+      if (!controllerCommon) {
+        voteSummaries ??= summarizeVotes(meeting.votes);
+        controllerCommon = {
+          ...getSharedBase(),
+          ...archive,
+          revision: meeting.revision,
+          draft: meeting.draft,
+          timers: normalizedTimers,
+          seats,
+          rosterRevision: meeting.roster_revision,
+          speakerLists: meeting.speaker_lists,
+          votes: voteSummaries,
+          files: meeting.files ?? [],
+        };
+      }
+      return controllerCommon;
+    };
 
     const openVote = meeting.votes.find((vote) => vote.method === 'electronic' && vote.rounds.at(-1)?.closed === false);
     const openRound = openVote?.rounds.at(-1);
@@ -545,13 +632,23 @@ export class MeetingDurableObject extends DurableObject<Env> {
         }
         const grant = activeGrants.get(attachment.tokenHash);
         if (!grant) {
-          ws.send(JSON.stringify({ type: 'revoked' }));
+          ws.send(REVOKED_PAYLOAD);
           ws.close(4001, 'revoked');
           continue;
         }
 
         const targetRevision = grant.role === 'projector' ? meeting.publication_revision : meeting.revision;
         if (targetRevision <= attachment.lastRevision) continue;
+
+        if (grant.role === 'projector') {
+          projectorPayload ??= JSON.stringify({
+            type: 'snapshot',
+            snapshot: { ...getSharedBase(), role: 'projector', revision: meeting.publication_revision },
+          });
+          ws.serializeAttachment({ ...attachment, lastRevision: targetRevision });
+          ws.send(projectorPayload);
+          continue;
+        }
 
         let snapshot: Snapshot;
         let nextAttachment: WebSocketAttachment;
@@ -591,35 +688,11 @@ export class MeetingDurableObject extends DurableObject<Env> {
           }
           nextAttachment = { ...attachment, lastRevision: targetRevision, voterViewHash: nextHash };
         } else {
-          const base = {
-            meetingId: meeting.id,
-            title: meeting.title,
-            serverNow: now,
-            published: meeting.published,
-            ...(meeting.published_speaker_list ? { publishedSpeakerList: meeting.published_speaker_list } : {}),
-            ...(meeting.published_vote ? { publishedVote: meeting.published_vote } : {}),
-            ...(meeting.published_file ? { publishedFile: meeting.published_file } : {}),
-            ...(attendance ? { attendance } : {}),
+          snapshot = {
+            ...getControllerCommon(),
+            role: grant.role,
+            grantId: grant.id,
           };
-          if (grant.role === 'projector') {
-            snapshot = { ...base, role: 'projector', revision: meeting.publication_revision };
-          } else {
-            voteSummaries ??= summarizeVotes(meeting.votes);
-            snapshot = {
-              ...base,
-              ...archive,
-              role: grant.role,
-              grantId: grant.id,
-              revision: meeting.revision,
-              draft: meeting.draft,
-              timers: normalizedTimers,
-              seats,
-              rosterRevision: meeting.roster_revision,
-              speakerLists: meeting.speaker_lists,
-              votes: voteSummaries,
-              files: meeting.files ?? [],
-            };
-          }
           nextAttachment = { ...attachment, lastRevision: targetRevision };
         }
 
@@ -635,6 +708,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
     const now = Date.now();
     const recoveryKey = newSecret();
     const timers: StandaloneTimer[] = [defaultTimer];
+    const recoveryHash = digest(recoveryKey);
     return this.ctx.storage.transactionSync(() => {
       this.ensureSchema();
       if (this.getRawMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
@@ -644,10 +718,33 @@ export class MeetingDurableObject extends DurableObject<Env> {
           created_at, updated_at, archived_at, deleting_at, draft, timers, published, seats, roster_revision,
           speaker_lists, published_speaker_list, votes, published_vote, files, published_file
         ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, NULL, ?, ?, NULL, '[]', 0, '[]', NULL, '[]', NULL, '[]', NULL)`,
-        meetingId, title, digest(recoveryKey), now, now, JSON.stringify(defaultTimer), JSON.stringify(timers),
+        meetingId, title, recoveryHash, now, now, JSON.stringify(defaultTimer), JSON.stringify(timers),
       );
       const { grant, token } = this.insertGrant('owner', now);
-      const meeting = this.getMeeting()!;
+      this.hasPendingDeletes = false;
+      const meeting: MeetingRow = {
+        id: meetingId,
+        title,
+        recovery_hash: recoveryHash,
+        recovery_retry_expires_at: null,
+        revision: 0,
+        publication_revision: 0,
+        created_at: now,
+        updated_at: now,
+        archived_at: null,
+        deleting_at: null,
+        draft: defaultTimer,
+        timers,
+        published: null,
+        seats: [],
+        roster_revision: 0,
+        speaker_lists: [],
+        published_speaker_list: null,
+        votes: [],
+        published_vote: null,
+        files: [],
+        published_file: null,
+      };
       return { meeting, token, recoveryKey, snapshot: buildSnapshot(meeting, grant, now) };
     });
   }
@@ -718,6 +815,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       };
     });
 
+    const recoveryHash = digest(recoveryKey);
     return this.ctx.storage.transactionSync(() => {
       this.ensureSchema();
       if (this.getRawMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
@@ -727,12 +825,35 @@ export class MeetingDurableObject extends DurableObject<Env> {
           created_at, updated_at, archived_at, deleting_at, draft, timers, published, seats, roster_revision,
           speaker_lists, published_speaker_list, votes, published_vote, files, published_file
         ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, NULL, ?, ?, NULL, ?, 0, ?, NULL, ?, NULL, '[]', NULL)`,
-        meetingId, payload.title, digest(recoveryKey), now, now,
+        meetingId, payload.title, recoveryHash, now, now,
         JSON.stringify(draft), JSON.stringify(timers), JSON.stringify(seats),
         JSON.stringify(speakerLists), JSON.stringify(votes),
       );
       const { grant, token } = this.insertGrant('owner', now);
-      const meeting = this.getMeeting()!;
+      this.hasPendingDeletes = false;
+      const meeting: MeetingRow = {
+        id: meetingId,
+        title: payload.title,
+        recovery_hash: recoveryHash,
+        recovery_retry_expires_at: null,
+        revision: 0,
+        publication_revision: 0,
+        created_at: now,
+        updated_at: now,
+        archived_at: null,
+        deleting_at: null,
+        draft,
+        timers,
+        published: null,
+        seats,
+        roster_revision: 0,
+        speaker_lists: speakerLists,
+        published_speaker_list: null,
+        votes,
+        published_vote: null,
+        files: [],
+        published_file: null,
+      };
       return {
         meeting,
         token,
@@ -779,14 +900,24 @@ export class MeetingDurableObject extends DurableObject<Env> {
       this.ctx.storage.sql.exec('UPDATE grants SET revoked_at = ? WHERE revoked_at IS NULL', now);
       this.ctx.storage.sql.exec('UPDATE invitations SET revoked_at = ? WHERE used_at IS NULL AND revoked_at IS NULL', now);
       const { grant } = this.insertGrant('owner', now, null, null, token);
-      const updated = this.getMeeting()!;
+      const updated: MeetingRow = {
+        ...meeting,
+        recovery_hash: replacementHash,
+        recovery_retry_expires_at: retryUntil,
+        updated_at: now,
+      };
       return { meeting: updated, token, recoveryKey: replacementKey, snapshot: buildSnapshot(updated, grant, now), rotated: true };
     });
   }
 
-  private issueInviteInTx(meeting: MeetingRow, invitation: InvitationRequest, now: number) {
+  private issueInviteInTx(
+    meeting: MeetingRow,
+    invitation: InvitationRequest,
+    now: number,
+    options?: { seats?: Seat[]; touchMeeting?: boolean },
+  ) {
     if (meeting.archived_at) throw archivedMeeting();
-    const seats = normalizeSeats(meeting.seats);
+    const seats = options?.seats ?? normalizeSeats(meeting.seats);
     const token = formatScopedInviteToken(meeting.id, newSecret());
     let seatId: string | null = null;
     let seatName: string | null = null;
@@ -809,7 +940,9 @@ export class MeetingDurableObject extends DurableObject<Env> {
        VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
       digest(token), inviteId, invitation.role, expiresAt, seatId, seatName,
     );
-    this.ctx.storage.sql.exec('UPDATE meeting SET updated_at = ? WHERE pk = 1', now);
+    if (options?.touchMeeting !== false) {
+      this.ctx.storage.sql.exec('UPDATE meeting SET updated_at = ? WHERE pk = 1', now);
+    }
     return {
       ...inviteDetails({ id: inviteId, role: invitation.role, expires_at: expiresAt, seat_id: seatId, seat_name: seatName }, seats),
       token,
@@ -821,7 +954,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const { meeting } = this.requireOwner(grantToken);
       const issued = this.issueInviteInTx(meeting, invitation, now);
-      return { issued, meeting: this.getMeeting()! };
+      return { issued, meeting: { ...meeting, updated_at: now } };
     });
   }
 
@@ -858,8 +991,11 @@ export class MeetingDurableObject extends DurableObject<Env> {
         return { result: { invitations: [], skippedJoined }, meeting };
       }
 
-      const invitations = targets.map((seat) => this.issueInviteInTx(meeting, { role: 'voter', seatId: seat.id }, now));
-      return { result: { invitations, skippedJoined }, meeting: this.getMeeting()! };
+      const invitations = targets.map((seat) =>
+        this.issueInviteInTx(meeting, { role: 'voter', seatId: seat.id }, now, { seats, touchMeeting: false }),
+      );
+      this.ctx.storage.sql.exec('UPDATE meeting SET updated_at = ? WHERE pk = 1', now);
+      return { result: { invitations, skippedJoined }, meeting: { ...meeting, updated_at: now } };
     });
   }
 
@@ -895,10 +1031,10 @@ export class MeetingDurableObject extends DurableObject<Env> {
           ? (row.seat_id ? { role: 'voter', seatId: row.seat_id } : { role: 'voter', seat: row.seat_name! })
           : { role: row.role };
         const issued = this.issueInviteInTx(meeting, request, now);
-        return { issued, meeting: this.getMeeting()! };
+        return { issued, meeting: { ...meeting, updated_at: now } };
       }
       this.ctx.storage.sql.exec('UPDATE meeting SET updated_at = ? WHERE pk = 1', now);
-      return { issued: undefined, meeting: this.getMeeting()! };
+      return { issued: undefined, meeting: { ...meeting, updated_at: now } };
     });
   }
 
@@ -962,7 +1098,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       );
       const issued = this.insertGrant(invite.role, now, seatId, seatName, grantToken);
       this.ctx.storage.sql.exec('UPDATE meeting SET updated_at = ? WHERE pk = 1', now);
-      const updated = this.getMeeting()!;
+      const updated: MeetingRow = { ...meeting, updated_at: now };
       return { meeting: updated, token: issued.token, snapshot: buildSnapshot(updated, issued.grant, now), replacedVoter };
     });
   }
@@ -989,12 +1125,12 @@ export class MeetingDurableObject extends DurableObject<Env> {
   private handleRevokeDevice(token: string, grantId: string) {
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
-      this.requireOwner(token);
+      const { meeting } = this.requireOwner(token);
       const found = this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM grants WHERE id = ?', grantId).toArray();
       if (!found.length) throw new AppError(404, 'DEVICE_NOT_FOUND', '未找到此设备。');
       this.ctx.storage.sql.exec('UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?', now, grantId);
       this.ctx.storage.sql.exec('UPDATE meeting SET updated_at = ? WHERE pk = 1', now);
-      return this.getMeeting()!;
+      return { ...meeting, updated_at: now };
     });
   }
 
@@ -1028,7 +1164,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         }
         const cached = JSON.parse(prev.result) as Snapshot;
         if (cached.role !== 'owner' && cached.role !== 'editor') {
-          return { snapshot: { ...cached, serverNow: now }, meeting, changed: false, deletedR2Keys: [] as string[] };
+          return { snapshot: { ...cached, serverNow: now }, meeting, changed: false, lifecycleChanged: false };
         }
         return {
           snapshot: {
@@ -1043,7 +1179,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
           },
           meeting,
           changed: false,
-          deletedR2Keys: [] as string[],
+          lifecycleChanged: false,
         };
       }
 
@@ -1063,8 +1199,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
         throw new AppError(409, 'STALE_REVISION', '会议已更新，请同步后重试。');
       }
 
-      const deletedR2Keys: string[] = [];
       let snapshot: Snapshot;
+      let updatedMeeting: MeetingRow = meeting;
 
       if (changesLifecycle) {
         const archive = command.type === 'meeting.archive';
@@ -1094,7 +1230,19 @@ export class MeetingDurableObject extends DurableObject<Env> {
         if (archive) {
           this.ctx.storage.sql.exec('UPDATE invitations SET revoked_at = ? WHERE used_at IS NULL AND revoked_at IS NULL', now);
         }
-        snapshot = buildSnapshot(this.getMeeting()!, grant, now);
+        updatedMeeting = {
+          ...meeting,
+          archived_at: archivedAt,
+          draft,
+          timers,
+          published,
+          revision: nextRev,
+          publication_revision: nextPubRev,
+          speaker_lists: speakerLists,
+          published_speaker_list: publishedSpeakerList,
+          updated_at: now,
+        };
+        snapshot = buildSnapshot(updatedMeeting, grant, now);
       } else if (command.type === 'votes.cast') {
         const expectedVersion = request.expectedBallotVersion ?? request.expectedRevision;
         const seatName = resolveSeatName(normalizeSeats(meeting.seats), grant.seat_id, grant.seat_name);
@@ -1109,8 +1257,16 @@ export class MeetingDurableObject extends DurableObject<Env> {
                publication_revision = publication_revision + ?, updated_at = ? WHERE pk = 1`,
             JSON.stringify(votes), publishedVote ? JSON.stringify(publishedVote) : null, Number(pubChanged), now,
           );
+          updatedMeeting = {
+            ...meeting,
+            revision: meeting.revision + 1,
+            votes,
+            published_vote: publishedVote,
+            publication_revision: meeting.publication_revision + Number(pubChanged),
+            updated_at: now,
+          };
         }
-        snapshot = buildSnapshot(this.getMeeting()!, grant, now);
+        snapshot = buildSnapshot(updatedMeeting, grant, now);
       } else {
         const current = buildSnapshot(meeting, grant, now);
         if (current.role !== 'owner' && current.role !== 'editor') {
@@ -1141,7 +1297,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
         if (fileBeforeDelete) {
           const blobKey = this.lookupFileBlobKey(meeting.id, fileBeforeDelete);
           this.ctx.storage.sql.exec('DELETE FROM file_blobs WHERE file_id = ?', fileBeforeDelete.id);
-          deletedR2Keys.push(blobKey);
+          // 在事务内同步落盘待删键，避免 DO 在响应后、FILES.delete 完成前中断丢失跟踪
+          this.enqueuePendingR2Deletes([blobKey], now);
         }
 
         if (command.type === 'seats.replace') {
@@ -1179,6 +1336,23 @@ export class MeetingDurableObject extends DurableObject<Env> {
           );
         }
 
+        updatedMeeting = {
+          ...meeting,
+          revision: next.revision,
+          draft: next.draft,
+          timers: next.timers,
+          published: next.published,
+          publication_revision: meeting.publication_revision + Number(publishes),
+          seats: next.seats,
+          roster_revision: next.rosterRevision,
+          speaker_lists: next.speakerLists,
+          published_speaker_list: next.publishedSpeakerList ?? null,
+          votes,
+          published_vote: next.publishedVote ?? null,
+          files: next.files,
+          published_file: next.publishedFile ?? null,
+          updated_at: now,
+        };
         snapshot = { ...next, votes: votes === meeting.votes ? current.votes : summarizeVotes(votes) };
       }
 
@@ -1189,7 +1363,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       if (meeting.revision % 25 === 0) {
         this.pruneOldCommands(now);
       }
-      return { snapshot, meeting: this.getMeeting()!, changed: true, deletedR2Keys };
+      return { snapshot, meeting: updatedMeeting, changed: true, lifecycleChanged: changesLifecycle };
     });
   }
 
@@ -1245,7 +1419,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         'UPDATE meeting SET files = ?, revision = ?, updated_at = ? WHERE pk = 1',
         JSON.stringify(files), nextRev, now,
       );
-      const updated = this.getMeeting()!;
+      const updated: MeetingRow = { ...meeting, files, revision: nextRev, updated_at: now };
       return { file, snapshot: buildSnapshot(updated, grant, now), meeting: updated };
     });
   }
@@ -1336,25 +1510,38 @@ export class MeetingDurableObject extends DurableObject<Env> {
         'UPDATE meeting SET files = ?, published_file = ?, revision = ?, publication_revision = ?, updated_at = ? WHERE pk = 1',
         JSON.stringify(files), publishedFile ? JSON.stringify(publishedFile) : null, nextRev, nextPubRev, now,
       );
-      const updated = this.getMeeting()!;
+      // 在事务内同步落盘旧对象待删键，避免 DO 在响应后、FILES.delete 完成前中断丢失跟踪
+      this.enqueuePendingR2Deletes([oldR2Key], now);
+      const updated: MeetingRow = {
+        ...meeting,
+        files,
+        published_file: publishedFile,
+        revision: nextRev,
+        publication_revision: nextPubRev,
+        updated_at: now,
+      };
       return {
         file: updatedFile,
         snapshot: buildSnapshot(updated, grant, now),
         meeting: updated,
-        oldR2Key,
       };
     });
   }
 
   private handleAuthorizeFileRead(token: string, fileId: string, download: boolean) {
-    const { meeting, grant } = this.requireGrant(token);
+    const meta = this.getFileReadMeta(fileId);
+    if (!meta) throw accessRequired();
+    const grant = this.findGrantByToken(token);
+    if (!grant) throw accessRequired();
     if (grant.role === 'voter') throw new AppError(403, 'FORBIDDEN', '席位终端无权访问会议资料。');
     if (grant.role === 'projector') {
-      if (download || meeting.published_file?.fileId !== fileId) {
+      const publishedFile = meta.published_file ? JSON.parse(meta.published_file) as PublishedFile : null;
+      if (download || publishedFile?.fileId !== fileId) {
         throw new AppError(403, 'FORBIDDEN', '投影设备只能读取当前已发布的资料。');
       }
     }
-    const file = (meeting.files ?? []).find((item) => item.id === fileId);
+    const files = JSON.parse(meta.files) as MeetingFile[];
+    const file = files.find((item) => item.id === fileId);
     if (!file) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
     const version = file.version ?? 1;
     const etag = version > 1 ? `"${file.id}-v${version}"` : `"${file.id}"`;
@@ -1363,7 +1550,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       mimeType: file.mimeType,
       version,
       etag,
-      r2Key: this.lookupFileBlobKey(meeting.id, file),
+      r2Key: meta.r2_key ?? r2FileKey(meta.id, file.id, version),
     };
   }
 
@@ -1432,9 +1619,11 @@ export class MeetingDurableObject extends DurableObject<Env> {
     });
     // 若下文 R2 清理出现临时抖动，60 秒后 Alarm 将幂等续删直至彻底完成
     await this.ctx.storage.setAlarm(now + DESTROY_RETRY_ALARM_MS);
+    this.lastScheduledAlarmMs = null;
+    this.lastAlarmArchivedAt = null;
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        ws.send(JSON.stringify({ type: 'revoked' }));
+        ws.send(REVOKED_PAYLOAD);
         ws.close(4001, closeReason);
       } catch {
         // 忽略已断开连接
@@ -1444,6 +1633,9 @@ export class MeetingDurableObject extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.schemaReady = false;
+    this.hasPendingDeletes = null;
+    this.lastScheduledAlarmMs = null;
+    this.lastAlarmArchivedAt = null;
   }
 
   override async alarm(): Promise<void> {
@@ -1456,6 +1648,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
     const deadline = this.computeExpirationMs(meeting);
     if (Date.now() < deadline) {
       await this.ctx.storage.setAlarm(deadline);
+      this.lastScheduledAlarmMs = deadline;
+      this.lastAlarmArchivedAt = meeting.archived_at;
       await this.deleteR2KeysBestEffort();
       return;
     }
@@ -1517,7 +1711,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       if (request.method === 'POST' && path === '/internal/create') {
         const body = await request.json() as { meetingId: string; title: string };
         const created = this.handleCreate(body.meetingId, body.title);
-        await this.scheduleRetentionAlarm(created.meeting);
+        await this.scheduleRetentionAlarm(created.meeting, true);
         return jsonResponse({
           meetingId: created.meeting.id,
           token: created.token,
@@ -1529,7 +1723,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       if (request.method === 'POST' && path === '/internal/import-structured') {
         const body = await request.json() as { meetingId: string; payload: StructuredImportRequest };
         const created = this.handleStructuredImport(body.meetingId, body.payload);
-        await this.scheduleRetentionAlarm(created.meeting);
+        await this.scheduleRetentionAlarm(created.meeting, true);
         return jsonResponse({
           meetingId: created.meeting.id,
           token: created.token,
@@ -1542,8 +1736,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
       if (request.method === 'POST' && path === '/internal/recover') {
         const body = await request.json() as { meetingId: string; recoveryKey: string; attempt?: string };
         const recovered = this.handleRecover(body.meetingId, body.recoveryKey, body.attempt);
+        if (recovered.rotated) this.broadcastUpdates(recovered.meeting);
         await this.scheduleRetentionAlarm(recovered.meeting);
-        if (recovered.rotated) this.broadcastUpdates();
         return jsonResponse({
           meetingId: recovered.meeting.id,
           token: recovered.token,
@@ -1555,8 +1749,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
       if (request.method === 'POST' && path === '/internal/invites/redeem') {
         const body = await request.json() as { token: string; attempt?: string };
         const redeemed = this.handleRedeemInvite(body.token, body.attempt);
+        if (redeemed.replacedVoter) this.broadcastUpdates(redeemed.meeting);
         await this.scheduleRetentionAlarm(redeemed.meeting);
-        if (redeemed.replacedVoter) this.broadcastUpdates();
         return jsonResponse({
           meetingId: redeemed.meeting.id,
           token: redeemed.token,
@@ -1579,9 +1773,11 @@ export class MeetingDurableObject extends DurableObject<Env> {
         const body = await request.json() as CommandRequest;
         const result = this.handleCommand(token, body);
         if (result.changed) {
-          await this.scheduleRetentionAlarm(result.meeting);
-          this.broadcastUpdates();
-          await this.deleteR2KeysBestEffort(result.deletedR2Keys);
+          this.broadcastUpdates(result.meeting);
+          await this.scheduleRetentionAlarm(result.meeting, result.lifecycleChanged);
+          if (this.hasPendingDeletes !== false) {
+            this.ctx.waitUntil(this.deleteR2KeysBestEffort());
+          }
         }
         return jsonResponse({ snapshot: result.snapshot });
       }
@@ -1627,8 +1823,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
       const deviceDelete = path.match(/^\/internal\/devices\/([^/]+)$/);
       if (deviceDelete && request.method === 'DELETE') {
         const meeting = this.handleRevokeDevice(token, decodePathParam(deviceDelete[1]!));
+        this.broadcastUpdates(meeting);
         await this.scheduleRetentionAlarm(meeting);
-        this.broadcastUpdates();
         return new Response(null, { status: 204 });
       }
 
@@ -1672,9 +1868,11 @@ export class MeetingDurableObject extends DurableObject<Env> {
           fileId: string; r2Key: string; name: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number;
         };
         const committed = this.handleCommitUpload(token, body);
+        this.broadcastUpdates(committed.meeting);
         await this.scheduleRetentionAlarm(committed.meeting);
-        this.broadcastUpdates();
-        await this.deleteR2KeysBestEffort();
+        if (this.hasPendingDeletes !== false) {
+          this.ctx.waitUntil(this.deleteR2KeysBestEffort());
+        }
         return jsonResponse({ file: committed.file, snapshot: committed.snapshot }, 201);
       }
 
@@ -1691,9 +1889,11 @@ export class MeetingDurableObject extends DurableObject<Env> {
             expectedOldVersion: number; r2Key: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number;
           };
           const committed = this.handleCommitReplace(token, fileId, body);
+          this.broadcastUpdates(committed.meeting);
           await this.scheduleRetentionAlarm(committed.meeting);
-          this.broadcastUpdates();
-          await this.deleteR2KeysBestEffort([committed.oldR2Key]);
+          if (this.hasPendingDeletes !== false) {
+            this.ctx.waitUntil(this.deleteR2KeysBestEffort());
+          }
           return jsonResponse({ file: committed.file, snapshot: committed.snapshot });
         }
         const body = await request.json() as { download?: boolean };

@@ -28,6 +28,7 @@ const editError = ref('')
 const LEGACY_TIMER_ID = '00000000-0000-4000-8000-000000000002'
 const expiredNotices = ref<Array<{ id: string; label: string }>>([])
 const previouslyRunning = new Set<string>()
+let nextDeadlineMs = Infinity
 
 function isRunning(timer: StandaloneTimer) {
   return typeof timer.deadlineMs === 'number' && timer.deadlineMs > props.now
@@ -66,40 +67,76 @@ const filteredTimers = computed(() => {
   })
 })
 
-watch([() => props.timers, () => props.now], () => {
-  const liveIds = new Set(props.timers.map((item) => item.id))
+function appendExpiredNotice(
+  notices: Array<{ id: string; label: string }>,
+  timer: StandaloneTimer,
+): Array<{ id: string; label: string }> | null {
+  if (notices.some((entry) => entry.id === timer.id)) return null
+  const display = timer.label === 'Timer' ? '计时器' : timer.label
+  return [...notices, { id: timer.id, label: display }]
+}
+
+watch(() => props.timers, (timers) => {
+  const liveIds = new Set(timers.map((item) => item.id))
   for (const id of previouslyRunning) {
     if (!liveIds.has(id)) previouslyRunning.delete(id)
   }
 
   let notices = expiredNotices.value.filter((entry) => {
-    const timer = props.timers.find((item) => item.id === entry.id)
+    const timer = timers.find((item) => item.id === entry.id)
     return Boolean(timer && isFinished(timer))
   })
   let noticesChanged = notices.length !== expiredNotices.value.length
+  let earliest = Infinity
 
-  for (const timer of props.timers) {
-    const running = isRunning(timer)
-    if (running) {
+  for (const timer of timers) {
+    if (isRunning(timer)) {
       previouslyRunning.add(timer.id)
+      if (timer.deadlineMs! < earliest) earliest = timer.deadlineMs!
       if (editingId.value === timer.id) cancelEdit()
     } else if (previouslyRunning.has(timer.id)) {
       previouslyRunning.delete(timer.id)
       if (isFinished(timer)) {
-        const display = timer.label === 'Timer' ? '计时器' : timer.label
-        if (!notices.some((entry) => entry.id === timer.id)) {
-          notices = [...notices, { id: timer.id, label: display }]
+        const updated = appendExpiredNotice(notices, timer)
+        if (updated) {
+          notices = updated
           noticesChanged = true
         }
       }
     }
   }
 
+  nextDeadlineMs = earliest
   if (editingId.value && !liveIds.has(editingId.value)) {
     cancelEdit()
   }
   if (noticesChanged) expiredNotices.value = notices
 }, { immediate: true })
+
+watch(() => props.now, (now) => {
+  if (previouslyRunning.size === 0 || now < nextDeadlineMs) return
+  let notices = expiredNotices.value
+  let noticesChanged = false
+  let earliest = Infinity
+
+  for (const timer of props.timers) {
+    if (typeof timer.deadlineMs === 'number' && timer.deadlineMs > now) {
+      if (timer.deadlineMs < earliest) earliest = timer.deadlineMs
+    } else if (previouslyRunning.has(timer.id)) {
+      previouslyRunning.delete(timer.id)
+      if (isFinished(timer)) {
+        const updated = appendExpiredNotice(notices, timer)
+        if (updated) {
+          notices = updated
+          noticesChanged = true
+        }
+      }
+    }
+  }
+
+  nextDeadlineMs = earliest
+  if (noticesChanged) expiredNotices.value = notices
+})
 
 function toDurationMs(min: number, sec: number) {
   if (!Number.isInteger(min) || !Number.isInteger(sec) || min < 0 || sec < 0 || sec > 59) return NaN

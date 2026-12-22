@@ -2,7 +2,7 @@
 import type { RenderTask } from 'pdfjs-dist'
 import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { meetingPath, type MeetingFileKind } from './api'
-import { loadPdfFromUrl, renderPdfPage, type LoadedPdf } from './pdf'
+import { consumePdfHandoff, loadPdfFromBytes, loadPdfFromUrl, renderPdfPage, type LoadedPdf } from './pdf'
 
 const props = defineProps<{
   meetingId: string
@@ -146,6 +146,7 @@ async function draw() {
     if (sequence !== renderSequence || props.kind !== 'pdf' || !loadedPdf.value || !canvas.value || !container.value) return
   }
   const rect = container.value.getBoundingClientRect()
+  recordObservedSize(rect)
   const width = rect.width || (props.projection ? window.innerWidth : 720)
   const height = rect.height || (props.projection ? window.innerHeight * 0.8 : 480)
   const run = (async () => {
@@ -213,13 +214,18 @@ watch([contentUrl, () => props.kind], async ([url, kind]) => {
   const controller = new AbortController()
   fetchController = controller
   try {
-    const loaded = await loadPdfFromUrl(url, controller.signal)
+    const handoff = consumePdfHandoff(props.meetingId, props.fileId, props.version)
+    const loaded = handoff
+      ? await loadPdfFromBytes(handoff, controller.signal)
+      : await loadPdfFromUrl(url, controller.signal)
     if (sequence !== loadSequence) {
       await loaded.destroy().catch(() => {})
       return
     }
     loadedPdf.value = loaded
     loading.value = false
+    await nextTick()
+    if (sequence !== loadSequence) return
     await draw()
   } catch {
     if (sequence === loadSequence) {
@@ -240,11 +246,30 @@ watch([() => props.page, canvas], () => {
 }, { flush: 'post' })
 
 let observer: ResizeObserver | undefined
+let observedElement: HTMLElement | null = null
+let lastObservedWidth = 0
+let lastObservedHeight = 0
+
+function recordObservedSize(rect: DOMRectReadOnly | DOMRect) {
+  lastObservedWidth = Math.round(rect.width)
+  lastObservedHeight = Math.round(rect.height)
+}
+
 watch(container, (element, previous) => {
   if (previous) observer?.unobserve(previous)
   clearResizeTimer()
+  observedElement = element
+  lastObservedWidth = 0
+  lastObservedHeight = 0
   if (element && typeof ResizeObserver !== 'undefined') {
     observer ??= new ResizeObserver(() => {
+      if (!observedElement) return
+      const rect = observedElement.getBoundingClientRect()
+      const width = Math.round(rect.width)
+      const height = Math.round(rect.height)
+      if (width === lastObservedWidth && height === lastObservedHeight) return
+      lastObservedWidth = width
+      lastObservedHeight = height
       clearResizeTimer()
       resizeTimer = window.setTimeout(() => {
         resizeTimer = undefined

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { expectedReleaseFiles } from '../common/release-meta.mjs';
 import { prepareReleaseAssets } from './prepare-release.mjs';
 import { parseVerifyArgs } from './verify-version.mjs';
@@ -88,4 +90,33 @@ test('parseVerifyArgs validates flags and rejects empty or unknown options', () 
   assert.throws(() => parseVerifyArgs(['--tag='], {}), /cannot be empty/);
   assert.throws(() => parseVerifyArgs(['--tag'], {}), /Missing value/);
   assert.throws(() => parseVerifyArgs(['--unknown'], {}), /Unknown argument/);
+});
+
+test('desktop/package.mjs rejects unknown flags and accepts --no-archive and CONSOLE_LITE_SKIP_ARCHIVE=1', () => {
+  const packageScript = fileURLToPath(new URL('../desktop/package.mjs', import.meta.url));
+  const baseEnv = { ...process.env };
+  delete baseEnv.CONSOLE_LITE_SKIP_ARCHIVE;
+  delete baseEnv.CONSOLE_LITE_BUILD_INSTALLER;
+
+  const unknown = spawnSync(process.execPath, [packageScript, '--bogus', 'linux', 'x64'], {
+    encoding: 'utf8',
+    env: baseEnv,
+    windowsHide: true,
+  });
+  assert.notEqual(unknown.status, 0);
+  assert.match(unknown.stderr, /Unknown packaging option: --bogus/);
+
+  for (const [args, env] of [
+    [['--no-archive', 'linux', 'x64'], baseEnv],
+    [['--installer', '--no-archive', 'linux', 'x64'], baseEnv],
+    [['linux', 'x64'], { ...baseEnv, CONSOLE_LITE_SKIP_ARCHIVE: '1' }],
+  ]) {
+    const result = spawnSync(process.execPath, [packageScript, ...args], {
+      encoding: 'utf8',
+      env,
+      windowsHide: true,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Build on Windows or macOS/);
+  }
 });

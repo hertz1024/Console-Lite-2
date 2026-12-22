@@ -90,6 +90,9 @@ function createController() {
   controller.on('page-title-updated', (event) => event.preventDefault());
   controller.once('ready-to-show', () => controller?.show());
   controller.on('closed', () => {
+    connectSeq += 1;
+    activeConnectSeq = 0;
+    autoConnectUrl = '';
     controller = null;
     projector?.close();
   });
@@ -104,26 +107,30 @@ function safeUrl(value) {
   }
 }
 
-let connecting = false;
+let connectSeq = 0;
+let activeConnectSeq = 0;
+let autoConnectUrl = '';
 let pendingDisplayMove = null;
 
 async function connect(value) {
-  if (connecting) return '正在连接服务器，请稍候。';
+  if (activeConnectSeq !== 0) return '正在连接服务器，请稍候。';
   let url;
   try {
     url = connectionUrl(value);
   } catch {
     return '请使用 HTTPS 服务器地址或有效的会议邀请链接。';
   }
-  connecting = true;
+  const seq = ++connectSeq;
+  activeConnectSeq = seq;
   const previousOrigin = origin;
   try {
     const health = await net.fetch(new URL('/api/health', url).href, { redirect: 'error', signal: AbortSignal.timeout(5000) });
     if (!health.ok || (await health.json()).status !== 'ok') throw new Error('Service unavailable');
-    if (!controller || controller.isDestroyed()) return null;
+    if (seq !== connectSeq || !controller || controller.isDestroyed()) return null;
     if (previousOrigin && previousOrigin !== url.origin) projector?.close();
     origin = url.origin;
     await controller.loadURL(url.href);
+    if (seq !== connectSeq) return null;
     const savedEndpoint = safeUrl(settings.endpoint);
     if (!savedEndpoint || savedEndpoint.origin !== url.origin) {
       remember('controller', undefined);
@@ -133,10 +140,11 @@ async function connect(value) {
     rememberMeeting('controller', url.href);
     return null;
   } catch {
+    if (seq !== connectSeq) return null;
     origin = previousOrigin;
     return '无法连接 Console Lite 云端服务，请检查地址和网络。';
   } finally {
-    connecting = false;
+    if (activeConnectSeq === seq) activeConnectSeq = 0;
   }
 }
 
@@ -221,6 +229,9 @@ function makeMenu() {
     { label: '会议', submenu: [
       { label: '连接服务器…', accelerator: 'CmdOrCtrl+O', click: () => {
         if (!controller) createController();
+        connectSeq += 1;
+        activeConnectSeq = 0;
+        autoConnectUrl = '';
         problem = '';
         void controller.loadFile(launcher);
       } },
@@ -244,9 +255,12 @@ function makeMenu() {
 const fromLauncher = (event) => event.sender === controller?.webContents
   && event.senderFrame === event.sender.mainFrame
   && isLauncherFrameUrl(event.senderFrame?.url, launcher);
-ipcMain.handle('cloud:current', (event) => fromLauncher(event)
-  ? { endpoint: settings.endpoint || '', defaultOrigin, problem }
-  : null);
+ipcMain.handle('cloud:current', (event) => {
+  if (!fromLauncher(event)) return null;
+  const autoConnect = autoConnectUrl;
+  autoConnectUrl = '';
+  return { endpoint: settings.endpoint || '', defaultOrigin, problem, autoConnect };
+});
 ipcMain.handle('cloud:connect', (event, value) => fromLauncher(event) ? connect(value) : null);
 ipcMain.handle('cloud:save-record', async (event, path, name, contents) => {
   const win = controller;
@@ -308,18 +322,29 @@ ipcMain.handle('cloud:save-record', async (event, path, name, contents) => {
 async function startWindow() {
   createController();
   const saved = settings.controller ?? settings.endpoint;
-  if (saved) problem = await connect(saved);
-  if (!saved || problem) await controller.loadFile(launcher);
+  const seq = ++connectSeq;
+  activeConnectSeq = 0;
+  problem = '';
+  autoConnectUrl = saved || '';
+  await controller.loadFile(launcher);
+  if (seq !== connectSeq) autoConnectUrl = '';
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.whenReady().then(async () => {
+    const [builtRaw, settingsRaw] = await Promise.all([
+      app.isPackaged ? readFile(buildConfigPath, 'utf8').catch(() => null) : Promise.resolve(null),
+      readFile(settingsPath, 'utf8').catch(() => null),
+    ]);
     if (app.isPackaged) {
-      try {
-        const built = JSON.parse(await readFile(buildConfigPath, 'utf8'));
-        defaultOrigin = normalizeDefaultOrigin(built?.defaultOrigin);
-      } catch {
+      if (builtRaw !== null) {
+        try {
+          defaultOrigin = normalizeDefaultOrigin(JSON.parse(builtRaw)?.defaultOrigin);
+        } catch {
+          defaultOrigin = '';
+        }
+      } else {
         defaultOrigin = '';
       }
     } else if (process.env.CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN) {
@@ -329,10 +354,12 @@ else {
         defaultOrigin = '';
       }
     }
-    try {
-      Object.assign(settings, parseSavedConnection(JSON.parse(await readFile(settingsPath, 'utf8'))));
-    } catch {
-      // First launch has no saved endpoint.
+    if (settingsRaw !== null) {
+      try {
+        Object.assign(settings, parseSavedConnection(JSON.parse(settingsRaw)));
+      } catch {
+        // First launch has no saved endpoint.
+      }
     }
     initialized = true;
     makeMenu();

@@ -134,10 +134,60 @@ function noticesAndPdfBuildPlugin(): Plugin {
   };
 }
 
+function fontPreloadPlugin(): Plugin {
+  const preloadTargets = [
+    /^assets\/noto-sans-sc-interface-[^/]+\.woff2$/,
+    /^assets\/material-[^/]+\.woff2$/,
+  ];
+  return {
+    name: 'console-lite-font-preload',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler(_html, ctx) {
+        const bundle = ctx.bundle;
+        if (!bundle) return [];
+        const hrefs: string[] = [];
+        for (const fileName of Object.keys(bundle).sort()) {
+          if (preloadTargets.some((pattern) => pattern.test(fileName))) {
+            hrefs.push(`/${fileName}`);
+          }
+        }
+        return hrefs.map((href) => ({
+          tag: 'link',
+          attrs: {
+            rel: 'preload',
+            as: 'font',
+            type: 'font/woff2',
+            href,
+            crossorigin: '',
+          },
+          injectTo: 'head',
+        }));
+      },
+    },
+  };
+}
+
 export default defineConfig({
   root,
-  plugins: [vue(), pdfAssetsPlugin(), noticesAndPdfBuildPlugin()],
-  build: { outDir, emptyOutDir: true },
+  plugins: [vue(), pdfAssetsPlugin(), noticesAndPdfBuildPlugin(), fontPreloadPlugin()],
+  build: {
+    outDir,
+    emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vue',
+              test: /[\\/]node_modules[\\/](?:vue|@vue)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/api': { target: process.env.CONSOLE_API_URL ?? 'http://127.0.0.1:3000' },

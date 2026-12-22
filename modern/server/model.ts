@@ -392,7 +392,11 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
     ...snapshot, draft, timers, speakerLists, seats, rosterRevision: snapshot.rosterRevision + Number(rosterChanged),
     revision: snapshot.revision + 1, serverNow: now,
   };
-  const attendance = getAttendance(seats);
+  const attendance = seats.length === 0
+    ? undefined
+    : seats === snapshot.seats && snapshot.attendance !== undefined
+      ? snapshot.attendance
+      : getAttendance(seats);
   if (attendance) next.attendance = attendance;
   else delete next.attendance;
 

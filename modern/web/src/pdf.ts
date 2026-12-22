@@ -42,9 +42,40 @@ async function loadPdfJs(): Promise<PdfJsModule> {
   return enginePromise
 }
 
-export async function inspectPdfPages(file: File): Promise<number> {
+const pendingPdfBytes = new Map<string, ArrayBuffer>()
+const MAX_PENDING_PDF_HANDOFFS = 4
+
+function pdfHandoffKey(meetingId: string, fileId: string, version = 1): string {
+  return `${meetingId}\0${fileId}\0${version}`
+}
+
+export function stashPdfHandoff(meetingId: string, fileId: string, version: number | undefined, bytes: ArrayBuffer): void {
+  const key = pdfHandoffKey(meetingId, fileId, version)
+  pendingPdfBytes.delete(key)
+  while (pendingPdfBytes.size >= MAX_PENDING_PDF_HANDOFFS) {
+    const oldest = pendingPdfBytes.keys().next().value
+    if (oldest === undefined) break
+    pendingPdfBytes.delete(oldest)
+  }
+  pendingPdfBytes.set(key, bytes)
+}
+
+export function consumePdfHandoff(meetingId: string, fileId: string, version: number | undefined): ArrayBuffer | null {
+  const key = pdfHandoffKey(meetingId, fileId, version)
+  const bytes = pendingPdfBytes.get(key)
+  if (!bytes) return null
+  pendingPdfBytes.delete(key)
+  return bytes
+}
+
+export function clearPdfHandoffs(): void {
+  pendingPdfBytes.clear()
+}
+
+export async function inspectPdfPages(source: File | ArrayBuffer): Promise<number> {
   const pdfjs = await loadPdfJs()
-  const data = new Uint8Array(await file.arrayBuffer())
+  const raw = source instanceof ArrayBuffer ? source.slice(0) : await source.arrayBuffer()
+  const data = new Uint8Array(raw)
   const task = pdfjs.getDocument(pdfDocumentOptions(data))
   try {
     const doc = await task.promise
@@ -54,11 +85,8 @@ export async function inspectPdfPages(file: File): Promise<number> {
   }
 }
 
-export async function loadPdfFromUrl(url: string, signal?: AbortSignal): Promise<LoadedPdf> {
-  const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal })
-  if (!response.ok) throw new ApiError(response.status)
+async function openPdfData(data: Uint8Array, signal?: AbortSignal): Promise<LoadedPdf> {
   const pdfjs = await loadPdfJs()
-  const data = new Uint8Array(await response.arrayBuffer())
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   const task = pdfjs.getDocument(pdfDocumentOptions(data))
   try {
@@ -72,6 +100,17 @@ export async function loadPdfFromUrl(url: string, signal?: AbortSignal): Promise
     await task.destroy().catch(() => {})
     throw error
   }
+}
+
+export async function loadPdfFromBytes(bytes: ArrayBuffer, signal?: AbortSignal): Promise<LoadedPdf> {
+  return openPdfData(new Uint8Array(bytes), signal)
+}
+
+export async function loadPdfFromUrl(url: string, signal?: AbortSignal): Promise<LoadedPdf> {
+  const response = await fetch(url, { credentials: 'same-origin', cache: 'no-cache', signal })
+  if (!response.ok) throw new ApiError(response.status)
+  const data = new Uint8Array(await response.arrayBuffer())
+  return openPdfData(data, signal)
 }
 
 export async function renderPdfPage(

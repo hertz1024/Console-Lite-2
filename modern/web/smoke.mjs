@@ -42,6 +42,7 @@ const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const executablePath = process.env.CONSOLE_LITE_BROWSER || (existsSync(edge) ? edge : undefined);
 let server;
 let browser;
+let browserLaunch;
 let controllerApplication;
 let profiles;
 const applications = [];
@@ -201,6 +202,31 @@ async function seatTerminal(owner, seat, native = false) {
   return page;
 }
 
+async function assertIconFontLoaded(page) {
+  const result = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const faces = [...document.fonts].filter((face) => face.family.replace(/^['"]|['"]$/g, '') === 'Material Icons');
+    const loaded = faces.some((face) => face.status === 'loaded');
+    const failed = faces.filter((face) => face.status === 'error').map((face) => face.family);
+    const icons = [...document.querySelectorAll('.material-icons')].filter((el) => el.getClientRects().length > 0);
+    const badIcons = icons
+      .filter((el) => {
+        const style = getComputedStyle(el);
+        if (style.visibility === 'hidden') return false;
+        const width = el.getBoundingClientRect().width;
+        const fontSize = parseFloat(style.fontSize) || 24;
+        return width <= 0 || width > fontSize * 1.35;
+      })
+      .map((el) => el.textContent?.trim() ?? '');
+    return { faceCount: faces.length, loaded, failed, iconCount: icons.length, badIcons };
+  });
+  assert.ok(result.faceCount > 0, 'Material Icons @font-face is registered.');
+  assert.deepEqual(result.failed, [], 'Material Icons font failed to load.');
+  assert.ok(result.iconCount > 0, 'Expected visible Material Icons elements on page.');
+  assert.equal(result.loaded, true, 'Material Icons font finished loading.');
+  assert.deepEqual(result.badIcons, [], 'Material Icons ligatures collapsed to glyph width.');
+}
+
 async function capture(page, name, mask) {
   if (!evidence) return;
   await page.evaluate(() => document.fonts.ready);
@@ -237,10 +263,18 @@ async function download(page, label) {
 
 try {
   if (evidence) await mkdir(evidence, { recursive: true });
-  await admin.query('create schema ' + schema);
-  await migrate(pool);
-  const origin = await startServer();
-  browser = await chromium.launch({ executablePath, args: testArgs });
+  browserLaunch = chromium.launch({ executablePath, args: testArgs }).then((launched) => {
+    browser = launched;
+    return launched;
+  });
+  const [origin] = await Promise.all([
+    (async () => {
+      await admin.query('create schema ' + schema);
+      await migrate(pool);
+      return startServer();
+    })(),
+    browserLaunch,
+  ]);
   let owner;
   if (cloudExecutable) {
     const native = await nativeDevice(origin);
@@ -258,6 +292,7 @@ try {
   await owner.getByLabel('委员会名').fill(committee);
   await button(owner.locator('.entry-form'), '创建委员会').click();
   await owner.getByRole('heading', { name: committee }).waitFor();
+  await assertIconFontLoaded(owner);
   if (controllerApplication) await checkNativeResize(controllerApplication, owner, '.workspace h1');
   const meetingId = new URLSearchParams(new URL(owner.url()).hash.slice(1)).get('meeting');
   const recoveryKey = await owner.getByLabel('恢复密钥', { exact: true }).inputValue();
@@ -388,6 +423,7 @@ try {
   await projector.locator('.screen-current').getByText('法国', { exact: true }).waitFor();
   await projector.locator('.screen-next').getByText('巴西', { exact: true }).waitFor();
   await projector.getByLabel('发言倒计时').getByRole('timer').first().waitFor();
+  await assertIconFontLoaded(projector);
 
   await button(owner, '发言名单列表').click();
   await button(owner, '新建发言名单').click();
@@ -425,10 +461,14 @@ try {
   assert.equal(await button(owner, '删除名单').isDisabled(), true);
   if (!controllerApplication) {
     const viewport = owner.viewportSize();
-    await owner.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await owner.setViewportSize(viewport);
-    await checkProjectionLayout(projector, '.projected-queue', '.screen-footer');
+    await Promise.all([
+      (async () => {
+        await owner.setViewportSize({ width: 390, height: 844 });
+        assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await owner.setViewportSize(viewport);
+      })(),
+      checkProjectionLayout(projector, '.projected-queue', '.screen-footer'),
+    ]);
   }
   await navigate(owner, '主页');
   await owner.locator('.home-view').getByRole('button', { name: /主发言名单/ }).waitFor();
@@ -479,10 +519,14 @@ try {
   assert.notEqual(page2Data, page1Data, 'PDF page 2 renders different content from page 1');
   if (!controllerApplication) {
     const viewport = owner.viewportSize();
-    await owner.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await owner.setViewportSize(viewport);
-    await checkProjectionLayout(projector, '.projected-file-media', '.screen-footer');
+    await Promise.all([
+      (async () => {
+        await owner.setViewportSize({ width: 390, height: 844 });
+        assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await owner.setViewportSize(viewport);
+      })(),
+      checkProjectionLayout(projector, '.projected-file-media', '.screen-footer'),
+    ]);
   }
   await button(owner, '文件列表').click();
   await owner.getByRole('list', { name: '会议资料列表' }).getByRole('button', { name: /会场图\.png/ }).click();
@@ -610,14 +654,17 @@ try {
   const brazilUrl = await batchPanel.getByLabel('巴西 邀请链接').inputValue();
   const mexicoUrl = await batchPanel.getByLabel('墨西哥 邀请链接').inputValue();
   assert.notEqual(brazilUrl, mexicoUrl);
-  const brazil = await device();
-  await brazil.goto(brazilUrl);
-  await button(brazil, '确认加入').click();
-  await brazil.getByRole('heading', { name: '巴西', exact: true }).waitFor();
-  const mexico = await device();
-  await mexico.goto(mexicoUrl);
-  await button(mexico, '确认加入').click();
-  await mexico.getByRole('heading', { name: '墨西哥', exact: true }).waitFor();
+  const joinSeat = async (url, seatName) => {
+    const page = await device();
+    await page.goto(url);
+    await button(page, '确认加入').click();
+    await page.getByRole('heading', { name: seatName, exact: true }).waitFor();
+    return page;
+  };
+  const [brazil, mexico] = await Promise.all([
+    joinSeat(brazilUrl, '巴西'),
+    joinSeat(mexicoUrl, '墨西哥'),
+  ]);
   await button(batchPanel, '关闭').click();
   await navigate(owner, '投票');
   await button(owner, '投票列表').click();
@@ -754,8 +801,10 @@ try {
   await owner.getByText('会议已重新开放。').waitFor();
   await button(editor, '编辑名单').and(editor.locator('button:enabled')).waitFor();
   if (!controllerApplication) {
-    await checkAdaptiveLayout(owner, '.workspace h1', '.view-nav button');
-    await checkProjectionLayout(projector, '.projected-vote-progress', '.screen-footer');
+    await Promise.all([
+      checkAdaptiveLayout(owner, '.workspace h1', '.view-nav button'),
+      checkProjectionLayout(projector, '.projected-vote-progress', '.screen-footer'),
+    ]);
   }
 
   const recovering = controllerApplication ? (await nativeDevice(origin)).page : await device();
@@ -798,7 +847,10 @@ try {
   assert.deepEqual(problems, []);
   console.log(`Cloud ${controllerApplication ? 'desktop' : 'browser'} smoke passed over ${tls ? 'HTTPS' : 'HTTP'} (invites, roster conflicts, speaker lists, files, ballots, projection recovery, records, backup, owner recovery retry and delete).`);
 } finally {
-  for (const app of applications.reverse()) await app.close();
+  await Promise.all(applications.splice(0).reverse().map((app) => app.close()));
+  if (!browser && browserLaunch) {
+    await browserLaunch.catch(() => {});
+  }
   await browser?.close();
   await stopServer();
   await pool.end();

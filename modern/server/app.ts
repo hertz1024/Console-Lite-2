@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 import { ZodError } from 'zod';
 import {
   accessRequired, AppError, commandBody, createBatchInvitesBody, createInviteBody, createMeetingBody,
-  id, recoverMeetingBody, redeemInviteBody, replaceFileQuery, uploadFileQuery, voteRoundNumber, type Snapshot,
+  id, recoverMeetingBody, redeemInviteBody, replaceFileQuery, uploadFileQuery, voteRoundNumber, type Snapshot, type VoterSnapshot,
 } from './model.js';
 import {
   assertCanUpload, changeInvite, createBatchInvites, createInvite, createMeeting, deleteMeeting, executeCommand,
@@ -14,7 +14,7 @@ import {
 import { maxFileBytes, maxMeetingFileBytes } from './files.js';
 import { createRateLimiter } from './ratelimit.js';
 import { ballotCsv, meetingRecordHtml } from './records.js';
-import { MeetingUpdates } from './updates.js';
+import { formatSnapshotFrame, MeetingUpdates } from './updates.js';
 
 const cookieName = 'console_grant';
 const cookieLifetime = 365 * 24 * 60 * 60 * 1_000;
@@ -61,12 +61,45 @@ function requireToken(request: Request): string {
   return token;
 }
 
-function sendSnapshot(response: Response, snapshot: Snapshot) {
+type VoterView = {
+  title: string;
+  seat: string;
+  seatId: string | undefined;
+  archivedAt: number | undefined;
+  activeBallot: VoterSnapshot['activeBallot'];
+};
+
+type SseStream = {
+  response: Response;
+  cleanup: () => void;
+  backpressureMisses: number;
+};
+
+function sameActiveBallot(a: VoterSnapshot['activeBallot'], b: VoterSnapshot['activeBallot']): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.voteId === b.voteId
+    && a.title === b.title
+    && a.round === b.round
+    && a.ballot === b.ballot
+    && a.version === b.version;
+}
+
+function sameVoterView(prev: VoterView | undefined, next: VoterSnapshot): boolean {
+  if (!prev) return false;
+  return prev.title === next.title
+    && prev.seat === next.seat
+    && prev.seatId === next.seatId
+    && prev.archivedAt === next.archivedAt
+    && sameActiveBallot(prev.activeBallot, next.activeBallot);
+}
+
+function sendSnapshot(response: Response, snapshot: Snapshot, frame?: string) {
   if (response.writableLength > 512 * 1024) {
     response.destroy();
     return;
   }
-  response.write(`id: ${snapshot.revision}\nevent: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+  response.write(frame ?? formatSnapshotFrame(snapshot));
 }
 
 async function streamSnapshots(
@@ -76,16 +109,20 @@ async function streamSnapshots(
   token: string,
   response: Response,
   release: () => void,
+  registerHeartbeat: (stream: SseStream) => void,
+  unregisterHeartbeat: (stream: SseStream) => void,
 ) {
   let revision = -1;
   let buffered: Snapshot | null | undefined;
-  let voterView: string | undefined;
-  let heartbeat: NodeJS.Timeout | undefined;
+  let bufferedFrame: (() => string) | undefined;
+  let voterView: VoterView | undefined;
+  let stream: SseStream | undefined;
 
-  function receive(snapshot: Snapshot | null) {
+  function receive(snapshot: Snapshot | null, getFrame?: () => string) {
     if (response.destroyed || response.writableEnded) return;
     if (!response.headersSent) {
       buffered = snapshot;
+      bufferedFrame = getFrame;
       return;
     }
     if (!snapshot) {
@@ -95,11 +132,16 @@ async function streamSnapshots(
     if (snapshot.revision <= revision) return;
     revision = snapshot.revision;
     if (snapshot.role === 'voter') {
-      const view = JSON.stringify([snapshot.title, snapshot.seat, snapshot.archivedAt, snapshot.activeBallot]);
-      if (view === voterView) return;
-      voterView = view;
+      if (sameVoterView(voterView, snapshot)) return;
+      voterView = {
+        title: snapshot.title,
+        seat: snapshot.seat,
+        seatId: snapshot.seatId,
+        archivedAt: snapshot.archivedAt,
+        activeBallot: snapshot.activeBallot,
+      };
     }
-    sendSnapshot(response, snapshot);
+    sendSnapshot(response, snapshot, getFrame?.());
   }
 
   if (response.destroyed || response.writableEnded) {
@@ -119,7 +161,10 @@ async function streamSnapshots(
     if (cleanedUp) return;
     cleanedUp = true;
     subscription.unsubscribe();
-    clearInterval(heartbeat);
+    if (stream) {
+      unregisterHeartbeat(stream);
+      stream = undefined;
+    }
     release();
   };
   response.once('close', cleanup);
@@ -141,8 +186,11 @@ async function streamSnapshots(
       return;
     }
     if (buffered === null) throw accessRequired();
-    const latest = buffered && buffered.revision > initial.revision ? buffered : initial;
+    const useBuffered = Boolean(buffered && buffered.revision > initial.revision);
+    const latest = useBuffered ? buffered! : initial;
+    const latestFrame = useBuffered ? bufferedFrame : undefined;
     buffered = undefined;
+    bufferedFrame = undefined;
     response.set({
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-store, no-transform',
@@ -150,29 +198,13 @@ async function streamSnapshots(
     });
     response.flushHeaders();
     response.write('retry: 1000\n\n');
-    receive(latest);
+    receive(latest, latestFrame);
     if (cleanedUp || response.destroyed || response.writableEnded) {
       cleanup();
       return;
     }
-    let backpressureMisses = 0;
-    heartbeat = setInterval(() => {
-      if (cleanedUp || response.destroyed || response.writableEnded) {
-        cleanup();
-        return;
-      }
-      if (response.writableNeedDrain) {
-        backpressureMisses += 1;
-        // 连续 3 次心跳均无法写空缓冲，视为半开僵尸连接并主动回收
-        if (backpressureMisses >= 3) {
-          response.destroy();
-          cleanup();
-        }
-        return;
-      }
-      backpressureMisses = 0;
-      response.write(': keepalive\n\n');
-    }, 15_000);
+    stream = { response, cleanup, backpressureMisses: 0 };
+    registerHeartbeat(stream);
   } catch (error) {
     cleanup();
     if (!response.destroyed) throw error;
@@ -200,6 +232,40 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
   let totalSse = 0;
   const sseByIp = new Map<string, number>();
   const sseByMeeting = new Map<string, number>();
+  const activeStreams = new Set<SseStream>();
+  let heartbeatTimer: NodeJS.Timeout | undefined;
+  const registerHeartbeat = (stream: SseStream) => {
+    activeStreams.add(stream);
+    if (heartbeatTimer) return;
+    heartbeatTimer = setInterval(() => {
+      for (const item of activeStreams) {
+        const { response } = item;
+        if (response.destroyed || response.writableEnded) {
+          item.cleanup();
+          continue;
+        }
+        if (response.writableNeedDrain) {
+          item.backpressureMisses += 1;
+          // 连续 3 次心跳均无法写空缓冲，视为半开僵尸连接并主动回收
+          if (item.backpressureMisses >= 3) {
+            response.destroy();
+            item.cleanup();
+          }
+          continue;
+        }
+        item.backpressureMisses = 0;
+        response.write(': keepalive\n\n');
+      }
+    }, 15_000);
+    heartbeatTimer.unref();
+  };
+  const unregisterHeartbeat = (stream: SseStream) => {
+    activeStreams.delete(stream);
+    if (activeStreams.size === 0 && heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
 
   app.use((_request, response, next) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -378,7 +444,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
       else sseByMeeting.set(meetingId, nextMeeting);
     };
     try {
-      await streamSnapshots(pool, updates, meetingId, token, response, release);
+      await streamSnapshots(pool, updates, meetingId, token, response, release, registerHeartbeat, unregisterHeartbeat);
     } catch (error) {
       release();
       throw error;

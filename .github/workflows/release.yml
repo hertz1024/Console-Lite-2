@@ -18,6 +18,16 @@ on:
         required: false
         default: false
         type: boolean
+      full_macos_rehearsal:
+        description: 'Run the full PostgreSQL cloud desktop rehearsal on macos-15 as well (brew install postgresql@16; macOS minutes are 10x, default false)'
+        required: false
+        default: false
+        type: boolean
+      skip_linux_verify:
+        description: 'Skip the Linux verify/cloudflare jobs ONLY if the "Console Lite modern" push run on this exact SHA already passed both in full (default false = always re-verify)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -27,7 +37,102 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 极轻量前置门：只校验版本号/标签/Release 可用性（无 npm ci、无 PostgreSQL），通过后各重型 job 并行开工，
+  # 不再让 Windows/macOS 打包等待整个 Linux verify（lint、PG 测试等）。
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip_linux: ${{ steps.reuse.outputs.skip_linux }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      SHOULD_PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
+      SKIP_LINUX_VERIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_linux_verify == true }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Verify versions and check target tag/release availability
+        shell: bash
+        run: |
+          meta="$(node modern/scripts/verify-version.mjs --require-tag)"
+          version="$(node -e "console.log(JSON.parse(process.argv[1]).version)" "$meta")"
+          canonical_tag="v${version}"
+          if [ "$SHOULD_PUBLISH" = "true" ]; then
+            if gh release view "$canonical_tag" >/dev/null 2>&1; then
+              echo "GitHub Release $canonical_tag already exists." >&2
+              exit 1
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
+              tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha)"
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "Existing remote tag $canonical_tag points to $tag_sha, not current commit $GITHUB_SHA." >&2
+                exit 1
+              fi
+            fi
+          elif gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha 2>/dev/null || true)"
+            if [ -n "$tag_sha" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "Note: existing remote tag $canonical_tag points to $tag_sha, not current commit $GITHUB_SHA (dry-run)."
+            fi
+          fi
+      # 默认（含所有 push 标签发布）始终全量校验。仅当手动触发且勾选 skip_linux_verify 时，才复用同一 SHA 上
+      # master push 的 modern.yml 结果：必须同时存在成功的 verify（且其 PostgreSQL 测试与 test:cloud 步骤真的执行并成功，
+      # 而非被路径过滤跳过）与成功的 cloudflare 作业，任何一项缺失/API 失败都回退为全量校验。
+      - name: Decide whether verified Linux checks can be reused
+        id: reuse
+        shell: bash
+        run: |
+          skip=false
+          if [ "$SKIP_LINUX_VERIFY" = "true" ]; then
+            if ! runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/modern.yml/runs?head_sha=${GITHUB_SHA}&event=push&branch=master&status=success&per_page=20")"; then
+              echo "Failed to query modern.yml runs for ${RELEASE_TAG} (${GITHUB_SHA}); running full Linux verification." >&2
+              runs_json=""
+            fi
+            run_ids=""
+            if [ -n "$runs_json" ]; then
+              if ! run_ids="$(printf '%s\n' "$runs_json" | jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .conclusion == "success" and (.id | type) == "number") | .id')"; then
+                echo "Failed to parse modern.yml runs for ${RELEASE_TAG} (${GITHUB_SHA}); running full Linux verification." >&2
+                run_ids=""
+              fi
+            fi
+            for run_id in $run_ids; do
+              if ! jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100")"; then
+                echo "Failed to query jobs for modern.yml run ${run_id} (${GITHUB_SHA}); checking remaining runs." >&2
+                continue
+              fi
+              if ! verdict="$(printf '%s\n' "$jobs_json" | jq -r '
+                ([.jobs[] | select(.name == "verify" and .conclusion == "success"
+                  and any(.steps[]; .name == "Run PostgreSQL server tests (npm test)" and .conclusion == "success")
+                  and any(.steps[]; .name == "Run cloud smoke tests (test:cloud)" and .conclusion == "success"))] | length) as $verify
+                | ([.jobs[] | select(.name == "cloudflare" and .conclusion == "success")] | length) as $cloudflare
+                | if $verify > 0 and $cloudflare > 0 then "reusable" else "incomplete" end')"; then
+                echo "Failed to inspect jobs for modern.yml run ${run_id} (${GITHUB_SHA}); checking remaining runs." >&2
+                continue
+              fi
+              if [ "$verdict" = "reusable" ]; then
+                echo "Reusing fully passed Linux verify + cloudflare from modern.yml run ${run_id} for ${RELEASE_TAG} (${GITHUB_SHA})."
+                skip=true
+                break
+              fi
+              echo "modern.yml run ${run_id} for ${RELEASE_TAG} (${GITHUB_SHA}) is ${verdict}; checking remaining runs."
+            done
+            if [ "$skip" != "true" ]; then
+              echo "No fully passed modern.yml verify + cloudflare run found for ${RELEASE_TAG} (${GITHUB_SHA}); running full Linux verification."
+            fi
+          fi
+          echo "skip_linux=$skip" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: [preflight]
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_linux_verify != true || needs.preflight.outputs.skip_linux != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -48,12 +153,11 @@ jobs:
         ports:
           - 5432:5432
     env:
-      GH_TOKEN: ${{ github.token }}
       TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/console_lite_test
-      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
-      SHOULD_PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -65,49 +169,63 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix desktop --ignore-scripts
       - run: npm ci --prefix cloudflare --ignore-scripts
-      - name: Verify versions and check target tag/release availability
-        shell: bash
-        run: |
-          meta="$(npm run --silent verify:version -- --require-tag)"
-          version="$(node -e "console.log(JSON.parse(process.argv[1]).version)" "$meta")"
-          canonical_tag="v${version}"
-          if [ "$SHOULD_PUBLISH" = "true" ]; then
-            if gh release view "$canonical_tag" >/dev/null 2>&1; then
-              echo "GitHub Release $canonical_tag already exists." >&2
-              exit 1
-            fi
-            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
-              tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha)"
-              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
-                echo "Existing remote tag $canonical_tag points to $tag_sha, not current commit $GITHUB_SHA." >&2
-                exit 1
-              fi
-            fi
-          fi
       - run: npm run lint
       - run: npm run lint:deadcode
       - run: npm run audit:electron
       - run: npm run audit:deps
+      - name: Restore gitleaks tarball cache
+        id: gitleaks-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/gitleaks-cache/gitleaks_8.30.1_linux_x64.tar.gz
+          key: gitleaks-tarball-v8.30.1-${{ runner.os }}-x64
+      - name: Download gitleaks v8.30.1 tarball
+        if: steps.gitleaks-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitleaks-cache"
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks-cache/gitleaks_8.30.1_linux_x64.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+      - name: Verify checksum and extract gitleaks v8.30.1
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/gitleaks-cache/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
       - name: Run gitleaks secret scan
         shell: bash
         run: |
-          archive="$RUNNER_TEMP/gitleaks.tar.gz"
-          curl -fsSL -o "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" detect --no-git --source "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact
+          "$RUNNER_TEMP/gitleaks-bin/gitleaks" detect --no-git --source "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact
       - run: npm run check
       - run: npm run test:common
-      - run: npm test
+      - name: Run PostgreSQL server tests (npm test)
+        run: npm test
+      # build:cloud 只是单次 vite build（数秒）。独立 build-cloud 作业需要额外 runner 启动 + npm ci + 产物上传/下载，
+      # 在计费与墙钟上都不划算，且会给 cloudflare 增加串行依赖，因此各作业各自构建。
       - run: npm run build:cloud
-      - run: npm exec -- playwright install --with-deps --only-shell chromium
-      - run: npm run test:cloud
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium headless shell and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Install Playwright system dependencies (browser binaries restored from cache)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npm exec -- playwright install-deps chromium
+      - name: Run cloud smoke tests (test:cloud)
+        run: npm run test:cloud
 
   semgrep:
+    needs: [preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Run Semgrep project security rules
         shell: bash
         run: |
@@ -118,7 +236,8 @@ jobs:
             semgrep scan --config .semgrep/console-lite.yml --error --disable-version-check --metrics=off modern
 
   cloudflare:
-    needs: [verify]
+    needs: [preflight]
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_linux_verify != true || needs.preflight.outputs.skip_linux != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -126,6 +245,8 @@ jobs:
         working-directory: modern
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -140,25 +261,61 @@ jobs:
       - name: Verify cf production bundle dry-run
         working-directory: modern/cloudflare
         run: npx --no-install cf deploy --dry-run
-      - run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium headless shell and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm exec -- playwright install --with-deps --only-shell chromium
+      - name: Install Playwright system dependencies (browser binaries restored from cache)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npm exec -- playwright install-deps chromium
       - run: npm run test:cloudflare
 
   local:
-    needs: [verify]
-    runs-on: windows-2025
+    needs: [preflight]
+    # local/smoke.mjs 仅在 Windows 上探测 Edge（existsSync 守卫），其余平台回退到 Playwright 的 channel: 'chromium'
+    # （完整 Chromium，需要 `playwright install chromium`，不是 --only-shell），因此 Linux 即可，无需 2x 的 Windows 分钟。
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
         working-directory: modern
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: modern/package-lock.json
       - run: npm ci
+      - name: Restore Playwright browser cache (full Chromium)
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-full-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npm exec -- playwright install --with-deps chromium
+      - name: Install Playwright system dependencies (browser binaries restored from cache)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npm exec -- playwright install-deps chromium
       - run: npm run build:local
+      # headless Linux (ubuntu-latest) 默认缺少 CJK 字体，local/smoke.mjs 渲染中文时会回退到兜底字体产生字宽与布局差异；
+      # 安装 fonts-noto-cjk（--no-install-recommends，约 58 MB）匹配样式表中的 NotoSansCJK SC，已安装则跳过。
+      - name: Ensure CJK fonts are installed for local smoke layout parity
+        shell: bash
+        run: |
+          if [ "$(dpkg-query -W -f='${Status}' fonts-noto-cjk 2>/dev/null || true)" != "install ok installed" ]; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fonts-noto-cjk
+          fi
       - run: npm run test:local
       - uses: actions/upload-artifact@v7
         with:
@@ -167,7 +324,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
-    needs: [verify]
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -176,17 +333,22 @@ jobs:
             target: win32-x64
             executable: Console Lite-win32-x64/Console Lite.exe
             cloudExecutable: Console Lite Cloud-win32-x64/Console Lite Cloud.exe
+            # Windows 保留完整 PostgreSQL 云端演练（Windows 分钟仅 2x）。该演练需要 dist/cloud，在本作业内就地 build:cloud，
+            # 不依赖独立的 build-cloud 作业，避免在 Windows 关键路径前增加串行等待。
             rehearseCloudDb: true
           - runner: macos-15
             target: darwin-arm64
             executable: Console Lite-darwin-arm64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-arm64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
-            rehearseCloudDb: true
+            # macOS 分钟按 10x 计费：默认跳过 brew install postgresql@16 与 test:cloud，改跑轻量 test:cloud-launcher；
+            # 手动触发时勾选 full_macos_rehearsal 才启用完整演练。
+            rehearseCloudDb: ${{ inputs.full_macos_rehearsal == true }}
           - runner: macos-15-intel
             target: darwin-x64
             executable: Console Lite-darwin-x64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-x64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
-            # Homebrew 已停止提供 Intel macOS bottle，跳过现场源码编译 PostgreSQL，改用无数据库启动烟测
+            # Homebrew 已停止提供 Intel macOS bottle，跳过现场源码编译 PostgreSQL，改用无数据库启动烟测。
+            # 未来如需进一步节省 10x 的 macOS 配额，可评估在 macos-15 上交叉打包 darwin-x64。
             rehearseCloudDb: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -195,6 +357,8 @@ jobs:
         working-directory: modern
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -209,14 +373,17 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix desktop
       - run: npm run build:desktop
+      # 第一轮仅用于冒烟：跳过 .zip 归档（仍执行 Fuse/签名校验）；第二轮正式打包不跳过归档。
       - run: npm run package:desktop
         env:
+          CONSOLE_LITE_SKIP_ARCHIVE: '1'
           electron_config_cache: ${{ runner.temp }}/electron-cache
       - run: npm run test:desktop
         env:
           CONSOLE_LITE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/modern/dist/desktop/${{ matrix.executable }}
       - run: npm run package:cloud-desktop
         env:
+          CONSOLE_LITE_SKIP_ARCHIVE: '1'
           electron_config_cache: ${{ runner.temp }}/electron-cache
       - if: matrix.rehearseCloudDb
         run: npm run build:cloud
@@ -253,7 +420,15 @@ jobs:
             [ -f "$cluster/server.log" ] && cat "$cluster/server.log"
             exit 1
           fi
-      - if: runner.os == 'macOS' && matrix.rehearseCloudDb
+      - name: Restore Playwright browser cache (macOS)
+        id: playwright-cache-macos
+        if: runner.os == 'macOS' && matrix.rehearseCloudDb
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
+      - name: Install Playwright Chromium headless shell (macOS)
+        if: runner.os == 'macOS' && matrix.rehearseCloudDb && steps.playwright-cache-macos.outputs.cache-hit != 'true'
         run: npm exec -- playwright install --only-shell chromium
       - name: Run packaged cloud desktop rehearsal
         if: matrix.rehearseCloudDb
@@ -326,7 +501,19 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [verify, semgrep, cloudflare, local, desktop]
+    needs: [preflight, verify, semgrep, cloudflare, local, desktop]
+    # verify/cloudflare 仅在手动勾选 skip_linux_verify 且已证明同 SHA 全量通过时才允许为 skipped；
+    # 逐项校验终态以拦截任何上游 failure、cancelled 或非预期 skipped。
+    if: >-
+      ${{
+        !cancelled()
+        && needs.preflight.result == 'success'
+        && needs.semgrep.result == 'success'
+        && needs.local.result == 'success'
+        && needs.desktop.result == 'success'
+        && (needs.verify.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_linux_verify == true && needs.preflight.outputs.skip_linux == 'true' && needs.verify.result == 'skipped'))
+        && (needs.cloudflare.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_linux_verify == true && needs.preflight.outputs.skip_linux == 'true' && needs.cloudflare.result == 'skipped'))
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

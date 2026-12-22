@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,24 +32,34 @@ for (const key of Object.keys(cleanEnv)) {
 /**
  * 调用 npm audit 并汇总各等级漏洞数量；生产运行时高危/严重漏洞阻断 CI，开发期工具链传递依赖仅告警。
  */
-for (const target of targets) {
-  let raw = '';
-  try {
-    raw = execFileSync(npmRunner.cmd, [...npmRunner.prefix, ...target.args], {
-      cwd: target.cwd,
-      env: cleanEnv,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch (error) {
-    raw = String(error?.stdout ?? '');
-    if (!raw.trim()) {
-      console.error(`[FAIL] ${target.name}: npm audit failed without JSON output.`);
-      if (target.blocking) failed = true;
-      continue;
-    }
+function runAudit(target) {
+  return new Promise((resolveDone) => {
+    execFile(
+      npmRunner.cmd,
+      [...npmRunner.prefix, ...target.args],
+      {
+        cwd: target.cwd,
+        env: cleanEnv,
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+      (error, stdout) => {
+        resolveDone({ error, raw: String(stdout ?? '') });
+      },
+    );
+  });
+}
+
+const results = await Promise.all(targets.map((target) => runAudit(target)));
+
+for (let i = 0; i < targets.length; i += 1) {
+  const target = targets[i];
+  const { error, raw } = results[i];
+  if (error && !raw.trim()) {
+    console.error(`[FAIL] ${target.name}: npm audit failed without JSON output.`);
+    if (target.blocking) failed = true;
+    continue;
   }
 
   let report;

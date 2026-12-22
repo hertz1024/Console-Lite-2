@@ -37,7 +37,7 @@ async function waitForHealth(baseUrl, timeoutMs = 40_000) {
     } catch {
       // 等待 cf dev 启动监听
     }
-    await new Promise((done) => setTimeout(done, 250));
+    await new Promise((done) => setTimeout(done, 100));
   }
   throw new Error(`Timed out waiting for cf dev server at ${baseUrl}`);
 }
@@ -805,12 +805,12 @@ async function runBrowserSuite(server) {
 }
 
 async function runAlarmRetentionSuite() {
-  // 1. 验证未封存较长周期（15s）下，封存后缩短至 2.5s，解除封存恢复 15s，再次封存后到期彻底清理 DO 与 R2
+  // 1. 验证未封存较长周期（15s）下，封存后缩短至 2s，解除封存恢复 15s，再次封存后到期彻底清理 DO 与 R2
   const shortServer = await startCfDev({
     vars: {
       ALLOW_TEST_RETENTION: 'local-only',
       TEST_INACTIVE_RETENTION_MS: '15000',
-      TEST_ARCHIVED_RETENTION_MS: '2500',
+      TEST_ARCHIVED_RETENTION_MS: '2000',
     },
   });
   // 本地 cf dev 代理下 Node undici 复用 4s keep-alive 连接在 sleep 后可能挂起，时间敏感请求禁用连接池
@@ -855,7 +855,7 @@ async function runAlarmRetentionSuite() {
     const { file, snapshot: afterUpload } = await uploadRes.json();
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 200);
 
-    // 封存会议 -> Alarm 应由 15s 缩短至 2.5s；随后在到期前解除封存，应恢复 15s 长保留期
+    // 封存会议 -> Alarm 应由 15s 缩短至 2s；随后在到期前解除封存，应恢复 15s 长保留期
     const archiveRes = await sendCommandFresh(
       `/api/meetings/${meetingId}/commands`,
       { Origin: shortServer.baseUrl, Cookie: cookie },
@@ -865,7 +865,7 @@ async function runAlarmRetentionSuite() {
     const archivedBody = archiveRes.body;
     assert.ok(snapshot);
 
-    await new Promise((done) => setTimeout(done, 300));
+    await new Promise((done) => setTimeout(done, 250));
     const reopenRes = await sendCommandFresh(
       `/api/meetings/${meetingId}/commands`,
       { Origin: shortServer.baseUrl, Cookie: cookie },
@@ -874,12 +874,12 @@ async function runAlarmRetentionSuite() {
     assert.equal(reopenRes.status, 200);
     const reopenedBody = reopenRes.body;
 
-    // 等待超过首次 2.5s 封存窗口，确认解除封存确实取消了短期清理
-    await new Promise((done) => setTimeout(done, 2600));
+    // 等待超过首次 2s 封存窗口，确认解除封存确实取消了短期清理
+    await new Promise((done) => setTimeout(done, 2250));
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: cookie } })).status, 200);
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 200);
 
-    // 再次封存 -> 2.5s 到期后自动清理 DO 与 R2
+    // 再次封存 -> 2s 到期后自动清理 DO 与 R2
     const reArchiveRes = await sendCommandFresh(
       `/api/meetings/${meetingId}/commands`,
       { Origin: shortServer.baseUrl, Cookie: cookie },
@@ -895,7 +895,7 @@ async function runAlarmRetentionSuite() {
         cleared = true;
         break;
       }
-      await new Promise((done) => setTimeout(done, 350));
+      await new Promise((done) => setTimeout(done, 150));
     }
     assert.equal(cleared, true, 'DO Alarm should automatically purge archived meeting on shortened retention schedule');
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 401);
@@ -907,9 +907,17 @@ async function runAlarmRetentionSuite() {
 
 const server = await startCfDev();
 try {
-  await runCloudApiContractTests(server.baseUrl, { label: 'Cloudflare Workers/DO/R2', expectedRealtime: 'ws' });
-  await runApiAndWsSuite(server);
-  await runBrowserSuite(server);
+  // 三套用例使用各自独立的随机会议 UUID 且共享只读静态资源，并行执行缩短 E2E 墙钟时间
+  const results = await Promise.allSettled([
+    runCloudApiContractTests(server.baseUrl, { label: 'Cloudflare Workers/DO/R2', expectedRealtime: 'ws' }),
+    runApiAndWsSuite(server),
+    runBrowserSuite(server),
+  ]);
+  const failures = results.filter((item) => item.status === 'rejected').map((item) => item.reason);
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(failures, `${failures.length} Cloudflare E2E suites failed`);
+  }
 } finally {
   await server.stop();
 }

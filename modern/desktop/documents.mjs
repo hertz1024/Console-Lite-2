@@ -41,7 +41,7 @@ async function* archiveChunks(draft, attachments) {
     const entry = JSON.stringify(file);
     yield count(`${index ? ',' : ''}${entry.slice(0, -1)},"data":"`);
     const encoder = new StringDecoder('base64');
-    for await (const bytes of createReadStream(join(attachments, file.id))) {
+    for await (const bytes of createReadStream(join(attachments, file.id), { highWaterMark: 3 * 1024 * 1024 })) {
       yield count(encoder.write(bytes));
     }
     yield count(`${encoder.end()}"}`);
@@ -75,6 +75,13 @@ export class Documents {
     this.recovery = join(root, 'recovery.json');
     this.path = null;
     this.pending = Promise.resolve();
+    this.nextRecovery = null;
+    this.recoveryRunning = false;
+    this.cleanupPromise = null;
+  }
+
+  flushCleanup() {
+    return this.cleanupPromise;
   }
 
   get filename() {
@@ -94,16 +101,53 @@ export class Documents {
     this.path = typeof saved.path === 'string' ? saved.path : null;
     const keep = new Set(draft.files.map(({ id }) => id));
     const unused = (await readdir(this.assets)).filter((id) => assetId.test(id) && !keep.has(id));
-    for (const id of unused) await rm(join(this.assets, id), { force: true });
+    if (unused.length) {
+      const prior = this.cleanupPromise;
+      const current = Promise.all([
+        ...(prior ? [prior] : []),
+        ...unused.map((id) => rm(join(this.assets, id), { force: true }).catch(() => {})),
+      ]).then(() => {}).finally(() => {
+        if (this.cleanupPromise === current) this.cleanupPromise = null;
+      });
+      this.cleanupPromise = current;
+    }
     return { draft, filename: this.filename, dirty: Boolean(saved.dirty) };
   }
 
   saveRecovery(value, dirty) {
     const draft = readSnapshot(value);
     const body = JSON.stringify({ draft, path: this.path, dirty });
-    this.pending = this.pending.catch(() => {}).then(() =>
-      replaceFile(this.recovery, (temporary) => writeFile(temporary, body, { flag: 'wx', flush: true })));
-    return this.pending;
+    if (this.nextRecovery) {
+      this.nextRecovery.body = body;
+      return this.nextRecovery.promise;
+    }
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.nextRecovery = { body, promise, resolve, reject };
+    if (!this.recoveryRunning) {
+      this.recoveryRunning = true;
+      void this.drainRecovery();
+    }
+    this.pending = promise;
+    return promise;
+  }
+
+  async drainRecovery() {
+    while (this.nextRecovery) {
+      const current = this.nextRecovery;
+      this.nextRecovery = null;
+      try {
+        await replaceFile(this.recovery, (temporary) => writeFile(temporary, current.body, { flag: 'wx', flush: true }));
+        current.resolve();
+      } catch (error) {
+        current.reject(error);
+      }
+    }
+    this.recoveryRunning = false;
   }
 
   async putAttachment(data) {
@@ -136,17 +180,20 @@ export class Documents {
     if (!isGzip && info.size > maxJsonDocumentBytes) {
       throw new Error('会议文件过大，无法打开。');
     }
-    const data = await readFile(path);
+    let data = await readFile(path);
     let content;
     if (isGzip) {
       try {
-        content = JSON.parse(await decode(data, { maxOutputLength: maxDocumentBytes }));
+        const unpacked = await decode(data, { maxOutputLength: maxDocumentBytes });
+        data = null;
+        content = JSON.parse(unpacked);
       } catch (error) {
         if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error('会议文件过大，无法打开。', { cause: error });
         throw error;
       }
     } else {
       content = JSON.parse(data);
+      data = null;
     }
     if (!content || typeof content !== 'object' || Array.isArray(content) || content.kind !== fileKind) {
       const meeting = readMeeting(content);
@@ -158,10 +205,12 @@ export class Documents {
     const createdIds = [];
     try {
       for (const [index, attachment] of draft.files.entries()) {
-        const { data: bytes } = content.files[index];
-        if (typeof bytes !== 'string' || !bytes.length) throw new Error(`附件 ${attachment.name} 缺失。`);
+        const entry = content.files[index];
+        if (typeof entry.data !== 'string' || !entry.data.length) throw new Error(`附件 ${attachment.name} 缺失。`);
+        const payload = Buffer.from(entry.data, 'base64');
+        entry.data = undefined;
         const previous = attachment.id;
-        const id = await this.putAttachment(Buffer.from(bytes, 'base64'));
+        const id = await this.putAttachment(payload);
         createdIds.push(id);
         attachment.id = id;
         if (draft.selected === previous) draft.selected = attachment.id;

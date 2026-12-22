@@ -10,7 +10,7 @@ import {
   type Role, type Seat, type Snapshot, type SpeakerList, type StandaloneTimer, type Timer,
 } from './model.js';
 import {
-  castVote, getSeatBallot, getVote, getVoteFrame, roundParticipantIds, roundParticipants, summarizeVotes,
+  castVote, getSeatBallot, getVote, getVoteFrame, summarizeVotes,
   type Ballot, type SeatBallot, type Vote, type VoteFrame,
 } from './votes.js';
 import { recordedRound, sealedRounds, type MeetingRecord } from './records.js';
@@ -40,6 +40,40 @@ type StateRow = Omit<MeetingRow, 'recovery_hash' | 'recovery_retry_expires_at'>;
 type Grant = { id: string; role: Role; seat_id: string | null; seat_name: string | null };
 type InviteRow = { id: string; role: InvitationRequest['role']; seat_id: string | null; seat_name: string | null; expires_at: Date };
 type ClockRow = { server_now: number };
+
+type LockedMeetingWithGrant = {
+  meeting: MeetingRow;
+  grant: Grant;
+  serverNow: number;
+};
+
+function buildSeatNameMap(seats: Seat[] | null): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!seats) return map;
+  for (const seat of seats) {
+    if (seat.id) map.set(seat.id, seat.name ?? '');
+  }
+  return map;
+}
+
+function sameTimer(a: Timer | null, b: Timer | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id
+    && a.label === b.label
+    && a.durationMs === b.durationMs
+    && a.remainingMs === b.remainingMs
+    && a.deadlineMs === b.deadlineMs;
+}
+
+function sameTimers(a: StandaloneTimer[], b: StandaloneTimer[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (!sameTimer(a[index]!, b[index]!)) return false;
+  }
+  return true;
+}
 
 function resolveSeatName(seats: Seat[], seatId: string | null, fallbackName: string | null): string {
   if (seatId) {
@@ -102,23 +136,41 @@ async function lockMeeting(client: PoolClient, meetingId: string): Promise<Meeti
   return meeting;
 }
 
+async function lockMeetingWithGrant(
+  client: PoolClient,
+  meetingId: string,
+  token: string,
+): Promise<LockedMeetingWithGrant | undefined> {
+  type Row = MeetingRow & ClockRow & {
+    grant_id: string;
+    grant_role: Role;
+    grant_seat_id: string | null;
+    grant_seat_name: string | null;
+  };
+  // 按 meetings -> grants 固定锁序执行 FOR UPDATE / FOR SHARE，兼顾单 RTT 鉴权与并发吊销时的 EPQ 重校验。
+  const { rows: [row] } = await client.query<Row>(
+    `select m.*, ${clock} as server_now,
+       g.id as grant_id, g.role as grant_role, g.seat_id as grant_seat_id, g.seat_name as grant_seat_name
+     from meetings m
+     join grants g on g.meeting_id = m.id and g.token_hash = $2 and g.revoked_at is null
+     where m.id = $1
+     for update of m for share of g`,
+    [meetingId, digest(token)],
+  );
+  if (!row) return undefined;
+  const { server_now, grant_id, grant_role, grant_seat_id, grant_seat_name, ...meeting } = row;
+  return {
+    meeting,
+    grant: { id: grant_id, role: grant_role, seat_id: grant_seat_id, seat_name: grant_seat_name },
+    serverNow: server_now,
+  };
+}
+
 async function findGrant(database: Pool | PoolClient, meetingId: string, token: string): Promise<Grant | undefined> {
   const { rows: [grant] } = await database.query<Grant>(
     'select id, role, seat_id, seat_name from grants where meeting_id = $1 and token_hash = $2 and revoked_at is null',
     [meetingId, digest(token)],
   );
-  return grant;
-}
-
-async function getGrant(database: Pool | PoolClient, meetingId: string, token: string): Promise<Grant> {
-  const grant = await findGrant(database, meetingId, token);
-  if (!grant) throw accessRequired();
-  return grant;
-}
-
-async function requireOwner(database: Pool | PoolClient, meetingId: string, token: string): Promise<Grant> {
-  const grant = await getGrant(database, meetingId, token);
-  if (grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
   return grant;
 }
 
@@ -142,12 +194,14 @@ export async function createMeeting(pool: Pool, title: string) {
   const meetingId = randomUUID();
   const recoveryKey = newSecret();
   return transaction(pool, async (client) => {
-    const { rows: [meeting] } = await client.query<MeetingRow>(
-      'insert into meetings (id, title, recovery_hash, draft, timers) values ($1, $2, $3, $4, $5) returning *',
+    const { rows: [row] } = await client.query<MeetingRow & ClockRow>(
+      `insert into meetings (id, title, recovery_hash, draft, timers) values ($1, $2, $3, $4, $5)
+       returning *, ${clock} as server_now`,
       [meetingId, title, digest(recoveryKey), defaultTimer, JSON.stringify([defaultTimer])],
     );
+    const { server_now, ...meeting } = row!;
     const { grant, token } = await newGrant(client, meetingId, 'owner');
-    return { meetingId, token, recoveryKey, snapshot: state(meeting!, grant, await databaseTime(client)) };
+    return { meetingId, token, recoveryKey, snapshot: state(meeting, grant, server_now) };
   });
 }
 
@@ -162,10 +216,13 @@ export async function recoverMeeting(pool: Pool, meetingId: string, recoveryKey:
   const suppliedHash = Buffer.from(digest(recoveryKey));
   const invalidRecovery = new AppError(401, 'RECOVERY_INVALID', '恢复密钥无效或已更换。');
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    if (!meeting) throw invalidRecovery;
+    const { rows: [row] } = await client.query<MeetingRow & ClockRow>(
+      `select *, ${clock} as server_now from meetings where id = $1 for update`,
+      [meetingId],
+    );
+    if (!row) throw invalidRecovery;
+    const { server_now: now, ...meeting } = row;
     const storedHash = Buffer.from(meeting.recovery_hash);
-    const now = await databaseTime(client);
     if (!timingSafeEqual(storedHash, suppliedHash)) {
       if (!attempt || !meeting.recovery_retry_expires_at || meeting.recovery_retry_expires_at.getTime() <= now
           || !timingSafeEqual(storedHash, Buffer.from(replacementHash))) throw invalidRecovery;
@@ -196,51 +253,128 @@ export async function readSnapshot(pool: Pool, meetingId: string, token: string)
 }
 
 export async function readSnapshots(pool: Pool, meetingId: string, tokens: string[]): Promise<Map<string, Snapshot>> {
-  type SnapshotRow = StateRow & ClockRow & { grants: (Grant & { token_hash: string })[] };
+  if (!tokens.length) return new Map();
+  type OpenVoteProjection = {
+    id: string;
+    title: string;
+    roundNumber: number;
+    participants: string[];
+    participantIds?: string[] | null;
+    latestRound: Vote['rounds'][number];
+  };
+  type SnapshotRow = Omit<StateRow, 'draft' | 'timers' | 'published' | 'published_speaker_list' | 'published_vote' | 'published_file' | 'speaker_lists' | 'files'> & {
+    draft: Timer | null;
+    timers: StandaloneTimer[] | null;
+    published: Timer | null;
+    published_speaker_list: SpeakerList | null;
+    published_vote: VoteFrame | null;
+    published_file: PublishedFile | null;
+    speaker_lists: SpeakerList[] | null;
+    files: MeetingFile[] | null;
+    open_vote: OpenVoteProjection | null;
+    grants: (Grant & { token_hash: string })[];
+  } & ClockRow;
   const requested = new Map(tokens.map((token) => [digest(token), token]));
+  // 按订阅者角色条件投影列；仅存在 voter 且无控台订阅时用 LATERAL 提取未封存电子表决当前轮，避免拉取历史 votes。
   const { rows: [row] } = await pool.query<SnapshotRow>(
-    `select m.id, m.title, m.revision, m.publication_revision, m.archived_at, m.draft, m.timers, m.published,
-       m.seats, m.roster_revision, m.speaker_lists, m.published_speaker_list, m.published_vote, m.files, m.published_file,
-       case when authorized.needs_votes then m.votes else '[]'::jsonb end as votes,
+    `select m.id, m.title, m.revision, m.publication_revision, m.archived_at,
+       case when authorized.needs_control then m.draft end as draft,
+       case when authorized.needs_control then m.timers end as timers,
+       case when authorized.needs_control then m.roster_revision else 0 end as roster_revision,
+       case when authorized.needs_control then m.speaker_lists end as speaker_lists,
+       case when authorized.needs_control then m.files end as files,
+       case when authorized.needs_control then m.votes else '[]'::jsonb end as votes,
+       case when authorized.needs_stage then m.published end as published,
+       case when authorized.needs_stage then m.published_speaker_list end as published_speaker_list,
+       case when authorized.needs_stage then m.published_vote end as published_vote,
+       case when authorized.needs_stage then m.published_file end as published_file,
+       case when authorized.needs_seats then m.seats else '[]'::jsonb end as seats,
+       open_vote.open_vote,
        authorized.grants, ${clock} as server_now
      from meetings m
      cross join lateral (
-       select json_agg(g) as grants, bool_or(g.role <> 'projector') as needs_votes
+       select json_agg(g) as grants,
+         coalesce(bool_or(g.role in ('owner', 'editor')), false) as needs_control,
+         coalesce(bool_or(g.role <> 'voter'), false) as needs_stage,
+         coalesce(bool_or(g.role <> 'voter' or g.seat_id is not null), false) as needs_seats,
+         coalesce(bool_or(g.role = 'voter'), false)
+           and not coalesce(bool_or(g.role in ('owner', 'editor')), false) as needs_open_vote
        from (
          select id, role, seat_id, seat_name, token_hash from grants
          where meeting_id = m.id and token_hash = any($2::text[]) and revoked_at is null
        ) g
      ) authorized
+     left join lateral (
+       select jsonb_build_object(
+         'id', candidate.vote->'id',
+         'title', candidate.vote->'title',
+         'roundNumber', jsonb_array_length(candidate.vote->'rounds'),
+         'participants', candidate.vote->'participants',
+         'participantIds', candidate.vote->'participantIds',
+         'latestRound', candidate.vote->'rounds'->-1
+       ) as open_vote
+       from jsonb_array_elements(
+         case when authorized.needs_open_vote and jsonb_typeof(m.votes) = 'array' then m.votes else '[]'::jsonb end
+       ) with ordinality as candidate(vote, ord)
+       where candidate.vote->>'method' = 'electronic'
+         and jsonb_typeof(candidate.vote->'rounds') = 'array'
+         and jsonb_array_length(candidate.vote->'rounds') > 0
+         and candidate.vote->'rounds'->-1->'closed' = 'false'::jsonb
+       order by candidate.ord
+       limit 1
+     ) open_vote on true
      where m.id = $1 and authorized.grants is not null`,
     [meetingId, [...requested.keys()]],
   );
   if (!row) return new Map();
   // 预计算会议级公共视图与电子表决索引，避免对 N 个订阅者重复执行 O(N^2) 席位与选票查找。
-  const seats = normalizeSeats(row.seats);
-  const seatById = new Map(seats.filter((seat) => seat.id).map((seat) => [seat.id, seat]));
+  const needsControl = row.grants.some((grant) => grant.role === 'owner' || grant.role === 'editor');
+  const needsStage = row.grants.some((grant) => grant.role !== 'voter');
+  const hasVoter = row.grants.some((grant) => grant.role === 'voter');
+  const needsSeatById = row.grants.some((grant) => grant.role === 'voter' && grant.seat_id);
+  const seats = row.seats.length ? normalizeSeats(row.seats) : [];
+  const seatById = needsSeatById
+    ? new Map(seats.filter((seat) => seat.id).map((seat) => [seat.id, seat]))
+    : null;
   const archive = row.archived_at ? { archivedAt: row.archived_at.getTime() } : {};
-  const needsControlOrProjector = row.grants.some((grant) => grant.role !== 'voter');
-  const attendance = needsControlOrProjector ? getAttendance(seats) : undefined;
-  const needsVoteSummary = row.grants.some((grant) => grant.role === 'owner' || grant.role === 'editor');
-  const voteSummaries = needsVoteSummary ? summarizeVotes(row.votes) : undefined;
-  const openVote = row.votes.find((vote) => vote.method === 'electronic' && vote.rounds.at(-1)?.closed === false);
-  const openRound = openVote?.rounds.at(-1);
+  const attendance = needsStage ? getAttendance(seats) : undefined;
+  const voteSummaries = needsControl ? summarizeVotes(row.votes) : undefined;
+  let openVote: OpenVoteProjection | undefined;
+  if (hasVoter) {
+    if (needsControl) {
+      const matched = row.votes.find((vote) => vote.method === 'electronic' && vote.rounds.at(-1)?.closed === false);
+      const latestRound = matched?.rounds.at(-1);
+      if (matched && latestRound) {
+        openVote = {
+          id: matched.id,
+          title: matched.title,
+          roundNumber: matched.rounds.length,
+          participants: matched.participants,
+          participantIds: matched.participantIds,
+          latestRound,
+        };
+      }
+    } else if (row.open_vote) {
+      openVote = row.open_vote;
+    }
+  }
+  const openRound = openVote?.latestRound;
   const bySeatId = new Map<string, number>();
   const bySeatName = new Map<string, number>();
   if (openVote && openRound) {
-    const participants = roundParticipants(openVote, openRound);
-    const participantIds = roundParticipantIds(openVote, openRound);
+    const participants = openRound.participants ?? openVote.participants ?? [];
+    const participantIds = openRound.participants ? openRound.participantIds : openVote.participantIds;
     if (participantIds?.length === participants.length) {
       participantIds.forEach((seatId, index) => bySeatId.set(seatId, index));
     }
     participants.forEach((name, index) => bySeatName.set(name, index));
   }
 
-  const normalizedTimers = normalizeTimers(row.timers, row.draft);
+  const normalizedTimers = needsControl ? normalizeTimers(row.timers, row.draft!) : undefined;
   return new Map<string, Snapshot>(row.grants.map((grant) => {
     const token = requested.get(grant.token_hash)!;
     if (grant.role === 'voter') {
-      const seat = (grant.seat_id ? seatById.get(grant.seat_id)?.name : undefined) ?? grant.seat_name ?? '';
+      const seat = (grant.seat_id ? seatById?.get(grant.seat_id)?.name : undefined) ?? grant.seat_name ?? '';
       let activeBallot: SeatBallot | null = null;
       if (openVote && openRound) {
         const index = grant.seat_id && bySeatId.size > 0
@@ -250,7 +384,7 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
           activeBallot = {
             voteId: openVote.id,
             title: openVote.title,
-            round: openVote.rounds.length,
+            round: openVote.roundNumber,
             ballot: openRound.ballots[index] ?? null,
             version: openRound.versions?.[index] ?? 0,
           };
@@ -276,10 +410,10 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
       return [token, { ...base, role: 'projector', revision: row.publication_revision }];
     }
     return [token, {
-      ...base, ...archive, role: grant.role, grantId: grant.id, revision: row.revision, draft: row.draft,
-      timers: normalizedTimers,
+      ...base, ...archive, role: grant.role, grantId: grant.id, revision: row.revision, draft: row.draft!,
+      timers: normalizedTimers!,
       seats, rosterRevision: row.roster_revision,
-      speakerLists: row.speaker_lists, votes: voteSummaries!, files: row.files ?? [],
+      speakerLists: row.speaker_lists!, votes: voteSummaries!, files: row.files ?? [],
     }];
   }));
 }
@@ -377,18 +511,19 @@ async function issueInvite(client: PoolClient, meeting: MeetingRow, invitation: 
 
 export async function createInvite(pool: Pool, meetingId: string, grantToken: string, invitation: InvitationRequest) {
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    await requireOwner(client, meetingId, grantToken);
-    if (!meeting) throw accessRequired();
-    return issueInvite(client, meeting, invitation);
+    const locked = await lockMeetingWithGrant(client, meetingId, grantToken);
+    if (!locked) throw accessRequired();
+    if (locked.grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
+    return issueInvite(client, locked.meeting, invitation);
   });
 }
 
 export async function createBatchInvites(pool: Pool, meetingId: string, grantToken: string, input: BatchInviteRequest) {
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    await requireOwner(client, meetingId, grantToken);
-    if (!meeting) throw accessRequired();
+    const locked = await lockMeetingWithGrant(client, meetingId, grantToken);
+    if (!locked) throw accessRequired();
+    if (locked.grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
+    const { meeting } = locked;
     if (meeting.archived_at) throw archivedMeeting();
     const seats = normalizeSeats(meeting.seats);
     let targets: Seat[];
@@ -452,24 +587,52 @@ export async function createBatchInvites(pool: Pool, meetingId: string, grantTok
 }
 
 export async function listInvites(pool: Pool, meetingId: string, grantToken: string) {
-  const { id: owner } = await requireOwner(pool, meetingId, grantToken);
-  const { rows } = await pool.query<InviteRow & { seats: Seat[] }>(
-    `select i.id, i.role, i.seat_id, i.seat_name, i.expires_at, m.seats
-     from invitations i
-     join meetings m on m.id = i.meeting_id
-     where i.meeting_id = $1 and i.used_at is null and i.revoked_at is null and i.expires_at > clock_timestamp()
-       and exists (select 1 from grants where id = $2 and revoked_at is null)
-     order by i.expires_at desc, i.id`,
-    [meetingId, owner],
+  type InviteJson = { id: string; role: InvitationRequest['role']; seat_id: string | null; seat_name: string | null; expires_at: string };
+  type Row = { role: Role; seats: Seat[] | null; invites: InviteJson[] };
+  const { rows: [row] } = await pool.query<Row>(
+    `select g.role,
+       case when g.role = 'owner' then m.seats end as seats,
+       coalesce(inv.items, '[]'::json) as invites
+     from meetings m
+     join grants g on g.meeting_id = m.id
+     left join lateral (
+       select json_agg(sub order by sub.expires_at desc, sub.id) as items
+       from (
+         select i.id, i.role, i.seat_id, i.seat_name, i.expires_at
+         from invitations i
+         where g.role = 'owner'
+           and i.meeting_id = m.id
+           and i.used_at is null
+           and i.revoked_at is null
+           and i.expires_at > clock_timestamp()
+       ) sub
+     ) inv on true
+     where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
+    [meetingId, digest(grantToken)],
   );
-  return rows.map((row) => inviteDetails(row, normalizeSeats(row.seats)));
+  if (!row) throw accessRequired();
+  if (row.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
+  const seatNameById = buildSeatNameMap(row.seats);
+  return row.invites.map((invite): InvitationDetails => {
+    const details = { id: invite.id, expiresAt: new Date(invite.expires_at).getTime() };
+    if (invite.role === 'voter') {
+      return {
+        ...details,
+        role: invite.role,
+        seat: (invite.seat_id ? seatNameById.get(invite.seat_id) : undefined) ?? invite.seat_name ?? '',
+        ...(invite.seat_id ? { seatId: invite.seat_id } : {}),
+      };
+    }
+    return { ...details, role: invite.role };
+  });
 }
 
 export async function changeInvite(pool: Pool, meetingId: string, grantToken: string, inviteId: string, reissue: boolean) {
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    await requireOwner(client, meetingId, grantToken);
-    if (!meeting) throw accessRequired();
+    const locked = await lockMeetingWithGrant(client, meetingId, grantToken);
+    if (!locked) throw accessRequired();
+    if (locked.grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
+    const { meeting } = locked;
     const { rows: [row] } = await client.query<InviteRow>(
       `update invitations set revoked_at = clock_timestamp()
        where meeting_id = $1 and id = $2 and used_at is null and revoked_at is null and expires_at > clock_timestamp()
@@ -511,16 +674,17 @@ export async function redeemInvite(pool: Pool, token: string, attempt?: string) 
     );
     if (!invitation) {
       if (!grantToken) throw invalidInvite;
-      const { rows: [grant] } = await client.query<Grant>(
-        `select g.id, g.role, g.seat_id, g.seat_name
+      const { rows: [grantRow] } = await client.query<Grant & ClockRow>(
+        `select g.id, g.role, g.seat_id, g.seat_name, ${clock} as server_now
          from grants g join invitations i on i.meeting_id = g.meeting_id
          where i.token_hash = $1 and i.redemption_hash = $2 and i.revoked_at is null
            and i.used_at > clock_timestamp() - interval '5 minutes'
            and g.token_hash = $3 and g.revoked_at is null`,
         [hash, attemptHash, digest(grantToken)],
       );
-      if (!grant) throw invalidInvite;
-      return { meetingId, token: grantToken, snapshot: state(meeting, grant, await databaseTime(client)) };
+      if (!grantRow) throw invalidInvite;
+      const { server_now, ...grant } = grantRow;
+      return { meetingId, token: grantToken, snapshot: state(meeting, grant, server_now) };
     }
     let seatId: string | null = null;
     let seatName: string | null = null;
@@ -538,40 +702,59 @@ export async function redeemInvite(pool: Pool, token: string, attempt?: string) 
       );
     }
     const issued = await newGrant(client, meetingId, invitation.role, seatId, seatName, grantToken);
-    await client.query('update meetings set updated_at = clock_timestamp() where id = $1', [meetingId]);
-    return { meetingId, token: issued.token, snapshot: state(meeting, issued.grant, await databaseTime(client)) };
+    const { rows: [updated] } = await client.query<ClockRow>(
+      `update meetings set updated_at = clock_timestamp() where id = $1 returning ${clock} as server_now`,
+      [meetingId],
+    );
+    return { meetingId, token: issued.token, snapshot: state(meeting, issued.grant, updated!.server_now) };
   });
 }
 
 export async function listDevices(pool: Pool, meetingId: string, token: string) {
-  const { id: ownId } = await requireOwner(pool, meetingId, token);
-  const { rows } = await pool.query<Grant & { created_at: Date; seats: Seat[] }>(
-    `select g.id, g.role, g.seat_id, g.seat_name, g.created_at, m.seats
-     from grants g
-     join meetings m on m.id = g.meeting_id
-     where g.meeting_id = $1 and g.revoked_at is null
-       and exists (select 1 from grants where id = $2 and revoked_at is null)
-     order by g.created_at, g.id`,
-    [meetingId, ownId],
+  type DeviceJson = { id: string; role: Role; seat_id: string | null; seat_name: string | null; created_at: string };
+  type Row = { own_id: string; role: Role; seats: Seat[] | null; devices: DeviceJson[] };
+  const { rows: [row] } = await pool.query<Row>(
+    `select g.id as own_id, g.role,
+       case when g.role = 'owner' then m.seats end as seats,
+       coalesce(dev.items, '[]'::json) as devices
+     from meetings m
+     join grants g on g.meeting_id = m.id
+     left join lateral (
+       select json_agg(sub order by sub.created_at, sub.id) as items
+       from (
+         select d.id, d.role, d.seat_id, d.seat_name, d.created_at
+         from grants d
+         where g.role = 'owner'
+           and d.meeting_id = m.id
+           and d.revoked_at is null
+       ) sub
+     ) dev on true
+     where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
+    [meetingId, digest(token)],
   );
-  if (!rows.some((grant) => grant.id === ownId)) throw accessRequired();
-  return rows.map(({ id, role, seat_id, seat_name, created_at, seats }) => {
-    const resolved = role === 'voter' ? resolveSeatName(normalizeSeats(seats), seat_id, seat_name) : null;
+  if (!row) throw accessRequired();
+  if (row.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
+  const seatNameById = buildSeatNameMap(row.seats);
+  return row.devices.map(({ id, role, seat_id, seat_name, created_at }) => {
+    const resolved = role === 'voter'
+      ? ((seat_id ? seatNameById.get(seat_id) : undefined) ?? seat_name ?? '')
+      : null;
     return {
       id,
       role,
       ...(resolved ? { seat: resolved } : {}),
       ...(seat_id ? { seatId: seat_id } : {}),
-      createdAt: created_at.getTime(),
-      current: id === ownId,
+      createdAt: new Date(created_at).getTime(),
+      current: id === row.own_id,
     };
   });
 }
 
 export async function revokeDevice(pool: Pool, meetingId: string, token: string, grantId: string) {
   await transaction(pool, async (client) => {
-    await lockMeeting(client, meetingId);
-    await requireOwner(client, meetingId, token);
+    const locked = await lockMeetingWithGrant(client, meetingId, token);
+    if (!locked) throw accessRequired();
+    if (locked.grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
     const result = await client.query(
       'update grants set revoked_at = coalesce(revoked_at, clock_timestamp()) where meeting_id = $1 and id = $2',
       [meetingId, grantId],
@@ -583,9 +766,9 @@ export async function revokeDevice(pool: Pool, meetingId: string, token: string,
 
 export async function executeCommand(pool: Pool, meetingId: string, token: string, request: CommandRequest) {
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    if (!meeting) throw accessRequired();
-    const grant = await getGrant(client, meetingId, token);
+    const locked = await lockMeetingWithGrant(client, meetingId, token);
+    if (!locked) throw accessRequired();
+    const { meeting, grant, serverNow: now } = locked;
     if (grant.role === 'projector') throw new AppError(403, 'FORBIDDEN', '投影设备只能读取已发布的内容。');
     const { command } = request;
     if ((grant.role === 'voter') !== (command.type === 'votes.cast')) {
@@ -599,15 +782,15 @@ export async function executeCommand(pool: Pool, meetingId: string, token: strin
     const storedRequest = request.expectedBallotVersion === undefined
       ? request.command
       : { ...request.command, expectedBallotVersion: request.expectedBallotVersion };
-    const { rows: [previous] } = await client.query<{ same_request: boolean; result: Snapshot }>(
-      `select grant_id = $3 and expected_revision = $4 and request = $5::jsonb as same_request, result
+    const { rows: [previous] } = await client.query<{ same_request: boolean; result: Snapshot; server_now: number }>(
+      `select grant_id = $3 and expected_revision = $4 and request = $5::jsonb as same_request, result, ${clock} as server_now
        from commands where meeting_id = $1 and id = $2`,
       [meetingId, request.commandId, grant.id, request.expectedRevision, storedRequest],
     );
     if (previous) {
       if (!previous.same_request) throw new AppError(409, 'COMMAND_ID_REUSED', '此指令编号已被使用。');
       const result = previous.result;
-      const serverNow = await databaseTime(client);
+      const serverNow = previous.server_now;
       if (result.role !== 'owner' && result.role !== 'editor') return { ...result, serverNow };
       return {
         ...result,
@@ -632,7 +815,6 @@ export async function executeCommand(pool: Pool, meetingId: string, token: strin
       throw new AppError(409, 'STALE_REVISION', '会议已更新，请同步后重试。');
     }
 
-    const now = await databaseTime(client);
     let snapshot;
     if (changesLifecycle) snapshot = await recordLifecycle(client, meeting, grant, command.type === 'meeting.archive', now);
     else if (command.type === 'votes.cast') {
@@ -709,21 +891,61 @@ async function recordControlCommand(client: PoolClient, meeting: MeetingRow, gra
   const current = state(meeting, grant, now);
   if (current.role !== 'owner' && current.role !== 'editor') throw new Error('Only control devices can run this command.');
   const { votes, ...next } = applyCommand({ ...current, votes: meeting.votes }, request, now);
-  const attendanceChanged = current.attendance?.seatCount !== next.attendance?.seatCount
-    || current.attendance?.presentCount !== next.attendance?.presentCount;
-  const publishes = attendanceChanged || current.published !== next.published
-    || current.publishedSpeakerList !== next.publishedSpeakerList || current.publishedVote !== next.publishedVote
-    || current.publishedFile !== next.publishedFile
+  const seatsUnchanged = next.seats === current.seats;
+  const attendanceChanged = !seatsUnchanged && (
+    current.attendance?.seatCount !== next.attendance?.seatCount
+    || current.attendance?.presentCount !== next.attendance?.presentCount
+  );
+  const publishedChanged = current.published !== next.published;
+  const publishedSpeakerListChanged = current.publishedSpeakerList !== next.publishedSpeakerList;
+  const publishedVoteChanged = current.publishedVote !== next.publishedVote;
+  const publishedFileChanged = current.publishedFile !== next.publishedFile;
+  const publishes = attendanceChanged || publishedChanged
+    || publishedSpeakerListChanged || publishedVoteChanged || publishedFileChanged
     || request.command.type === 'projection.publish' || request.command.type === 'projection.clear';
+  const draftUnchanged = sameTimer(current.draft, next.draft);
+  const timersUnchanged = Array.isArray(meeting.timers) && meeting.timers.length > 0 && sameTimers(current.timers, next.timers);
+  const speakerListsUnchanged = next.speakerLists === current.speakerLists;
+  const votesUnchanged = votes === meeting.votes;
+  const filesUnchanged = next.files === current.files;
+  // 跳过未变更列的序列化与 TOAST/WAL 覆写；可空发布列用布尔守卫避免误保留旧值。
   await client.query(
-    `update meetings set revision = $2, draft = $3, timers = $4, published = $5, publication_revision = publication_revision + $6,
-      seats = $7, roster_revision = $8, speaker_lists = $9, published_speaker_list = $10,
-      votes = coalesce($11::jsonb, votes), published_vote = $12, files = $13, published_file = $14,
-      updated_at = clock_timestamp() where id = $1`,
-    [meeting.id, next.revision, next.draft, JSON.stringify(next.timers), next.published, Number(publishes),
-      JSON.stringify(next.seats), next.rosterRevision, JSON.stringify(next.speakerLists), next.publishedSpeakerList ?? null,
-      votes === meeting.votes ? null : JSON.stringify(votes), next.publishedVote ?? null,
-      JSON.stringify(next.files), next.publishedFile ?? null],
+    `update meetings set
+       revision = $2,
+       draft = coalesce($3::jsonb, draft),
+       timers = coalesce($4::jsonb, timers),
+       published = case when $5::boolean then $6::jsonb else published end,
+       publication_revision = publication_revision + $7,
+       seats = coalesce($8::jsonb, seats),
+       roster_revision = $9,
+       speaker_lists = coalesce($10::jsonb, speaker_lists),
+       published_speaker_list = case when $11::boolean then $12::jsonb else published_speaker_list end,
+       votes = coalesce($13::jsonb, votes),
+       published_vote = case when $14::boolean then $15::jsonb else published_vote end,
+       files = coalesce($16::jsonb, files),
+       published_file = case when $17::boolean then $18::jsonb else published_file end,
+       updated_at = clock_timestamp()
+     where id = $1`,
+    [
+      meeting.id,
+      next.revision,
+      draftUnchanged ? null : JSON.stringify(next.draft),
+      timersUnchanged ? null : JSON.stringify(next.timers),
+      publishedChanged,
+      publishedChanged && next.published ? JSON.stringify(next.published) : null,
+      Number(publishes),
+      seatsUnchanged ? null : JSON.stringify(next.seats),
+      next.rosterRevision,
+      speakerListsUnchanged ? null : JSON.stringify(next.speakerLists),
+      publishedSpeakerListChanged,
+      publishedSpeakerListChanged && next.publishedSpeakerList ? JSON.stringify(next.publishedSpeakerList) : null,
+      votesUnchanged ? null : JSON.stringify(votes),
+      publishedVoteChanged,
+      publishedVoteChanged && next.publishedVote ? JSON.stringify(next.publishedVote) : null,
+      filesUnchanged ? null : JSON.stringify(next.files),
+      publishedFileChanged,
+      publishedFileChanged && next.publishedFile ? JSON.stringify(next.publishedFile) : null,
+    ],
   );
   if (request.command.type === 'files.delete') {
     await client.query('delete from meeting_files where meeting_id = $1 and id = $2', [meeting.id, request.command.fileId]);
@@ -731,7 +953,7 @@ async function recordControlCommand(client: PoolClient, meeting: MeetingRow, gra
   if (request.command.type === 'seats.replace') {
     const retainedIds = new Set(next.seats.map(({ id }) => id));
     const retainedNames = new Set(next.seats.map(({ name }) => name));
-    const previousSeats = normalizeSeats(meeting.seats);
+    const previousSeats = current.seats;
     const removedIds = previousSeats.filter((seat) => seat.id && !retainedIds.has(seat.id)).map((seat) => seat.id);
     const removedNames = previousSeats.filter((seat) => !retainedNames.has(seat.name)).map((seat) => seat.name);
     if (removedIds.length || removedNames.length) {
@@ -786,9 +1008,9 @@ export async function uploadMeetingFile(
   input: { name: string; contentType: string; pageCount?: number; content: Buffer },
 ) {
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    if (!meeting) throw accessRequired();
-    const grant = await getGrant(client, meetingId, token);
+    const locked = await lockMeetingWithGrant(client, meetingId, token);
+    if (!locked) throw accessRequired();
+    const { meeting, grant, serverNow: now } = locked;
     if (grant.role !== 'owner' && grant.role !== 'editor') {
       throw new AppError(403, 'FORBIDDEN', '此设备没有上传资料的权限。');
     }
@@ -799,7 +1021,6 @@ export async function uploadMeetingFile(
     if (existing.length >= maxMeetingFileCount || usedBytes + input.content.length > maxMeetingFileBytes) {
       throw new AppError(409, 'FILE_LIMIT', '会议资料数量或总容量已达到上限。');
     }
-    const now = await databaseTime(client);
     const file: MeetingFile = {
       id: randomUUID(),
       name: input.name,
@@ -834,9 +1055,9 @@ export async function replaceMeetingFile(
   input: { contentType: string; pageCount?: number; content: Buffer },
 ) {
   return transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    if (!meeting) throw accessRequired();
-    const grant = await getGrant(client, meetingId, token);
+    const locked = await lockMeetingWithGrant(client, meetingId, token);
+    if (!locked) throw accessRequired();
+    const { meeting, grant, serverNow: now } = locked;
     if (grant.role !== 'owner' && grant.role !== 'editor') {
       throw new AppError(403, 'FORBIDDEN', '此设备没有更新资料的权限。');
     }
@@ -853,7 +1074,6 @@ export async function replaceMeetingFile(
     if (otherBytes + input.content.length > maxMeetingFileBytes) {
       throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
     }
-    const now = await databaseTime(client);
     const nextVersion = (target.version ?? 1) + 1;
     const nextPageCount = kind === 'pdf' ? (input.pageCount ?? 1) : 1;
     const updatedFile: MeetingFile = {
@@ -916,6 +1136,40 @@ export async function readMeetingFileContent(
   ifNoneMatch?: string,
   download = false,
 ) {
+  const checkEtagOnly = !download && Boolean(ifNoneMatch?.trim());
+  if (!checkEtagOnly) {
+    // 无 If-None-Match 或强制下载时单条 SQL 合并鉴权与正文读取；未授权角色不解压 content。
+    const { rows: [row] } = await pool.query<{
+      role: Role;
+      published_file: PublishedFile | null;
+      name: string | null;
+      mime_type: string | null;
+      version: number | null;
+      content: Buffer | null;
+    }>(
+      `select g.role, m.published_file, f.name, f.mime_type, f.version,
+         case when g.role in ('owner', 'editor')
+                or (g.role = 'projector' and not $4::boolean and m.published_file->>'fileId' = $5::text)
+              then f.content end as content
+       from meetings m
+       join grants g on g.meeting_id = m.id
+       left join meeting_files f on f.meeting_id = m.id and f.id = $3::uuid
+       where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
+      [meetingId, digest(token), fileId, download, fileId],
+    );
+    if (!row) throw accessRequired();
+    if (row.role === 'voter') throw new AppError(403, 'FORBIDDEN', '席位终端无权访问会议资料。');
+    if (row.role === 'projector' && (download || row.published_file?.fileId !== fileId)) {
+      throw new AppError(403, 'FORBIDDEN', '投影设备只能读取当前已发布的资料。');
+    }
+    if (!row.mime_type || !row.name || row.content === null) {
+      throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
+    }
+    const version = row.version ?? 1;
+    const etag = version > 1 ? `"${fileId}-v${version}"` : `"${fileId}"`;
+    return { notModified: false as const, etag, name: row.name, mimeType: row.mime_type, content: row.content };
+  }
+
   const { rows: [meta] } = await pool.query<{
     role: Role;
     published_file: PublishedFile | null;
@@ -1010,9 +1264,9 @@ export async function readMeetingBackup(pool: Pool, meetingId: string, token: st
 
 export async function deleteMeeting(pool: Pool, meetingId: string, token: string) {
   await transaction(pool, async (client) => {
-    const meeting = await lockMeeting(client, meetingId);
-    if (!meeting) throw accessRequired();
-    await requireOwner(client, meetingId, token);
+    const locked = await lockMeetingWithGrant(client, meetingId, token);
+    if (!locked) throw accessRequired();
+    if (locked.grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
     await client.query('delete from meetings where id = $1', [meetingId]);
   });
 }
@@ -1203,10 +1457,6 @@ export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferen
       version: 1,
       createdAt: now,
     }));
-    const fileContents = preparedFiles.map((item, index) => ({
-      file: files[index]!,
-      buffer: item.buffer,
-    }));
 
     const { rows: [meeting] } = await client.query<MeetingRow>(
       `insert into meetings (id, title, recovery_hash, draft, timers, seats, speaker_lists, votes, files)
@@ -1223,12 +1473,38 @@ export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferen
         JSON.stringify(files),
       ],
     );
-    for (const { file, buffer } of fileContents) {
-      await client.query(
-        `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [file.id, meetingId, file.name, file.kind, file.mimeType, file.sizeBytes, file.pageCount, 1, buffer],
-      );
+    if (preparedFiles.length > 0) {
+      // pg 会将 bytea[] 编码为 2× 十六进制文本；按累计原始字节 ≤ 16 MiB 分批（每批至少 1 个文件）控制瞬态序列化内存。
+      const maxBatchBytes = 16 * 1024 * 1024;
+      let start = 0;
+      while (start < preparedFiles.length) {
+        let end = start;
+        let batchBytes = 0;
+        while (end < preparedFiles.length) {
+          const nextBytes = preparedFiles[end]!.buffer.length;
+          if (end > start && batchBytes + nextBytes > maxBatchBytes) break;
+          batchBytes += nextBytes;
+          end += 1;
+        }
+        const batch = preparedFiles.slice(start, end);
+        await client.query(
+          `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
+           select item.id, $1, item.name, item.kind, item.mime_type, item.size_bytes, item.page_count, 1, item.content
+           from unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::int4[], $7::int4[], $8::bytea[])
+             as item(id, name, kind, mime_type, size_bytes, page_count, content)`,
+          [
+            meetingId,
+            batch.map((item) => item.id),
+            batch.map((item) => item.name),
+            batch.map((item) => item.kind),
+            batch.map((item) => item.mimeType),
+            batch.map((item) => item.sizeBytes),
+            batch.map((item) => item.pageCount),
+            batch.map((item) => item.buffer),
+          ],
+        );
+        start = end;
+      }
     }
     const { grant, token } = await newGrant(client, meetingId, 'owner');
     return {

@@ -6,7 +6,7 @@ import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from './app.js';
 import { cleanupDatabase, parseCleanupArgs } from './cleanup.js';
@@ -95,11 +95,25 @@ async function connectStream(origin: string, path: string, cookie: string, timeo
   };
 }
 
-async function testApis(t: TestContext) {
+let sharedAdmin: ReturnType<typeof openDatabase> | undefined;
+
+function getSharedAdmin(databaseUrl: string) {
+  sharedAdmin ??= openDatabase(databaseUrl);
+  return sharedAdmin;
+}
+
+after(async () => {
+  if (!sharedAdmin) return;
+  const pool = sharedAdmin;
+  sharedAdmin = undefined;
+  await pool.end();
+});
+
+async function testApis(t: TestContext, options: { verifyIdempotentMigrate?: boolean } = {}) {
   const databaseUrl = process.env.TEST_DATABASE_URL;
   assert.ok(databaseUrl, 'Set TEST_DATABASE_URL to a dedicated PostgreSQL test database.');
   const schema = 'console_test_' + randomUUID().replaceAll('-', '');
-  const admin = openDatabase(databaseUrl);
+  const admin = getSharedAdmin(databaseUrl);
   const scoped = new URL(databaseUrl);
   scoped.searchParams.set('options', '-c search_path=' + schema);
   const pool = openDatabase(scoped.href);
@@ -112,17 +126,13 @@ async function testApis(t: TestContext) {
       server.close();
       server.closeAllConnections();
     }
-    try {
-      await Promise.all([pool.end(), peerPool.end()]);
-      await admin.query('drop schema if exists ' + schema + ' cascade');
-    } finally {
-      await admin.end();
-    }
+    await Promise.all([pool.end(), peerPool.end()]);
+    await admin.query('drop schema if exists ' + schema + ' cascade');
   });
   await admin.query('create schema ' + schema);
 
   await migrate(pool);
-  await migrate(pool);
+  if (options.verifyIdempotentMigrate) await migrate(pool);
   const noLimit = { create: 0, recover: 0, redeem: 0 };
   const server = createApp(pool, { webOrigin, rateLimits: noLimit }).listen(0, '127.0.0.1');
   const peer = createApp(peerPool, { webOrigin, secureCookies: true, rateLimits: noLimit }).listen(0, '127.0.0.1');
@@ -188,7 +198,7 @@ test('idle streams share committed changes and resync after a lost listener', { 
 });
 
 test('accountless cloud meeting over HTTP and real PostgreSQL', { timeout: 20_000 }, async (t) => {
-  const { api, secondApi, pool } = await testApis(t);
+  const { api, secondApi, pool } = await testApis(t, { verifyIdempotentMigrate: true });
   await json(await request(api, '/health'), 200);
   await errorCode(await request(api, '/meetings', { json: { title: 'wrong origin' }, origin: 'https://other.example' }), 403, 'FORBIDDEN');
   const creation = await request(api, '/meetings', { json: { title: '  Security Council  ' }, origin: webOrigin });
@@ -1959,15 +1969,20 @@ test('vote round snapshots, roundLimit, expectedBallotVersion, SSE limits, batch
   assert.equal(redeemedBatch.status, 200);
 
   // M-3: invite/revoke/recover refresh meetings.updated_at; cleanup deletes commands before grants and protects unexpired commands.
-  const { rows: [beforeUpdate] } = await pool.query<{ updated_at: Date }>('select updated_at from meetings where id = $1', [batchMeeting.meetingId]);
-  await delay(20);
+  const { rows: [beforeUpdate] } = await pool.query<{ updated_at: Date }>(
+    "update meetings set updated_at = clock_timestamp() - interval '10 seconds' where id = $1 returning updated_at",
+    [batchMeeting.meetingId],
+  );
   const invRes = await json<Invitation>(await request(api, batchPath + '/invites', { cookie: batchOwner, json: { role: 'projector' } }), 201);
   const { rows: [afterInvite] } = await pool.query<{ updated_at: Date }>('select updated_at from meetings where id = $1', [batchMeeting.meetingId]);
   assert.ok(afterInvite!.updated_at.getTime() > beforeUpdate!.updated_at.getTime());
-  await delay(20);
+  const { rows: [beforeRevoke] } = await pool.query<{ updated_at: Date }>(
+    "update meetings set updated_at = clock_timestamp() - interval '10 seconds' where id = $1 returning updated_at",
+    [batchMeeting.meetingId],
+  );
   assert.equal((await request(api, `${batchPath}/invites/${invRes.id}`, { cookie: batchOwner, method: 'DELETE' })).status, 204);
   const { rows: [afterRevoke] } = await pool.query<{ updated_at: Date }>('select updated_at from meetings where id = $1', [batchMeeting.meetingId]);
-  assert.ok(afterRevoke!.updated_at.getTime() > afterInvite!.updated_at.getTime());
+  assert.ok(afterRevoke!.updated_at.getTime() > beforeRevoke!.updated_at.getTime());
 
   const oldGrantId = randomUUID();
   const protectedGrantId = randomUUID();

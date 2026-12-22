@@ -39,21 +39,28 @@ export async function prepareReleaseAssets({ dir, version, outNotes, outManifest
     throw new Error(`Unexpected files in release directory: ${unexpected.join(', ')}`);
   }
 
-  const missing = [];
-  const lines = [];
-  for (const name of expected) {
+  const checks = await Promise.all(expected.map(async (name) => {
     const fullPath = join(targetDir, name);
     try {
       const info = await stat(fullPath);
       if (!info.isFile() || info.size <= 0) {
-        missing.push(name);
-        continue;
+        return { name, digest: null };
       }
       const digest = await sha256File(fullPath);
-      lines.push(`${digest}  ${name}`);
+      return { name, digest };
     } catch {
-      missing.push(name);
+      return { name, digest: null };
     }
+  }));
+
+  const missing = [];
+  const lines = [];
+  for (const { name, digest } of checks) {
+    if (digest === null) {
+      missing.push(name);
+      continue;
+    }
+    lines.push(`${digest}  ${name}`);
   }
 
   if (missing.length > 0) {

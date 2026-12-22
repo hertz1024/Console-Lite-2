@@ -347,6 +347,19 @@ ipcMain.on('projection:open', (event, action) => {
 });
 ipcMain.on('projection:publish', (event, scene) => {
   if (event.sender !== controller?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+  if (scene?.kind === 'markdown-scroll') {
+    const ratio = typeof scene.scrollRatio === 'number' && Number.isFinite(scene.scrollRatio)
+      ? Math.max(0, Math.min(1, scene.scrollRatio))
+      : null;
+    if (ratio !== null && onAir?.mode === 'files' && onAir.file?.kind === 'markdown'
+        && Boolean(onAir.file.key) && onAir.file.key === scene.key
+        && (onAir.file.version ?? 1) === (scene.version ?? 1)) {
+      const patch = { kind: 'markdown-scroll', key: scene.key, version: scene.version ?? 1, scrollRatio: ratio };
+      onAir = { ...onAir, file: { ...onAir.file, scrollRatio: ratio } };
+      if (projectorReady) projector?.webContents.send('projection:frame', patch);
+    }
+    return;
+  }
   onAir = scene;
   sendProjection();
 });
@@ -394,13 +407,18 @@ ipcMain.on('controller:close-ready', async (event, success) => {
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
+  let quitCancelled = false;
+  let flushedCleanup = null;
+  let flushingCleanup = false;
   app.on('open-file', (event, path) => {
     event.preventDefault();
+    quitCancelled = true;
     launchPath = path;
     if (!controller && documents) createController();
     dispatchOpen();
   });
   app.on('second-instance', (_event, argv) => {
+    quitCancelled = true;
     launchPath = documentArgument(argv.slice(1));
     if (!controller) createController();
     controller.restore();
@@ -415,12 +433,35 @@ else {
     screen.on('display-metrics-changed', makeMenu);
     createController();
   });
-  app.on('activate', () => { if (!controller) createController(); });
+  app.on('activate', () => {
+    if (!controller) {
+      quitCancelled = true;
+      createController();
+    }
+  });
   app.on('before-quit', (event) => {
     if (!controller || !loaded || canClose || controller.webContents.isCrashed()) return;
     event.preventDefault();
     quitting = true;
     controller.close();
+  });
+  app.on('will-quit', (event) => {
+    const pending = documents?.flushCleanup();
+    if (!pending || pending === flushedCleanup) return;
+    event.preventDefault();
+    quitCancelled = false;
+    if (flushingCleanup) return;
+    flushingCleanup = true;
+    let timer;
+    const timeout = new Promise((done) => {
+      timer = setTimeout(done, 2000);
+    });
+    Promise.race([pending.catch(() => {}), timeout]).finally(() => {
+      clearTimeout(timer);
+      flushedCleanup = pending;
+      flushingCleanup = false;
+      if (!quitCancelled) app.quit();
+    });
   });
   app.on('window-all-closed', () => { if (!isMac) app.quit(); });
 }

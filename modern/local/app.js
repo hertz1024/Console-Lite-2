@@ -5,7 +5,7 @@ import {
   freezeScene, initialMeeting, pauseSpeech, readMeeting, remainingMs, settleSpeech, speechStopTime,
   startSpeech, syncCompatFields,
 } from './model.js';
-import { openPdf, renderPdfPage } from './pdf.js';
+import { clearPdfPageCache, openPdf, renderPdfPage } from './pdf.js';
 import { startVoteRound, summarizeVoteRound, VOTES, VOTE_RULES } from './votes.js';
 import { createPinyinTrie, resolvePinyinAC, sortSeatNamesByPinyin } from '../common/pinyin.js';
 import { decodeMarkdownBytes, isValidMarkdownBytes, renderSafeMarkdown } from '../common/markdown.js';
@@ -185,6 +185,23 @@ function updateSpeechClocks(target, speech, now = Date.now()) {
   }
 }
 
+function isSameMarkdownFrame(prev, next) {
+  return prev?.mode === 'files' && next?.mode === 'files'
+    && prev.file?.kind === 'markdown' && next.file?.kind === 'markdown'
+    && Boolean(prev.file.key) && prev.file.key === next.file.key
+    && (prev.file.version ?? 1) === (next.file.version ?? 1)
+    && prev.file.name === next.file.name;
+}
+
+function applyMarkdownScroll(stage, ratio) {
+  const container = stage.querySelector('.stage-file-markdown');
+  if (!container) return;
+  const clamped = Math.max(0, Math.min(1, typeof ratio === 'number' && Number.isFinite(ratio) ? ratio : 0));
+  container.dataset.scrollRatio = String(clamped);
+  const max = Math.max(0, container.scrollHeight - container.clientHeight);
+  container.scrollTop = Math.round(max * clamped);
+}
+
 function renderStage(stage, scene) {
   stage.replaceChildren();
   stage.dataset.mode = scene?.mode ?? 'waiting';
@@ -241,13 +258,14 @@ function renderStage(stage, scene) {
     counters.remove();
     if (scene.file?.kind === 'markdown') {
       const container = element('div', '', 'stage-file-markdown');
+      container.dataset.mdKey = `${scene.file.key ?? ''}:${scene.file.version ?? 1}`;
+      const ratio = Math.max(0, Math.min(1, typeof scene.file.scrollRatio === 'number' && Number.isFinite(scene.file.scrollRatio) ? scene.file.scrollRatio : 0));
+      container.dataset.scrollRatio = String(ratio);
       // nosemgrep: console-lite-no-raw-html-dom (html 来自 renderSafeMarkdown 净化输出)
       container.innerHTML = scene.file.html || '';
       body.append(container);
-      const ratio = typeof scene.file.scrollRatio === 'number' ? scene.file.scrollRatio : 0;
       requestAnimationFrame(() => {
-        const max = Math.max(0, container.scrollHeight - container.clientHeight);
-        container.scrollTop = Math.round(max * Math.max(0, Math.min(1, ratio)));
+        if (container.isConnected) applyMarkdownScroll(stage, Number(container.dataset.scrollRatio));
       });
     } else if (scene.file) {
       const image = element('img');
@@ -359,8 +377,22 @@ function projectorApp(token) {
   setInterval(() => updateStageTime(stage, frame), 150);
   if (desktop) {
     desktop.onFrame((value) => {
-      frame = value;
       status.textContent = '';
+      if (value?.kind === 'markdown-scroll') {
+        if (frame?.mode === 'files' && frame.file?.kind === 'markdown'
+            && Boolean(frame.file.key) && frame.file.key === value.key
+            && (frame.file.version ?? 1) === (value.version ?? 1)) {
+          frame = { ...frame, file: { ...frame.file, scrollRatio: value.scrollRatio } };
+          applyMarkdownScroll(stage, value.scrollRatio);
+        }
+        return;
+      }
+      const prev = frame;
+      frame = value;
+      if (isSameMarkdownFrame(prev, frame)) {
+        applyMarkdownScroll(stage, frame.file.scrollRatio);
+        return;
+      }
       renderStage(stage, frame);
     });
     desktop.onFullscreen((fs) => { controls.hidden = fs; });
@@ -371,12 +403,34 @@ function projectorApp(token) {
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!owner || event.source !== owner || !expectedOrigin(event) || message?.channel !== MESSAGE_CHANNEL
-        || message.token !== token || !['frame', 'status'].includes(message.type)) return;
+        || message.token !== token || !['frame', 'scroll', 'status'].includes(message.type)) return;
     lastReply = Date.now();
     if (status.textContent) status.textContent = '';
+    if (message.type === 'scroll') {
+      const payload = message.payload;
+      const ratio = typeof payload?.scrollRatio === 'number' && Number.isFinite(payload.scrollRatio)
+        ? Math.max(0, Math.min(1, payload.scrollRatio))
+        : null;
+      if (ratio !== null && payload.prevRevision === revision && frame?.mode === 'files'
+          && frame.file?.kind === 'markdown'
+          && Boolean(frame.file.key) && frame.file.key === payload.key
+          && (frame.file.version ?? 1) === (payload.version ?? 1)) {
+        revision = payload.revision;
+        frame = { ...frame, file: { ...frame.file, scrollRatio: ratio } };
+        applyMarkdownScroll(stage, ratio);
+      } else if (owner && !owner.closed) {
+        sendMessage(owner, token, 'hello', revision);
+      }
+      return;
+    }
     if (message.type === 'frame' && message.payload.revision !== revision) {
       revision = message.payload.revision;
+      const prev = frame;
       frame = message.payload.scene;
+      if (isSameMarkdownFrame(prev, frame)) {
+        applyMarkdownScroll(stage, frame.file.scrollRatio);
+        return;
+      }
       renderStage(stage, frame);
     }
   });
@@ -409,13 +463,25 @@ async function consoleApp() {
   let nativeConnected = false;
   let lastHello = 0;
   let revision = Date.now();
+  let lastSentRevision = null;
+  let lastSentMarkdownKey = '';
   let token = desktop ? null : storedSession(CHANNEL_KEY);
   if (!desktop && !token) {
     token = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, '0')).join('');
     setSession(CHANNEL_KEY, token);
   }
 
-  let seatTrie = createPinyinTrie([]);
+  let seatTrie = null;
+  let seatTrieKey = '';
+  let seatTrieDirty = true;
+
+  function getSeatTrie() {
+    if (seatTrieDirty || !seatTrie) {
+      seatTrie = createPinyinTrie(meeting.seats.map(({ name }) => name));
+      seatTrieDirty = false;
+    }
+    return seatTrie;
+  }
   let timerSearch = '';
   let speakerListSearch = '';
   let fileSearch = '';
@@ -442,6 +508,7 @@ async function consoleApp() {
   let dirty = Boolean(recovered?.dirty);
   let editCount = 0;
   let recoveryTimer = null;
+  let localSaveTimer = null;
   let lastRecovery = Promise.resolve();
   let pauseRecovery = false;
   let fileWrites = Promise.resolve();
@@ -476,6 +543,19 @@ async function consoleApp() {
     return lastRecovery;
   }
 
+  function flushLocalSave() {
+    if (desktop || localSaveTimer === null) return;
+    clearTimeout(localSaveTimer);
+    localSaveTimer = null;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(meeting));
+      storageIssue = false;
+    } catch {
+      storageIssue = true;
+    }
+    showStorageStatus();
+  }
+
   function save(edited = true) {
     syncCompatFields(meeting);
     if (desktop) {
@@ -489,13 +569,8 @@ async function consoleApp() {
       }
       return;
     }
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(meeting));
-      storageIssue = false;
-    } catch {
-      storageIssue = true;
-    }
-    showStorageStatus();
+    clearTimeout(localSaveTimer);
+    localSaveTimer = setTimeout(flushLocalSave, 250);
   }
 
   function previewScene() {
@@ -504,8 +579,13 @@ async function consoleApp() {
   }
 
   function updatePreview() {
+    const prev = scene;
     scene = previewScene();
-    renderStage(preview, scene);
+    if (isSameMarkdownFrame(prev, scene)) {
+      applyMarkdownScroll(preview, scene.file.scrollRatio);
+    } else {
+      renderStage(preview, scene);
+    }
     byId('publish').disabled = !scene || mode === 'files' && (!selectedFile?.frame || selectedFile.loading);
   }
 
@@ -571,28 +651,30 @@ async function consoleApp() {
       if (published.mode === liveMode) {
         if (liveMode === 'timer') {
           const targetId = liveTargetId ?? activeTimer(meeting)?.id;
-          if (published.timerId && targetId && published.timerId !== targetId) return;
+          if (published.timerId && targetId && published.timerId !== targetId) return false;
           const update = buildScene(meeting, 'timer', null, { timerId: published.timerId ?? targetId });
-          if (!update) return;
+          if (!update) return false;
           published = { ...update, meeting: published.meeting };
         } else if (liveMode === 'speakers') {
           const targetId = liveTargetId ?? activeSpeakerList(meeting)?.id;
-          if (published.speakerListId && targetId && published.speakerListId !== targetId) return;
+          if (published.speakerListId && targetId && published.speakerListId !== targetId) return false;
           const update = buildScene(meeting, 'speakers', null, { speakerListId: published.speakerListId ?? targetId });
-          if (!update) return;
+          if (!update) return false;
           published = { ...update, meeting: published.meeting };
         } else {
           const update = liveMode === 'vote'
             ? buildVoteScene(meeting, published.voteId ?? '', published.round)
             : buildScene(meeting, liveMode);
-          if (!update) return;
+          if (!update) return false;
           published = { ...update, meeting: published.meeting };
         }
       } else if (liveMode === 'seats') {
         published = { ...published, attendance: attendance(meeting.seats) };
-      } else return;
+      } else return false;
       airChanged();
+      return true;
     }
+    return false;
   }
 
   function selectMode(nextMode, remember = true) {
@@ -630,10 +712,42 @@ async function consoleApp() {
     return blackout ? { mode: 'dark' } : (frozen ?? published);
   }
 
-  function sendFrame() {
-    if (desktop) desktop.publish(onAirScene());
-    else if (projector && !projector.closed) {
-      sendMessage(projector, token, 'frame', { revision, scene: onAirScene() });
+  function markdownFrameKey(frameScene) {
+    if (frameScene?.mode !== 'files' || frameScene.file?.kind !== 'markdown' || !frameScene.file.key) return '';
+    return `${frameScene.file.key}:${frameScene.file.version ?? 1}`;
+  }
+
+  function sendFrame(scrollMeta = null) {
+    const mdKey = scrollMeta ? `${scrollMeta.key}:${scrollMeta.version}` : '';
+    if (desktop) {
+      if (scrollMeta && !blackout && !frozen && lastSentMarkdownKey === mdKey) {
+        desktop.publish({
+          kind: 'markdown-scroll',
+          key: scrollMeta.key,
+          version: scrollMeta.version,
+          scrollRatio: scrollMeta.scrollRatio,
+        });
+        return;
+      }
+      const nextScene = onAirScene();
+      lastSentMarkdownKey = markdownFrameKey(nextScene);
+      desktop.publish(nextScene);
+    } else if (projector && !projector.closed) {
+      if (scrollMeta && !blackout && !frozen && lastSentMarkdownKey === mdKey && lastSentRevision !== null) {
+        sendMessage(projector, token, 'scroll', {
+          revision,
+          prevRevision: lastSentRevision,
+          key: scrollMeta.key,
+          version: scrollMeta.version,
+          scrollRatio: scrollMeta.scrollRatio,
+        });
+        lastSentRevision = revision;
+        return;
+      }
+      const nextScene = onAirScene();
+      lastSentMarkdownKey = markdownFrameKey(nextScene);
+      lastSentRevision = revision;
+      sendMessage(projector, token, 'frame', { revision, scene: nextScene });
     }
   }
 
@@ -667,8 +781,12 @@ async function consoleApp() {
     byId('clear-projector').disabled = !published && !blackout && !frozen;
   }
 
-  function airChanged() {
+  function airChanged(scrollMeta = null) {
     revision += 1;
+    if (scrollMeta) {
+      sendFrame(scrollMeta);
+      return;
+    }
     const savedScene = (state) => state?.mode === 'files' ? null : state;
     if (!desktop) setSession(stageKey, JSON.stringify({
       published: savedScene(published), frozen: savedScene(frozen), blackout, linked,
@@ -691,6 +809,8 @@ async function consoleApp() {
     const url = new URL(location.href);
     url.hash = `projector=${token}`;
     lastHello = 0;
+    lastSentMarkdownKey = '';
+    lastSentRevision = null;
     projector = window.open(url.href, `console-lite-projector-${token}`, 'popup,width=1200,height=700');
     refreshConnection();
     if (!projector) report('浏览器拦截了弹出窗口。允许弹出窗口后重试。', true);
@@ -894,9 +1014,9 @@ async function consoleApp() {
 
   function timerChanged(targetTimer = activeTimer(meeting)) {
     syncCompatFields(meeting);
-    meetingChanged('timer', true, targetTimer.id);
+    const aired = meetingChanged('timer', true, targetTimer.id);
     refreshTimerControls();
-    renderTimerList();
+    if (!aired) renderTimerList();
   }
 
   function setDuration(duration) {
@@ -1007,7 +1127,7 @@ async function consoleApp() {
     }
 
     function update() {
-      items = resolvePinyinAC(seatTrie, input.value, 5);
+      items = input.value.trim() ? resolvePinyinAC(getSeatTrie(), input.value, 5) : [];
       if (index >= items.length) index = Math.max(0, items.length - 1);
       render();
     }
@@ -1374,7 +1494,11 @@ async function consoleApp() {
   function renderSeats() {
     byId('seat-total').textContent = `${meeting.seats.length} 个席位`;
     byId('present-all').disabled = !meeting.seats.some((seat) => seat.status === 'pending');
-    seatTrie = createPinyinTrie(meeting.seats.map(({ name }) => name));
+    const nextSeatTrieKey = meeting.seats.map(({ name }) => `${name.length}:${name}`).join('\n');
+    if (nextSeatTrieKey !== seatTrieKey) {
+      seatTrieKey = nextSeatTrieKey;
+      seatTrieDirty = true;
+    }
     const list = byId('seat-list');
     list.replaceChildren();
     if (!meeting.seats.length) list.append(element('li', '请点击编辑添加席位', 'empty'));
@@ -1720,12 +1844,20 @@ async function consoleApp() {
   const replaceInput = byId('replace-file-input');
 
   function syncMarkdownScroll(file, ratio) {
-    file.scrollRatio = Math.max(0, Math.min(1, ratio));
+    const nextRatio = Math.max(0, Math.min(1, ratio));
+    if (file.frame?.kind === 'markdown' && file.scrollRatio === nextRatio) return;
+    file.scrollRatio = nextRatio;
     if (file.frame && file.frame.kind === 'markdown') {
       file.frame = { ...file.frame, scrollRatio: file.scrollRatio };
       if (linked && published?.mode === 'files' && publishedFile === file) {
         published = { ...published, file: file.frame };
-        airChanged();
+        if (!blackout && !frozen) {
+          airChanged({
+            key: file.frame.key,
+            version: file.frame.version ?? 1,
+            scrollRatio: file.scrollRatio,
+          });
+        }
       }
       if (mode === 'files' && selectedFile === file) updatePreview();
     }
@@ -1841,6 +1973,7 @@ async function consoleApp() {
     }
     // 先完成桌面端附件写入，持久化成功后再替换内存状态，避免写入失败导致原文件半途损坏。
     const nextId = desktop ? await desktop.putAttachment(bytes) : target.id;
+    if (target === selectedFile) clearPdfPageCache();
     releaseFile(target);
     target.prepareSeq = ++prepareSeq;
     target.loading = false;
@@ -1909,6 +2042,7 @@ async function consoleApp() {
           if (frozen?.mode === 'files') frozen = null;
           airChanged();
         }
+        if (file === selectedFile) clearPdfPageCache();
         releaseFile(file);
         selectFile(selectedFile === file ? files[0] ?? null : selectedFile);
         if (wasPublished) report('已移除正在投影的文件，已清除文件投影。');
@@ -1922,10 +2056,16 @@ async function consoleApp() {
   }
 
   function releaseFile(file) {
-    if (file.document) file.document.then((documentProxy) => documentProxy.destroy()).catch(() => {});
+    if (file.document) {
+      file.document.then((documentProxy) => {
+        clearPdfPageCache(documentProxy);
+        return documentProxy.destroy();
+      }).catch(() => {});
+    }
   }
 
   function selectFile(file) {
+    if (selectedFile !== file) clearPdfPageCache();
     clearTimeout(mdScrollTimer);
     selectedFile = file;
     renderFiles();
@@ -1970,7 +2110,7 @@ async function consoleApp() {
         const bytes = new Uint8Array(await file.source.arrayBuffer());
         if (stale()) return;
         const html = renderSafeMarkdown(decodeMarkdownBytes(bytes));
-        file.frame = { kind: 'markdown', name: file.name, html, scrollRatio: file.scrollRatio ?? 0, version: file.version ?? 1 };
+        file.frame = { kind: 'markdown', key: file.localKey, name: file.name, html, scrollRatio: file.scrollRatio ?? 0, version: file.version ?? 1 };
       } else {
         const src = await new Promise((resolve, reject) => {
           const reader = new FileReader();
@@ -2134,6 +2274,7 @@ async function consoleApp() {
       byId('timer-search').value = '';
       byId('speaker-list-search').value = '';
       byId('file-search').value = '';
+      clearPdfPageCache();
       files.forEach(releaseFile);
       files.splice(0, files.length);
       selectedFile = null;
@@ -2179,6 +2320,7 @@ async function consoleApp() {
     byId('file-search').value = '';
     dirty = Boolean(value?.dirty);
     editCount = 0;
+    clearPdfPageCache();
     files.forEach(releaseFile);
     const nextFiles = (draft?.files ?? []).map((file) => ({
       ...file,
@@ -2282,6 +2424,10 @@ async function consoleApp() {
     refreshOnAir();
     selectMode('cover', false);
     setInterval(refreshConnection, 1000);
+    window.addEventListener('pagehide', flushLocalSave);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushLocalSave();
+    });
   }
   byId('console').hidden = false;
   setInterval(() => {

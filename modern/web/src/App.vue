@@ -1,41 +1,102 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  ApiError, getCachedCapabilities, loadCapabilities, meetingPath, request,
+  ApiError, getCachedCapabilities, hasKnownRealtimeMode, loadCapabilities, meetingPath, request,
   type BatchInviteRequest, type BatchInviteResult, type Command, type CommandRequest, type ControlSnapshot, type Device, type Invitation,
   type Ballot, type InvitationDetails, type InvitationRequest, type MeetingAccess, type OwnerAccess, type Role, type ServerCapabilities, type Snapshot,
 } from './api'
 import { openRealtimeStream, type RealtimeHandle } from './realtime'
+import { clearPdfHandoffs } from './pdf'
 import type { BrowserLegacyArchive } from './legacy-browser'
 import TimerFace from './TimerFace.vue'
-import TimersView from './TimersView.vue'
 import AttendanceStrip from './AttendanceStrip.vue'
-import ProjectedContent from './ProjectedContent.vue'
-import RecordDownload from './RecordDownload.vue'
-import FilesView from './FilesView.vue'
-import VotesView from './VotesView.vue'
 import VoteTally from './VoteTally.vue'
 import VoterView from './VoterView.vue'
 import { formatClock, speechState } from './speech'
 
-function asyncSectionFallback(title: string, note: string) {
-  return () => h('section', { class: 'view-section' }, [
-    h('h1', { class: 'view-title' }, title),
-    h('p', { class: 'hint', role: 'status' }, note),
-  ])
+function reloadPage() {
+  window.location.reload()
 }
 
-// 懒加载含拼音词典的视图，大幅压缩代表投票端与投影端首屏 JS 体积。
+function asyncFallback(render: () => ReturnType<typeof h>) {
+  return defineComponent({ inheritAttrs: false, setup: () => render })
+}
+
+function asyncSectionFallback(title: string, note: string, retryable = false) {
+  return asyncFallback(() => h('section', { class: 'view-section' }, [
+    h('h1', { class: 'view-title' }, title),
+    h('p', { class: 'hint', role: retryable ? 'alert' : 'status' }, note),
+    ...(retryable
+      ? [h('div', { class: 'actions' }, [
+          h('button', { class: 'button', type: 'button', onClick: reloadPage }, '重新加载'),
+        ])]
+      : []),
+  ]))
+}
+
+function asyncRecordDownloadFallback(note: string, retryable = false) {
+  return asyncFallback(() => h('span', { class: 'record-download' }, [
+    h('span', { class: 'hint', role: retryable ? 'alert' : 'status' }, note),
+    ...(retryable
+      ? [h('button', { class: 'button button--quiet', type: 'button', onClick: reloadPage }, '重试')]
+      : []),
+  ]))
+}
+
+function asyncProjectionFallback(note: string, retryable = false) {
+  return asyncFallback(() => h('div', { class: 'projected-content' }, [
+    h('div', { class: 'screen-field' }, [
+      h('div', { class: 'file-stage-message' }, [
+        h('p', { class: 'hint', role: retryable ? 'alert' : 'status' }, note),
+        ...(retryable
+          ? [h('button', { class: 'button', type: 'button', onClick: reloadPage }, '重新加载')]
+          : []),
+      ]),
+    ]),
+  ]))
+}
+
+// 懒加载含拼音词典及非首屏核心视图，压缩代表投票端与投影端首屏 JS 体积。
 const SeatsView = defineAsyncComponent({
   loader: () => import('./SeatsView.vue'),
   loadingComponent: asyncSectionFallback('席位', '正在载入席位视图…'),
-  errorComponent: asyncSectionFallback('席位', '载入失败，请检查网络后重试。'),
+  errorComponent: asyncSectionFallback('席位', '载入失败，请检查网络后重试。', true),
   delay: 0,
 })
 const SpeakersView = defineAsyncComponent({
   loader: () => import('./SpeakersView.vue'),
   loadingComponent: asyncSectionFallback('发言名单', '正在载入发言名单…'),
-  errorComponent: asyncSectionFallback('发言名单', '载入失败，请检查网络后重试。'),
+  errorComponent: asyncSectionFallback('发言名单', '载入失败，请检查网络后重试。', true),
+  delay: 0,
+})
+const TimersView = defineAsyncComponent({
+  loader: () => import('./TimersView.vue'),
+  loadingComponent: asyncSectionFallback('计时器', '正在载入计时器…'),
+  errorComponent: asyncSectionFallback('计时器', '载入失败，请检查网络后重试。', true),
+  delay: 0,
+})
+const FilesView = defineAsyncComponent({
+  loader: () => import('./FilesView.vue'),
+  loadingComponent: asyncSectionFallback('文件', '正在载入文件视图…'),
+  errorComponent: asyncSectionFallback('文件', '载入失败，请检查网络后重试。', true),
+  delay: 0,
+})
+const VotesView = defineAsyncComponent({
+  loader: () => import('./VotesView.vue'),
+  loadingComponent: asyncSectionFallback('投票', '正在载入投票视图…'),
+  errorComponent: asyncSectionFallback('投票', '载入失败，请检查网络后重试。', true),
+  delay: 0,
+})
+const RecordDownload = defineAsyncComponent({
+  loader: () => import('./RecordDownload.vue'),
+  loadingComponent: asyncRecordDownloadFallback('载入中…'),
+  errorComponent: asyncRecordDownloadFallback('载入失败', true),
+  delay: 0,
+})
+const ProjectedContent = defineAsyncComponent({
+  loader: () => import('./ProjectedContent.vue'),
+  loadingComponent: asyncProjectionFallback('正在载入投影画面…'),
+  errorComponent: asyncProjectionFallback('投影画面载入失败，请检查网络后重试。', true),
   delay: 0,
 })
 
@@ -110,7 +171,7 @@ let serverAtSample = Date.now()
 let sampledAt = clock.value
 let stream: RealtimeHandle | null = null
 let streamGeneration = 0
-let clockInterval: number | undefined
+let clockTimer: number | undefined
 let deviceInterval: number | undefined
 let accessLoad = 0
 let inviteAttempt = ''
@@ -262,6 +323,7 @@ function applySnapshot(incoming: Snapshot) {
   sampledAt = performance.now()
   clock.value = sampledAt
   snapshot.value = incoming
+  scheduleClockTick()
 }
 
 function stopStream() {
@@ -273,6 +335,8 @@ function stopStream() {
 
 function returnHome() {
   stopStream()
+  clearClockTimer()
+  clearPdfHandoffs()
   legacyController?.abort()
   legacyController = null
   legacyBusy.value = false
@@ -328,13 +392,14 @@ function connect(id: string) {
   stopStream()
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
   const generation = streamGeneration
-  void loadCapabilities().then((caps) => {
-    capabilities.value = caps
+  let upgradedToWs = false
+  const startStream = (mode: 'ws' | 'sse') => {
     if (generation !== streamGeneration || meetingId.value !== id) return
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+    stream?.close()
     stream = openRealtimeStream({
       meetingId: id,
-      mode: caps.realtime,
+      mode,
       onSnapshot: (incoming) => {
         if (generation !== streamGeneration) return
         applySnapshot(incoming)
@@ -348,11 +413,31 @@ function connect(id: string) {
         connected.value = online
         if (online && !wasConnected && activeSection.value === 'devices') void loadAccess()
       },
+      onUpgrade: (nextMode) => {
+        // realtime.ts 探活热升级为 WS 时同步回调，确保早于下方 capsPromise.then 置位以避免冗余重连。
+        if (generation === streamGeneration && nextMode === 'ws') upgradedToWs = true
+      },
       onCapabilitiesUpdated: (updated) => {
         capabilities.value = updated
       },
     })
+  }
+  const capsPromise = loadCapabilities().then((caps) => {
+    capabilities.value = caps
+    return caps
   })
+  if (hasKnownRealtimeMode()) {
+    const initialMode = getCachedCapabilities().realtime
+    startStream(initialMode)
+    void capsPromise.then((caps) => {
+      if (generation !== streamGeneration || meetingId.value !== id) return
+      if (initialMode === 'sse' && caps.realtime === 'ws' && !upgradedToWs) {
+        startStream('ws')
+      }
+    })
+    return
+  }
+  void capsPromise.then((caps) => startStream(caps.realtime))
 }
 
 function onOffline() {
@@ -579,6 +664,24 @@ async function confirmLegacyImport() {
   }
 }
 
+async function resyncMeeting(id: string, expectedGrantId: string) {
+  try {
+    const fresh = await request<Snapshot>(meetingPath(id))
+    const current = control.value ?? voter.value
+    if (meetingId.value !== id || (current && current.grantId !== expectedGrantId)) return
+    applySnapshot(fresh)
+    if (!connected.value) connect(id)
+  } catch (error) {
+    const current = control.value ?? voter.value
+    if (meetingId.value !== id || (current && current.grantId !== expectedGrantId)) return
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+      endAccess()
+    } else if (!connected.value) {
+      connect(id)
+    }
+  }
+}
+
 async function sendCommand(command?: Command, commandId?: string): Promise<ControlSnapshot | null> {
   const active = control.value ?? voter.value
   if (!active || !connected.value || commandBusy.value || (command && pendingCommand.value)) return null
@@ -637,7 +740,7 @@ async function sendCommand(command?: Command, commandId?: string): Promise<Contr
     const unresolved = !(error instanceof ApiError) || error.status >= 500
     pendingCommand.value = unresolved ? envelope : null
     if (error instanceof ApiError && ['STALE_REVISION', 'STALE_BALLOT', 'STALE_ROSTER'].includes(error.code ?? '')) {
-      connect(active.meetingId)
+      void resyncMeeting(active.meetingId, active.grantId)
     }
     report(error, unresolved ? '未收到指令确认。连接恢复后可用同一指令重试。' : '服务器未接受这条指令。')
     return null
@@ -695,7 +798,9 @@ async function loadAccess(): Promise<boolean> {
   try {
     const [joined, unused] = await Promise.all([
       request<{ devices: Device[] }>(`${path}/devices`),
-      request<{ invites: InvitationDetails[] }>(`${path}/invites`),
+      active.archivedAt
+        ? Promise.resolve<{ invites: InvitationDetails[] }>({ invites: [] })
+        : request<{ invites: InvitationDetails[] }>(`${path}/invites`),
     ])
     if (!stillCurrent()) return false
     devices.value = joined.devices
@@ -719,6 +824,7 @@ async function createBatchInvites(input: BatchInviteRequest) {
   const grantId = control.value!.grantId
   resetNotice()
   adminBusy.value = true
+  let submitted = false
   try {
     if (!await loadAccess()) return
     const active = control.value
@@ -741,6 +847,7 @@ async function createBatchInvites(input: BatchInviteRequest) {
     }
     const path = `${meetingPath(active.meetingId)}/invites/batch`
     accessLoad += 1
+    submitted = true
     const result = await request<BatchInviteResult>(path, 'POST', input)
     if (control.value?.grantId !== grantId) return
     batchInvitations.value = result
@@ -756,7 +863,7 @@ async function createBatchInvites(input: BatchInviteRequest) {
     if (control.value?.grantId === grantId) report(error, '批量生成席位邀请失败，请查看邀请列表。')
   } finally {
     adminBusy.value = false
-    if (control.value?.grantId === grantId) void loadAccess()
+    if (submitted && control.value?.grantId === grantId) void loadAccess()
   }
 }
 
@@ -859,21 +966,118 @@ function dateTime(timestamp: number) {
   return new Date(timestamp).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
 }
 
-function hasActiveClock(): boolean {
-  const current = snapshot.value
-  if (!current) return false
-  if (current.published?.deadlineMs !== null && current.published?.deadlineMs !== undefined) return true
-  if (current.publishedSpeakerList
-      && (current.publishedSpeakerList.speech.current.deadlineMs !== null || current.publishedSpeakerList.speech.total.deadlineMs !== null)) {
-    return true
+const CLOCK_SMOOTH_INTERVAL_MS = 100
+const CLOCK_BOUNDARY_BUFFER_MS = 8
+
+function clearClockTimer() {
+  if (clockTimer !== undefined) {
+    window.clearTimeout(clockTimer)
+    clockTimer = undefined
   }
-  if (current.role === 'owner' || current.role === 'editor') {
-    if (current.timers.some((item) => item.deadlineMs !== null)) return true
-    if (current.speakerLists.some((item) => item.speech.current.deadlineMs !== null || item.speech.total.deadlineMs !== null)) {
-      return true
+}
+
+function collectClockDelay(displayedNow: number, liveNow: number): number | null {
+  if (typeof document !== 'undefined' && document.hidden) return null
+  const current = snapshot.value
+  if (!current) return null
+
+  const viewingProjection = current.role === 'projector' || revokedProjector.value
+    || ((current.role === 'owner' || current.role === 'editor') && activeSection.value === 'projection')
+
+  const nextTransitions: number[] = []
+  let smooth = false
+
+  const pushDeadline = (deadlineMs: number | null | undefined) => {
+    if (typeof deadlineMs !== 'number' || deadlineMs <= displayedNow) return
+    const rem = deadlineMs - liveNow
+    if (rem <= 0) {
+      nextTransitions.push(0)
+      return
+    }
+    const mod = rem % 1000
+    nextTransitions.push((mod === 0 ? 1000 : mod) + CLOCK_BOUNDARY_BUFFER_MS)
+  }
+
+  const pushSpeechClock = (deadlineMs: number | null, stopAt: number) => {
+    if (deadlineMs === null || stopAt <= displayedNow) return
+    const stopRem = stopAt - liveNow
+    if (stopRem <= 0) {
+      nextTransitions.push(0)
+      return
+    }
+    const clockRem = deadlineMs - liveNow
+    const mod = clockRem % 1000
+    const nextSecond = clockRem <= 0 ? 0 : (mod === 0 ? 1000 : mod)
+    nextTransitions.push(Math.min(nextSecond, stopRem) + CLOCK_BOUNDARY_BUFFER_MS)
+  }
+
+  const pushSpeech = (speech: { current: { deadlineMs: number | null }; total: { deadlineMs: number | null } }) => {
+    const cur = speech.current.deadlineMs
+    const tot = speech.total.deadlineMs
+    if (cur === null && tot === null) return
+    const stopAt = Math.min(cur ?? Infinity, tot ?? Infinity)
+    if (stopAt <= displayedNow) return
+    pushSpeechClock(cur, stopAt)
+    pushSpeechClock(tot, stopAt)
+  }
+
+  if (viewingProjection) {
+    const pubDeadline = current.published?.deadlineMs
+    if (typeof pubDeadline === 'number' && pubDeadline > displayedNow) {
+      smooth = true
+      const rem = pubDeadline - liveNow
+      nextTransitions.push(rem <= 0 ? 0 : Math.min(CLOCK_SMOOTH_INTERVAL_MS, rem + CLOCK_BOUNDARY_BUFFER_MS))
+    }
+    if (current.publishedSpeakerList) {
+      pushSpeech(current.publishedSpeakerList.speech)
+    }
+  } else if (current.role === 'owner' || current.role === 'editor') {
+    const section = activeSection.value
+    if (section === 'home' || section === 'timer') {
+      for (const timer of current.timers) {
+        pushDeadline(timer.deadlineMs)
+      }
+    }
+    if (section === 'home' || section === 'speakers') {
+      for (const list of current.speakerLists) {
+        pushSpeech(list.speech)
+      }
     }
   }
-  return false
+
+  if (!nextTransitions.length) return null
+  const delay = Math.min(...nextTransitions)
+  return smooth ? Math.min(delay, CLOCK_SMOOTH_INTERVAL_MS) : delay
+}
+
+function scheduleClockTick() {
+  clearClockTimer()
+  const perfNow = performance.now()
+  const displayedNow = serverAtSample + clock.value - sampledAt
+  const liveNow = serverAtSample + perfNow - sampledAt
+  const delay = collectClockDelay(displayedNow, liveNow)
+  if (delay === null) return
+  clockTimer = window.setTimeout(() => {
+    clockTimer = undefined
+    clock.value = performance.now()
+    scheduleClockTick()
+  }, Math.max(0, Math.ceil(delay)))
+}
+
+function syncClockNow() {
+  clock.value = performance.now()
+  scheduleClockTick()
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    clearClockTimer()
+    return
+  }
+  syncClockNow()
+  if (activeSection.value === 'devices' && !adminBusy.value && !loadingAccess.value && isOwner.value && connected.value) {
+    void loadAccess()
+  }
 }
 
 onMounted(() => {
@@ -881,27 +1085,26 @@ onMounted(() => {
   window.addEventListener('offline', onOffline)
   window.addEventListener('pagehide', onPageHide)
   window.addEventListener('pageshow', onPageShow)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   void loadCapabilities().then((caps) => { capabilities.value = caps })
   if (meetingId.value && navigator.onLine !== false) connect(meetingId.value)
-  let idleTicks = 0
-  clockInterval = window.setInterval(() => {
-    if (hasActiveClock()) {
-      idleTicks = 0
-      clock.value = performance.now()
-      return
-    }
-    idleTicks += 1
-    if (idleTicks >= 10) {
-      idleTicks = 0
-      clock.value = performance.now()
-    }
-  }, 100)
+  syncClockNow()
   deviceInterval = window.setInterval(() => {
-    if (activeSection.value === 'devices' && !adminBusy.value) void loadAccess()
+    if (
+      activeSection.value === 'devices'
+      && !adminBusy.value
+      && !document.hidden
+      && !loadingAccess.value
+      && isOwner.value
+      && connected.value
+    ) {
+      void loadAccess()
+    }
   }, 7000)
 })
 
 watch(activeSection, section => {
+  syncClockNow()
   if (section === 'devices') void loadAccess()
   if (section !== 'record') {
     confirmDeleteMeeting.value = false
@@ -943,7 +1146,8 @@ onUnmounted(() => {
   window.removeEventListener('offline', onOffline)
   window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('pageshow', onPageShow)
-  window.clearInterval(clockInterval)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  clearClockTimer()
   window.clearInterval(deviceInterval)
 })
 </script>

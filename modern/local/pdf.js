@@ -1,7 +1,10 @@
 let engine;
 
 function bytes(base64) {
-  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+  const binary = atob(base64);
+  const output = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) output[i] = binary.charCodeAt(i);
+  return output;
 }
 
 async function loadEngine() {
@@ -28,11 +31,20 @@ async function loadEngine() {
   } finally {
     URL.revokeObjectURL(workerUrl);
   }
+  const resourceCache = new Map();
   class BinaryDataFactory {
     async fetch({ kind, filename }) {
-      const resource = assets[kind]?.[filename];
-      if (!resource) throw new Error(`Missing PDF resource: ${filename}`);
-      return bytes(resource);
+      const cacheKey = `${kind}\0${filename}`;
+      let decoded = resourceCache.get(cacheKey);
+      if (!decoded) {
+        const resource = assets[kind]?.[filename];
+        if (!resource) throw new Error(`Missing PDF resource: ${filename}`);
+        decoded = bytes(resource);
+        resourceCache.set(cacheKey, decoded);
+        delete assets[kind][filename];
+      }
+      // Return a copy so PDF.js cannot mutate or detach the cached buffer when transferring to the worker.
+      return decoded.slice();
     }
   }
   return { pdfjs, worker: pdfjs.PDFWorker.create({ port }), BinaryDataFactory };
@@ -61,8 +73,31 @@ const MIN_PDF_SCALE = 0.05;
 const MAX_PDF_SCALE = 8;
 const MAX_CANVAS_SIDE = 4096;
 const MAX_CANVAS_PIXELS = 4096 * 4096;
+const PDF_PAGE_CACHE_LIMIT = 3;
+const pageCache = new Map();
+let cachedDocument = null;
+let cacheEpoch = 0;
+
+export function clearPdfPageCache(documentProxy) {
+  if (documentProxy && cachedDocument !== documentProxy) return;
+  pageCache.clear();
+  cachedDocument = null;
+  cacheEpoch += 1;
+}
 
 export async function renderPdfPage(documentProxy, pageNumber) {
+  if (cachedDocument !== documentProxy) {
+    pageCache.clear();
+    cachedDocument = documentProxy;
+    cacheEpoch += 1;
+  }
+  const cached = pageCache.get(pageNumber);
+  if (cached !== undefined) {
+    pageCache.delete(pageNumber);
+    pageCache.set(pageNumber, cached);
+    return cached;
+  }
+  const epoch = cacheEpoch;
   const page = await documentProxy.getPage(pageNumber);
   try {
     const original = page.getViewport({ scale: 1 });
@@ -80,10 +115,33 @@ export async function renderPdfPage(documentProxy, pageNumber) {
     }
     const viewport = page.getViewport({ scale });
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.min(MAX_CANVAS_SIDE, Math.ceil(viewport.width)));
-    canvas.height = Math.max(1, Math.min(MAX_CANVAS_SIDE, Math.ceil(viewport.height)));
-    await page.render({ canvas, viewport }).promise;
-    return canvas.toDataURL('image/png');
+    try {
+      canvas.width = Math.max(1, Math.min(MAX_CANVAS_SIDE, Math.ceil(viewport.width)));
+      canvas.height = Math.max(1, Math.min(MAX_CANVAS_SIDE, Math.ceil(viewport.height)));
+      await page.render({ canvas, viewport }).promise;
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error('Failed to encode PDF page image'));
+        }, 'image/png');
+      });
+      const src = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error ?? new Error('Failed to read PDF page image'));
+        reader.readAsDataURL(blob);
+      });
+      if (epoch === cacheEpoch && cachedDocument === documentProxy) {
+        pageCache.set(pageNumber, src);
+        while (pageCache.size > PDF_PAGE_CACHE_LIMIT) {
+          pageCache.delete(pageCache.keys().next().value);
+        }
+      }
+      return src;
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   } finally {
     page.cleanup();
   }

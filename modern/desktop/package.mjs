@@ -15,7 +15,7 @@ const root = resolve(here, '../..');
 const dist = resolve(here, '../dist');
 
 const rawArgs = process.argv.slice(2);
-const allowedFlags = new Set(['--installer']);
+const allowedFlags = new Set(['--installer', '--no-archive']);
 const flags = new Set();
 const positional = [];
 for (const arg of rawArgs) {
@@ -32,6 +32,10 @@ const edition = cloud ? 'cloud-desktop' : 'desktop';
 const out = join(dist, edition);
 const [platform = process.platform, arch = process.arch] = positional.slice(cloud ? 1 : 0);
 const buildInstaller = flags.has('--installer') || process.env.CONSOLE_LITE_BUILD_INSTALLER === '1';
+// 仅用于冒烟测试的打包轮次：跳过 .zip 归档（安全校验与签名照常执行，--installer 仍会生成安装包）。
+const skipArchiveReason = flags.has('--no-archive') ? '--no-archive'
+  : process.env.CONSOLE_LITE_SKIP_ARCHIVE === '1' ? 'CONSOLE_LITE_SKIP_ARCHIVE=1' : null;
+const skipArchive = Boolean(skipArchiveReason);
 const disableInspect = process.env.CONSOLE_LITE_DISABLE_INSPECT === '1';
 
 if (platform !== process.platform || !['win32', 'darwin'].includes(platform) || !['x64', 'arm64'].includes(arch)) {
@@ -246,8 +250,7 @@ const stage = await mkdtemp(join(temp, 'console-lite-package-'));
 if (dirname(await realpath(stage)) !== temp) throw new Error('Invalid packaging folder');
 
 try {
-  await mkdir(join(stage, edition));
-  await mkdir(join(stage, 'images'));
+  await Promise.all([mkdir(join(stage, edition)), mkdir(join(stage, 'images'))]);
   const editionFiles = cloud
     ? ['main.mjs', 'helpers.mjs', 'preload.cjs', 'launcher.html', 'launcher.css', 'launcher.js']
     : ['main.mjs', 'helpers.mjs', 'preload.cjs', 'documents.mjs'];
@@ -336,9 +339,14 @@ try {
       execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', bundle, notaryZip]);
       notarizeAndStapleMac(notaryZip, bundle, appleNotaryArgs);
     }
+    // 无论是否跳过归档都先清理旧 zip，避免上一轮遗留产物被误当作本次构建结果。
     await rm(archive, { force: true });
-    execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', bundle, archive]);
-    console.log(`Built ${archive}`);
+    if (skipArchive) {
+      console.log(`Skipped zip archive (${skipArchiveReason}); app bundle at ${bundle}`);
+    } else {
+      execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', bundle, archive]);
+      console.log(`Built ${archive}`);
+    }
 
     if (buildInstaller) {
       const dmg = join(out, `${prefix}-${manifest.version}-${platform}-${arch}.dmg`);
@@ -363,9 +371,14 @@ try {
     const packagedExe = join(directory, appExe);
     await assertFusesApplied(packagedExe);
     signWindowsFile(packagedExe);
+    // 无论是否跳过归档都先清理旧 zip，避免上一轮遗留产物被误当作本次构建结果。
     await rm(archive, { force: true });
-    execFileSync('tar.exe', ['-a', '-cf', archive, '-C', out, basename(directory)], { windowsHide: true });
-    console.log(`Built ${archive}`);
+    if (skipArchive) {
+      console.log(`Skipped zip archive (${skipArchiveReason}); executable at ${packagedExe}`);
+    } else {
+      execFileSync('tar.exe', ['-a', '-cf', archive, '-C', out, basename(directory)], { windowsHide: true });
+      console.log(`Built ${archive}`);
+    }
 
     if (buildInstaller) {
       const makensis = findMakensis();

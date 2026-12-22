@@ -4,6 +4,8 @@ import { createPinyinTrie, resolvePinyinAC } from '../../common/pinyin.js'
 import type { Command, ControlSnapshot, Seat, SpeakerList } from './api'
 import { formatClock, speechState } from './speech'
 
+let cachedSeatTrie: { key: string; trie: ReturnType<typeof createPinyinTrie> } | null = null
+
 const props = defineProps<{
   lists: SpeakerList[]
   seats: Seat[]
@@ -40,7 +42,14 @@ const filteredLists = computed(() => {
   return props.lists.filter(item => item.name.toLowerCase().includes(query))
 })
 
-const seatTrie = computed(() => createPinyinTrie(props.seats.map(seat => seat.name)))
+const seatNamesKey = computed(() => props.seats.map(seat => seat.name).join('\0'))
+const seatTrie = computed(() => {
+  const key = seatNamesKey.value
+  if (cachedSeatTrie && cachedSeatTrie.key === key) return cachedSeatTrie.trie
+  const trie = createPinyinTrie(props.seats.map(seat => seat.name))
+  cachedSeatTrie = { key, trie }
+  return trie
+})
 
 const creating = ref(false)
 const newName = ref('')
@@ -62,7 +71,11 @@ const editError = ref('')
 const speakerName = ref('')
 const addAcOpen = ref(false)
 const addAcIndex = ref(0)
-const addAcItems = computed(() => addAcOpen.value ? resolvePinyinAC(seatTrie.value, speakerName.value, 5) : [])
+const addAcItems = computed(() => {
+  if (!addAcOpen.value) return []
+  const query = speakerName.value.trim()
+  return query ? resolvePinyinAC(seatTrie.value, query, 5) : []
+})
 
 // 行内改名与拼音补全
 const editingEntryIndex = ref<number | null>(null)
@@ -70,7 +83,11 @@ const editingOriginalName = ref('')
 const editingEntryName = ref('')
 const editAcOpen = ref(false)
 const editAcIndex = ref(0)
-const editAcItems = computed(() => editAcOpen.value ? resolvePinyinAC(seatTrie.value, editingEntryName.value, 5) : [])
+const editAcItems = computed(() => {
+  if (!editAcOpen.value) return []
+  const query = editingEntryName.value.trim()
+  return query ? resolvePinyinAC(seatTrie.value, query, 5) : []
+})
 const entryEditInput = ref<HTMLInputElement[] | null>(null)
 
 // 拖拽重排状态

@@ -11,8 +11,10 @@ export interface RealtimeOptions {
   onRevoked: () => void
   onConnectedChange: (online: boolean) => void
   onCapabilitiesUpdated?: (caps: ServerCapabilities) => void
+  onUpgrade?: (mode: 'ws') => void
 }
 
+const SSE_PROBE_DELAYS_MS = [1_200, 3_000, 6_000, 8_000]
 const WS_HEARTBEAT_INTERVAL_MS = 45_000
 const WS_HEARTBEAT_TIMEOUT_MS = 10_000
 const WS_RECONNECT_BASE_MS = 1_000
@@ -20,6 +22,10 @@ const WS_RECONNECT_MAX_MS = 8_000
 
 function isBrowserOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden
 }
 
 /**
@@ -36,6 +42,9 @@ export function openRealtimeStream(options: RealtimeOptions): RealtimeHandle {
     activeHandle = mode === 'ws'
       ? createWebSocketTransport(options, () => closed, () => { closed = true })
       : createSseTransport(options, () => closed, () => { closed = true }, (nextMode) => {
+        if (closed) return
+        // 同步通知调用方热升级，避免竞态下晚于 capabilitiesInFlight 的回调导致冗余重连。
+        options.onUpgrade?.(nextMode)
         if (closed) return
         void loadCapabilities().then((caps) => options.onCapabilitiesUpdated?.(caps))
         startTransport(nextMode)
@@ -62,6 +71,7 @@ function createSseTransport(
   let closed = false
   let connected = false
   let probing = false
+  let probeAttempt = 0
   let reachabilityTimer: number | undefined
   let source: EventSource | null = null
 
@@ -72,17 +82,38 @@ function createSseTransport(
     }
   }
 
-  const scheduleProbe = (activeSource: EventSource, delayMs: number) => {
-    if (closed || isOuterClosed() || activeSource !== source || connected || probing || isBrowserOffline()) return
+  const nextProbeDelay = () => {
+    const base = SSE_PROBE_DELAYS_MS[Math.min(probeAttempt, SSE_PROBE_DELAYS_MS.length - 1)]!
+    return Math.round(base * (0.75 + Math.random() * 0.5))
+  }
+
+  const scheduleProbe = (activeSource: EventSource) => {
+    if (
+      closed
+      || isOuterClosed()
+      || activeSource !== source
+      || connected
+      || probing
+      || isBrowserOffline()
+      || isDocumentHidden()
+    ) return
     clearProbe()
     reachabilityTimer = window.setTimeout(() => {
       reachabilityTimer = undefined
       void probeAccess(activeSource)
-    }, delayMs)
+    }, nextProbeDelay())
   }
 
   const probeAccess = async (activeSource: EventSource) => {
-    if (closed || isOuterClosed() || activeSource !== source || connected || probing || isBrowserOffline()) return
+    if (
+      closed
+      || isOuterClosed()
+      || activeSource !== source
+      || connected
+      || probing
+      || isBrowserOffline()
+      || isDocumentHidden()
+    ) return
     probing = true
     try {
       const fresh = await request<Snapshot>(meetingPath(options.meetingId))
@@ -110,12 +141,26 @@ function createSseTransport(
     } finally {
       probing = false
     }
-    scheduleProbe(activeSource, 3000)
+    probeAttempt = Math.min(probeAttempt + 1, SSE_PROBE_DELAYS_MS.length - 1)
+    scheduleProbe(activeSource)
+  }
+
+  const onVisibilityChange = () => {
+    if (closed || isOuterClosed()) return
+    if (isDocumentHidden()) {
+      clearProbe()
+      return
+    }
+    if (source && !connected && !probing && !isBrowserOffline()) {
+      clearProbe()
+      void probeAccess(source)
+    }
   }
 
   const start = () => {
     if (closed || isOuterClosed() || isBrowserOffline()) return
     clearProbe()
+    probeAttempt = 0
     source?.close()
     connected = false
     const current = new EventSource(`${meetingPath(options.meetingId)}/events`)
@@ -129,6 +174,7 @@ function createSseTransport(
         return
       }
       connected = true
+      probeAttempt = 0
       clearProbe()
       options.onSnapshot(incoming)
       options.onConnectedChange(true)
@@ -143,7 +189,9 @@ function createSseTransport(
       if (closed || isOuterClosed() || current !== source) return
       connected = false
       options.onConnectedChange(false)
-      scheduleProbe(current, 1200)
+      if (reachabilityTimer === undefined && !probing) {
+        scheduleProbe(current)
+      }
     })
   }
 
@@ -151,11 +199,17 @@ function createSseTransport(
     if (closed) return
     closed = true
     clearProbe()
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
     source?.close()
     source = null
     connected = false
   }
 
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
   start()
   return { close }
 }
@@ -197,8 +251,9 @@ function createWebSocketTransport(
   const scheduleReconnect = () => {
     if (closed || isOuterClosed() || isBrowserOffline()) return
     if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
-    const delay = retryDelay
+    const baseDelay = retryDelay
     retryDelay = Math.min(WS_RECONNECT_MAX_MS, retryDelay * 2)
+    const delay = Math.round(baseDelay * (0.7 + Math.random() * 0.6))
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = undefined
       void probeAndReconnect()

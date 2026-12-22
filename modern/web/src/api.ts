@@ -101,6 +101,10 @@ function observeRealtimeHeader(response: Response) {
   }
 }
 
+export function hasKnownRealtimeMode(): boolean {
+  return healthCapabilities !== null || observedRealtime !== null
+}
+
 export function getCachedCapabilities(): ServerCapabilities {
   if (healthCapabilities) return healthCapabilities
   return observedRealtime

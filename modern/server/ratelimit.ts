@@ -31,15 +31,41 @@ function normalizeRateKey(raw: string | undefined): string {
   return `${full.slice(0, 4).map((part) => part.padStart(4, '0')).join(':')}::/64`;
 }
 
+type RateBucket = {
+  times: number[];
+  head: number;
+};
+
+function pruneBucket(bucket: RateBucket, cutoff: number): number {
+  const { times } = bucket;
+  let { head } = bucket;
+  while (head < times.length && times[head]! <= cutoff) {
+    head += 1;
+  }
+  const active = times.length - head;
+  if (active === 0) {
+    times.length = 0;
+    bucket.head = 0;
+    return 0;
+  }
+  // 前缀过期条目达到阈值且占半数以上时原地紧缩，避免每次请求分配新数组或数组无限增长。
+  if (head >= 16 && head * 2 >= times.length) {
+    times.copyWithin(0, head);
+    times.length = active;
+    bucket.head = 0;
+  } else {
+    bucket.head = head;
+  }
+  return active;
+}
+
 export function createRateLimiter({ windowMs, max }: RateLimitOptions) {
-  const buckets = new Map<string, number[]>();
+  const buckets = new Map<string, RateBucket>();
   let lastSweepAt = 0;
 
   function sweep(cutoff: number) {
-    for (const [key, timestamps] of buckets) {
-      const kept = timestamps.filter((time) => time > cutoff);
-      if (kept.length) buckets.set(key, kept);
-      else buckets.delete(key);
+    for (const [key, bucket] of buckets) {
+      if (pruneBucket(bucket, cutoff) === 0) buckets.delete(key);
     }
   }
 
@@ -66,16 +92,17 @@ export function createRateLimiter({ windowMs, max }: RateLimitOptions) {
         buckets.delete(oldest);
       }
     }
-    const current = (existing ?? []).filter((time) => time > cutoff);
-    if (current.length >= max) {
-      const oldest = current[0]!;
+    const bucket = existing ?? { times: [], head: 0 };
+    const active = existing !== undefined ? pruneBucket(existing, cutoff) : 0;
+    if (active >= max) {
+      const oldest = bucket.times[bucket.head]!;
       const retryAfter = Math.max(1, Math.ceil((oldest + windowMs - now) / 1_000));
       response.setHeader('Retry-After', String(retryAfter));
-      buckets.set(key, current);
+      buckets.set(key, bucket);
       throw new AppError(429, 'RATE_LIMITED', '操作过于频繁，请稍后再试。');
     }
-    current.push(now);
-    buckets.set(key, current);
+    bucket.times.push(now);
+    buckets.set(key, bucket);
     next();
   };
 }

@@ -181,7 +181,7 @@ try {
 
   await mode(page, '文件');
   await page.locator('#stage-files').setInputFiles(await presentationFiles());
-  await page.getByText('第 1 / 2 页', { exact: true }).waitFor();
+  await page.getByText('第 1 / 2 页', { exact: true }).waitFor({ timeout: 20_000 });
   await page.getByRole('button', { name: '投影当前页面' }).click();
   await stage.getByRole('img', { name: '会议议程.pdf 第 1 页' }).waitFor();
   await page.getByRole('button', { name: '下一页', exact: true }).click();
@@ -199,7 +199,8 @@ try {
   await page.getByRole('button', { name: '编辑', exact: true }).click();
   await page.getByLabel('副标题').fill('保存期间的现场笔记');
   await page.getByRole('button', { name: '完成' }).click();
-  await page.getByText('已保存 示例委员会.clmeeting。还有更改待保存。', { exact: true }).waitFor();
+  // 64 MiB 归档写盘在慢速 CI（尤其 Intel Mac）可能逼近默认 12s，仅对大文件保存/读取显式放宽。
+  await page.getByText('已保存 示例委员会.clmeeting。还有更改待保存。', { exact: true }).waitFor({ timeout: 30_000 });
   await capture(page, 'desktop-save-later-edits.png');
   assert.ok((await stat(archive)).size >= 64 * 1024 * 1024);
   await shutdown();
@@ -211,11 +212,11 @@ try {
 
   page = await launch(fresh);
   await chooseFile('open', archive);
-  await page.getByText('已打开 示例委员会.clmeeting', { exact: true }).waitFor();
-  await page.getByText('第 2 / 2 页', { exact: true }).waitFor();
+  await page.getByText('已打开 示例委员会.clmeeting', { exact: true }).waitFor({ timeout: 30_000 });
+  await page.getByText('第 2 / 2 页', { exact: true }).waitFor({ timeout: 20_000 });
   assert.equal(await page.locator('#stage-file-list li').count(), 5);
   const reopenedStage = await publish(page);
-  await reopenedStage.getByRole('img', { name: '会议议程.pdf 第 2 页' }).waitFor();
+  await reopenedStage.getByRole('img', { name: '会议议程.pdf 第 2 页' }).waitFor({ timeout: 20_000 });
   assert.equal(await page.locator('#quorum .counter').textContent(), '3/3');
   await mode(page, '首页');
   await page.getByRole('button', { name: '编辑', exact: true }).click();
