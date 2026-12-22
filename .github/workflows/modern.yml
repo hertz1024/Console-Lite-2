@@ -57,8 +57,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: modern/package-lock.json
+          cache-dependency-path: |
+            modern/package-lock.json
+            modern/desktop/package-lock.json
+            modern/cloudflare/package-lock.json
       - run: npm ci
+      - run: npm ci --prefix desktop --ignore-scripts
+      - run: npm ci --prefix cloudflare --ignore-scripts
       - run: npm run verify:version
       - run: npm run lint
       - run: npm run lint:deadcode
@@ -92,6 +97,9 @@ jobs:
       - run: npm ci --prefix cloudflare
       - run: npm run check:cloudflare
       - run: npm run build:cloud
+      - name: Verify cf production bundle dry-run
+        working-directory: modern/cloudflare
+        run: npx --no-install cf deploy --dry-run
       - run: npm exec -- playwright install --with-deps --only-shell chromium
       - run: npm run test:cloudflare
 
