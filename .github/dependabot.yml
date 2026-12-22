@@ -11,6 +11,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # 运行时与 CI 锁定 Node.js 24，避免 @types/node 跨主版本引入不兼容 API
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "npm"
     directory: "/modern/desktop"

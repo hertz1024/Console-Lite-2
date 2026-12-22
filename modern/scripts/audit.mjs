@@ -16,10 +16,10 @@ function resolveNpmCommand() {
 const npmRunner = resolveNpmCommand();
 
 const targets = [
-  { name: 'modern (prod)', cwd: modernRoot, args: ['audit', '--omit=dev', '--audit-level=high', '--json'], blocking: true },
-  { name: 'modern (all)', cwd: modernRoot, args: ['audit', '--audit-level=high', '--json'], blocking: false },
-  { name: 'desktop (all/toolchain)', cwd: resolve(modernRoot, 'desktop'), args: ['audit', '--audit-level=high', '--json'], blocking: false },
-  { name: 'cloudflare (all/toolchain)', cwd: resolve(modernRoot, 'cloudflare'), args: ['audit', '--audit-level=high', '--json'], blocking: false },
+  { name: 'modern (prod)', cwd: modernRoot, args: ['audit', '--package-lock-only', '--omit=dev', '--audit-level=high', '--json'], blocking: true },
+  { name: 'modern (all)', cwd: modernRoot, args: ['audit', '--package-lock-only', '--audit-level=high', '--json'], blocking: false },
+  { name: 'desktop (all/toolchain)', cwd: resolve(modernRoot, 'desktop'), args: ['audit', '--package-lock-only', '--audit-level=high', '--json'], blocking: false },
+  { name: 'cloudflare (all/toolchain)', cwd: resolve(modernRoot, 'cloudflare'), args: ['audit', '--package-lock-only', '--audit-level=high', '--json'], blocking: false },
 ];
 
 let failed = false;

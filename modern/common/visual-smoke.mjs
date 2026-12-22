@@ -9,10 +9,19 @@ import { PNG } from 'pngjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const modernRoot = resolve(here, '..');
-const baselineDir = join(here, 'visual-baselines');
+const defaultBaselineDir = join(here, 'visual-baselines');
+const platformBaselineDir = join(defaultBaselineDir, process.platform);
+const baselineDir = process.env.CONSOLE_LITE_VISUAL_BASELINE_DIR
+  ? resolve(modernRoot, process.env.CONSOLE_LITE_VISUAL_BASELINE_DIR)
+  : (existsSync(platformBaselineDir) ? platformBaselineDir : defaultBaselineDir);
 const update = process.argv.includes('--update');
 const diffDir = process.env.CONSOLE_LITE_VISUAL_DIFF_DIR || join(modernRoot, 'dist', 'visual-diffs');
-const maxDiffRatio = Number(process.env.CONSOLE_LITE_VISUAL_THRESHOLD ?? '0.005');
+const rawThreshold = process.env.CONSOLE_LITE_VISUAL_THRESHOLD ?? '0.005';
+const maxDiffRatio = Number(rawThreshold);
+assert.ok(
+  rawThreshold.trim() !== '' && Number.isFinite(maxDiffRatio) && maxDiffRatio >= 0 && maxDiffRatio <= 1,
+  `Invalid CONSOLE_LITE_VISUAL_THRESHOLD: ${rawThreshold} (expected number between 0 and 1).`,
+);
 
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const preferred = process.env.CONSOLE_LITE_BROWSER?.trim();

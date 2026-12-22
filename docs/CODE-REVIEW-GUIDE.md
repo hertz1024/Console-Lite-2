@@ -20,10 +20,14 @@ npm run check:cloudflare # tsc 类型检查（cloudflare）
 | **`actionlint`** | `npm run lint:workflows` | `.github/workflows/*.yml` 的上下文错误（如 job 级 `runner.temp`）、YAML 未引号 `: ` 冒号、表达式与 Shell 缺陷 |
 | **`knip`** | [`modern/knip.json`](../modern/knip.json) · `npm run lint:deadcode` | 未使用的文件、依赖与未声明二进制（已关闭 `exports`/`types` 规则以避免共享导出误报） |
 | **`npm audit` + Dependabot** | [`.github/dependabot.yml`](../.github/dependabot.yml) · `npm run audit:deps` | 扫描 `modern/`、`desktop/`、`cloudflare/` 三份锁文件漏洞；生产运行时高危/严重漏洞阻断，构建工具传递依赖仅告警 |
-| **`gitleaks`** | [`.gitleaks.toml`](../.gitleaks.toml) · `npm run scan:secrets` | 防止误提交 API Token、私钥、恢复密钥或签名证书密码 |
-| **`semgrep`** | [`.semgrep/console-lite.yml`](../.semgrep/console-lite.yml) · `npm run scan:semgrep` | 自定义规则扫描原始 HTML 注入、Electron 危险偏好、`eval`、字符串拼接 `exec` |
+| **`gitleaks`** | [`.gitleaks.toml`](../.gitleaks.toml) · `npm run scan:secrets` | 防止误提交 API Token、私钥、恢复密钥或签名证书密码（`modern.yml` 与 `release.yml` 均按 SHA-256 校验 `v8.30.1` 二进制执行） |
+| **`semgrep`** | [`.semgrep/console-lite.yml`](../.semgrep/console-lite.yml) · `npm run scan:semgrep` | 自定义规则扫描原始 HTML 注入、Electron 危险偏好、`eval`、字符串拼接 `exec`（`modern.yml` 与 `release.yml` 均通过固定版本 `semgrep/semgrep:1.190.0` 容器执行） |
 | **Electron 安全审计** | [`modern/scripts/audit-electron.mjs`](../modern/scripts/audit-electron.mjs) · `npm run audit:electron` | 基线回归防线（剥离注释后静态断言 `sandbox`、`contextIsolation`、`nodeIntegration`、会话隔离、导航拦截、preload 禁用模块与 fuses 熔丝） |
 | **NSIS `/WX`** | [`modern/desktop/package.mjs`](../modern/desktop/package.mjs) | 将 Windows 安装脚本警告提升为错误 |
+
+`npm run quality` 末尾会显式打印 `passed` / `skipped` 数量（传入 `--strict` 可将任何跳过或缺失子目录 `node_modules` 视为失败）。`modern.yml` 与 `release.yml` 的 `verify` 任务均通过 `--ignore-scripts` 安装 `desktop/` 与 `cloudflare/` 元数据依赖，保证 `knip` 与本机口径一致；`cloudflare` 任务同步执行 `cf deploy --dry-run`。`npm audit` 固定使用 `--package-lock-only`，不依赖本地 `node_modules`。
+
+> **视觉快照跨平台说明**：`modern/common/visual-smoke.mjs` 默认读取 `visual-baselines/`（Windows 基准），如补充其他平台基准可放入 `visual-baselines/<platform>/` 或通过 `CONSOLE_LITE_VISUAL_BASELINE_DIR` 指定；`CONSOLE_LITE_VISUAL_THRESHOLD` 需为 `[0, 1]` 内的合法数值。
 
 ### 2. 核心语义防线（共用契约 + 模糊 + 视觉）
 

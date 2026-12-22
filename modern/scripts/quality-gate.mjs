@@ -51,16 +51,28 @@ function resolveCli(name) {
   }
 }
 
-const mode = process.argv[2] ?? 'all';
+const rawArgs = process.argv.slice(2);
+const strict = rawArgs.includes('--strict');
+const mode = rawArgs.find((arg) => !arg.startsWith('--')) ?? 'all';
+const passed = [];
+const skipped = [];
 
 function runStep(label, cmd, args, cwd = modernRoot) {
   console.log(`\n==> ${label}`);
   execFileSync(cmd, args, { cwd, env: cleanEnv, stdio: 'inherit', windowsHide: true });
+  passed.push(label);
 }
 
 if (mode === 'all' || mode === 'core') {
   runStep('Version consistency', npmRunner.cmd, [...npmRunner.prefix, 'run', 'verify:version']);
   runStep('oxlint static analysis', npmRunner.cmd, [...npmRunner.prefix, 'run', 'lint']);
+
+  const missingSubdeps = ['desktop', 'cloudflare'].filter((dir) => !existsSync(join(modernRoot, dir, 'node_modules')));
+  if (missingSubdeps.length > 0) {
+    const msg = `knip prerequisite missing node_modules in: ${missingSubdeps.join(', ')} (CI installs with --ignore-scripts).`;
+    if (strict) throw new Error(msg);
+    console.warn(`[WARN] ${msg}`);
+  }
   runStep('knip unused files/dependencies check', npmRunner.cmd, [...npmRunner.prefix, 'run', 'lint:deadcode']);
   runStep('Electron security audit', npmRunner.cmd, [...npmRunner.prefix, 'run', 'audit:electron']);
   runStep('npm audit (prod blocking, toolchain warning)', npmRunner.cmd, [...npmRunner.prefix, 'run', 'audit:deps']);
@@ -70,7 +82,8 @@ if (mode === 'all' || mode === 'workflows') {
   const actionlint = resolveCli('actionlint');
   if (!actionlint) {
     console.warn('[SKIP] actionlint is not installed. Install rhysd.actionlint (WinGet) or actionlint (macOS/Linux).');
-    if (mode === 'workflows') process.exit(1);
+    skipped.push('actionlint');
+    if (mode === 'workflows' || strict) process.exit(1);
   } else {
     runStep('actionlint workflow validation', actionlint, ['-color'], repoRoot);
   }
@@ -80,7 +93,8 @@ if (mode === 'all' || mode === 'secrets') {
   const gitleaks = resolveCli('gitleaks');
   if (!gitleaks) {
     console.warn('[SKIP] gitleaks is not installed. Install Gitleaks.Gitleaks (WinGet) or gitleaks (macOS/Linux).');
-    if (mode === 'secrets') process.exit(1);
+    skipped.push('gitleaks');
+    if (mode === 'secrets' || strict) process.exit(1);
   } else {
     runStep('gitleaks secret scan (repo working tree)', gitleaks, [
       'detect', '--no-git', '--source', '.', '--config', '.gitleaks.toml', '--redact',
@@ -88,15 +102,17 @@ if (mode === 'all' || mode === 'secrets') {
   }
 }
 
-if (mode === 'semgrep') {
+if (mode === 'all' || mode === 'semgrep') {
   const semgrep = resolveCli('semgrep');
   if (!semgrep) {
-    console.error('semgrep is not installed. Install via pip/brew/docker, or run in CI container.');
-    process.exit(1);
+    console.warn('[SKIP] semgrep is not installed locally (runs in CI via semgrep/semgrep container).');
+    skipped.push('semgrep');
+    if (mode === 'semgrep' || strict) process.exit(1);
+  } else {
+    runStep('semgrep project security rules', semgrep, [
+      'scan', '--config', '.semgrep/console-lite.yml', '--error', '--disable-version-check', '--metrics=off', 'modern',
+    ], repoRoot);
   }
-  runStep('semgrep project security rules', semgrep, [
-    'scan', '--config', '.semgrep/console-lite.yml', '--error', 'modern',
-  ], repoRoot);
 }
 
-console.log('\nQuality gate completed.');
+console.log(`\nQuality gate summary: passed=${passed.length}, skipped=${skipped.length}${skipped.length > 0 ? ` (${skipped.join(', ')})` : ''}.`);

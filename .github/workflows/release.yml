@@ -58,8 +58,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: modern/package-lock.json
+          cache-dependency-path: |
+            modern/package-lock.json
+            modern/desktop/package-lock.json
+            modern/cloudflare/package-lock.json
       - run: npm ci
+      - run: npm ci --prefix desktop --ignore-scripts
+      - run: npm ci --prefix cloudflare --ignore-scripts
       - name: Verify versions and check target tag/release availability
         shell: bash
         run: |
@@ -79,12 +84,38 @@ jobs:
               fi
             fi
           fi
+      - run: npm run lint
+      - run: npm run lint:deadcode
+      - run: npm run audit:electron
+      - run: npm run audit:deps
+      - name: Run gitleaks secret scan
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" detect --no-git --source "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact
       - run: npm run check
       - run: npm run test:common
       - run: npm test
       - run: npm run build:cloud
       - run: npm exec -- playwright install --with-deps --only-shell chromium
       - run: npm run test:cloud
+
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run Semgrep project security rules
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -w /src \
+            semgrep/semgrep:1.190.0 \
+            semgrep scan --config .semgrep/console-lite.yml --error --disable-version-check --metrics=off modern
 
   cloudflare:
     needs: [verify]
@@ -106,6 +137,9 @@ jobs:
       - run: npm ci --prefix cloudflare
       - run: npm run check:cloudflare
       - run: npm run build:cloud
+      - name: Verify cf production bundle dry-run
+        working-directory: modern/cloudflare
+        run: npx --no-install cf deploy --dry-run
       - run: npm exec -- playwright install --with-deps --only-shell chromium
       - run: npm run test:cloudflare
 
@@ -292,7 +326,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [verify, cloudflare, local, desktop]
+    needs: [verify, semgrep, cloudflare, local, desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
