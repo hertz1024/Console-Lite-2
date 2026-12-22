@@ -1,0 +1,64 @@
+{
+  "$schema": "./node_modules/knip/schema.json",
+  "workspaces": {
+    ".": {
+      "entry": [
+        "local/app.js",
+        "local/*.test.js",
+        "common/legacy-import/browser.js",
+        "common/*.test.mjs",
+        "common/contract/cloud-api.contract.mjs",
+        "scripts/*.mjs",
+        "scripts/*.test.mjs",
+        "cloud-desktop/main.mjs",
+        "cloud-desktop/preload.cjs",
+        "cloud-desktop/launcher.js",
+        "cloud-desktop/*.test.mjs"
+      ],
+      "project": [
+        "server/**/*.ts",
+        "web/src/**/*.{ts,vue}",
+        "local/**/*.{js,mjs}",
+        "common/**/*.{js,mjs,ts}",
+        "scripts/**/*.{js,mjs}",
+        "cloud-desktop/**/*.{js,mjs,cjs}"
+      ]
+    },
+    "desktop": {
+      "entry": [
+        "preload.cjs",
+        "*.test.mjs"
+      ],
+      "project": [
+        "**/*.{js,mjs,cjs}"
+      ]
+    },
+    "cloudflare": {
+      "entry": [
+        "test/*.e2e.mjs"
+      ],
+      "project": [
+        "src/**/*.ts",
+        "test/**/*.mjs"
+      ]
+    }
+  },
+  "ignore": [
+    "**/*.d.ts"
+  ],
+  "ignoreDependencies": [
+    "electron"
+  ],
+  "ignoreBinaries": [
+    "hdiutil",
+    "tar.exe",
+    "makensis"
+  ],
+  "rules": {
+    "exports": "off",
+    "types": "off",
+    "nsExports": "off",
+    "nsTypes": "off",
+    "enumMembers": "off"
+  }
+}

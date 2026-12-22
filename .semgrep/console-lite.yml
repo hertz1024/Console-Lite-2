@@ -1,0 +1,88 @@
+rules:
+  - id: console-lite-no-raw-html-dom
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 禁止直接赋值 innerHTML / outerHTML / document.write 渲染不可信内容；仅经 renderSafeMarkdown 净化后的输出可添加 nosemgrep 豁免。
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: $EL.outerHTML = $VAL
+      - pattern: document.write(...)
+      - pattern: document.writeln(...)
+    paths:
+      include:
+        - /modern/web/src/
+        - /modern/local/
+        - /modern/cloud-desktop/
+      exclude:
+        - "**/*.test.*"
+        - "**/smoke.mjs"
+
+  - id: console-lite-vue-v-html-review
+    languages: [generic]
+    severity: WARNING
+    message: 检测到 Vue v-html 绑定，请确认来源已通过 renderSafeMarkdown 严格净化并标注 nosemgrep。
+    pattern: v-html=
+    paths:
+      include:
+        - /modern/web/src/**/*.vue
+
+  - id: console-lite-no-unsafe-electron-prefs
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Electron BrowserWindow 必须显式启用 sandbox: true、contextIsolation: true 并保持 nodeIntegration: false。
+    pattern-either:
+      - pattern: "{ ..., nodeIntegration: true, ... }"
+      - pattern: "{ ..., contextIsolation: false, ... }"
+      - pattern: "{ ..., sandbox: false, ... }"
+    paths:
+      include:
+        - /modern/desktop/
+        - /modern/cloud-desktop/
+      exclude:
+        - "**/*.test.*"
+        - "**/smoke.mjs"
+
+  - id: console-lite-no-shell-exec
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 禁止从 child_process 使用 exec / execSync 执行拼接命令，请改用 execFile / execFileSync 或 spawn 参数数组。
+    patterns:
+      - pattern-either:
+          - pattern: cp.exec(...)
+          - pattern: cp.execSync(...)
+          - pattern: child_process.exec(...)
+          - pattern: child_process.execSync(...)
+          - patterns:
+              - pattern-either:
+                  - pattern: exec(...)
+                  - pattern: execSync(...)
+              - pattern-inside: |
+                  import { ..., $FN, ... } from '$MOD'
+                  ...
+              - metavariable-regex:
+                  metavariable: $MOD
+                  regex: ^(?:node:)?child_process$
+              - metavariable-regex:
+                  metavariable: $FN
+                  regex: ^exec(?:Sync)?$
+    paths:
+      include:
+        - /modern/
+      exclude:
+        - "**/node_modules/**"
+        - "**/*.test.*"
+        - "**/dist/**"
+
+  - id: console-lite-no-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 禁止使用 eval 或 new Function 动态执行代码。
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+    paths:
+      include:
+        - /modern/
+      exclude:
+        - "**/node_modules/**"
+        - "**/dist/**"

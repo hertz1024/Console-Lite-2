@@ -275,6 +275,7 @@ onUnmounted(() => {
       <p v-if="loading" class="hint file-stage-message" role="status">正在载入文档…</p>
       <div v-else ref="mdScroller" class="file-markdown-view" :class="{ 'file-markdown-view--projection': projection }"
         @scroll="handleMarkdownScroll">
+        <!-- nosemgrep: console-lite-vue-v-html-review (markdownHtml 经 renderSafeMarkdown 严格净化) -->
         <article class="markdown-body" v-html="markdownHtml"></article>
       </div>
     </template>

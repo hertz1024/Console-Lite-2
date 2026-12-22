@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runCloudApiContractTests } from '../../common/contract/cloud-api.contract.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const cfRoot = resolve(here, '..');
@@ -892,6 +893,7 @@ async function runAlarmRetentionSuite() {
 
 const server = await startWrangler();
 try {
+  await runCloudApiContractTests(server.baseUrl, { label: 'Cloudflare Workers/DO/R2', expectedRealtime: 'ws' });
   await runApiAndWsSuite(server);
   await runBrowserSuite(server);
 } finally {

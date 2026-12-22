@@ -68,7 +68,7 @@ const filteredTimers = computed(() => {
 
 watch([() => props.timers, () => props.now], () => {
   const liveIds = new Set(props.timers.map((item) => item.id))
-  for (const id of [...previouslyRunning]) {
+  for (const id of previouslyRunning) {
     if (!liveIds.has(id)) previouslyRunning.delete(id)
   }
 
