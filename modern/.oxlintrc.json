@@ -14,6 +14,7 @@
     "node_modules/**",
     "desktop/node_modules/**",
     "cloudflare/node_modules/**",
+    "cloudflare/.cloudflare/**",
     "cloudflare/.wrangler/**",
     "local/pdf.js",
     "common/visual-baselines/**"

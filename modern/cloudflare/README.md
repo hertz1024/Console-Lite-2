@@ -23,12 +23,12 @@ cd modern
 npm ci
 npm run build:cloud
 
-# 2. 安装 Cloudflare 工具链并检查类型
+# 2. 安装 Cloudflare 工具链（cf + Wrangler bundler）并生成类型/检查类型
 cd cloudflare
 npm ci
 npm run check
 
-# 3. 本地启动（Miniflare 模拟 Workers + SQLite Durable Objects + R2 + Static Assets）
+# 3. 本地启动（cf dev 读取 cloudflare.config.ts，本地模拟 Workers + SQLite Durable Objects + R2 + Static Assets）
 npm run dev
 
 # 4. 运行全链路端到端集成测试（含 WebSocket 广播、R2 上传/替换/下载、浏览器旧版 .tar 导入与 DO Alarm 自动回收）
@@ -41,14 +41,15 @@ npm test
 
    ```sh
    cd modern/cloudflare
-   npx wrangler login
-   npx wrangler r2 bucket create console-lite-files
+   cf auth login
+   cf r2 buckets create --name console-lite-files
    ```
 
 2. **（可选）自定义域名与保留期配置**：
-   - 在 `wrangler.jsonc` 中根据需要调整 `INACTIVE_RETENTION_DAYS`（默认 `30`）与 `ARCHIVED_RETENTION_DAYS`（默认 `14`）。
-   - 如绑定自定义域名，可在 `wrangler.jsonc` 中增加 `routes` 或在 Cloudflare 控制台为 `console-lite-cloud` Worker 添加 Custom Domain，并设置变量 `WEB_ORIGIN=https://<你的域名>`（HTTPS 站点会自动启用 `Secure` Cookie）。
+   - 在 `cloudflare.config.ts` 中根据需要调整 `INACTIVE_RETENTION_DAYS`（默认 `30`）与 `ARCHIVED_RETENTION_DAYS`（默认 `14`）。
+   - 如绑定自定义域名，可在 `cloudflare.config.ts` 的 `worker.triggers` 中增加 `triggers.fetch({ pattern: ..., zone: ... })` 或在 Cloudflare 控制台为 `console-lite-cloud` Worker 添加 Custom Domain，并在 `worker.env` 中设置 `WEB_ORIGIN: bindings.text("https://<你的域名>")`（HTTPS 站点会自动启用 `Secure` Cookie）。
    - 如希望发版构建的 `Console Lite Cloud` 桌面客户端默认预填此官方域名，在 GitHub 仓库 Settings → Variables 中配置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>`。
+   - 若需查看实时日志或单独写入 Secret，使用 `npx wrangler tail console-lite-cloud` 或 `npx wrangler secret put <NAME> --name console-lite-cloud`（`cf` 暂未覆盖的少数运维命令）。
 
 3. **构建前端并一键部署**：
 
@@ -56,7 +57,7 @@ npm test
    cd modern
    npm run build:cloud
    cd cloudflare
-   npx wrangler deploy
+   npm run deploy
    ```
 
 4. **建议配置 Cloudflare WAF 边缘限流规则**（零代码防恶意建会/刷爆配额）：

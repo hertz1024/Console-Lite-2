@@ -13,7 +13,7 @@ import { runCloudApiContractTests } from '../../common/contract/cloud-api.contra
 const here = fileURLToPath(new URL('.', import.meta.url));
 const cfRoot = resolve(here, '..');
 const modernRoot = resolve(cfRoot, '..');
-const wranglerBin = resolve(cfRoot, 'node_modules/wrangler/bin/wrangler.js');
+const cfBin = resolve(cfRoot, 'node_modules/cf/bin/cf');
 
 const enc = new TextEncoder();
 
@@ -35,28 +35,50 @@ async function waitForHealth(baseUrl, timeoutMs = 40_000) {
       const res = await fetch(`${baseUrl}/api/health`);
       if (res.ok) return await res.json();
     } catch {
-      // 等待 wrangler 启动监听
+      // 等待 cf dev 启动监听
     }
     await new Promise((done) => setTimeout(done, 250));
   }
-  throw new Error(`Timed out waiting for Wrangler dev server at ${baseUrl}`);
+  throw new Error(`Timed out waiting for cf dev server at ${baseUrl}`);
 }
 
 /**
- * 启动独立本地 Wrangler/Miniflare 运行时（带独立持久化目录，退出自动清理）。
+ * 终止子进程及其派生的 Wrangler/workerd 进程树，避免 Windows 下遗留孤儿进程占用端口。
  */
-async function startWrangler({ vars = {} } = {}) {
+async function stopProcessTree(child) {
+  if (child.killed || child.exitCode !== null) return;
+  if (process.platform === 'win32' && child.pid) {
+    await new Promise((done) => {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.once('exit', () => done());
+      killer.once('error', () => done());
+    });
+    return;
+  }
+  child.kill('SIGTERM');
+  await Promise.race([
+    new Promise((done) => child.once('exit', done)),
+    new Promise((done) => setTimeout(done, 4000)),
+  ]);
+  if (child.exitCode === null) child.kill('SIGKILL');
+}
+
+/**
+ * 启动独立本地 `cf dev` 运行时（基于 cloudflare.config.ts，由 Wrangler bundler 在本地模拟 Workers/DO/R2）。
+ */
+async function startCfDev({ vars = {} } = {}) {
   const port = await freePort();
   const inspectorPort = await freePort();
-  const persistDir = await mkdtemp(join(tmpdir(), 'console-lite-cf-qa-'));
   const args = [
-    wranglerBin,
+    cfBin,
     'dev',
-    '--local',
+    '--',
     '--ip', '127.0.0.1',
     '--port', String(port),
     '--inspector-port', String(inspectorPort),
-    '--persist-to', persistDir,
     '--show-interactive-dev-session=false',
   ];
   for (const [key, value] of Object.entries(vars)) {
@@ -80,21 +102,12 @@ async function startWrangler({ vars = {} } = {}) {
       health,
       getLogs: () => logs,
       async stop() {
-        if (!child.killed && child.exitCode === null) {
-          child.kill('SIGTERM');
-          await Promise.race([
-            new Promise((done) => child.once('exit', done)),
-            new Promise((done) => setTimeout(done, 4000)),
-          ]);
-          if (child.exitCode === null) child.kill('SIGKILL');
-        }
-        await rm(persistDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        await stopProcessTree(child);
       },
     };
   } catch (error) {
-    if (!child.killed && child.exitCode === null) child.kill('SIGKILL');
-    await rm(persistDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    throw new Error(`${error.message}\nWrangler logs:\n${logs}`);
+    await stopProcessTree(child);
+    throw new Error(`${error.message}\ncf dev logs:\n${logs}`);
   }
 }
 
@@ -783,7 +796,7 @@ async function runBrowserSuite(server) {
     await chair.getByText(/云端自动清理：未封存连续 30 天无操作或封存满 14 天/).waitFor();
 
     assert.deepEqual(errors, [], `Browser errors: ${errors.join('; ')}`);
-    console.log('PASS [2/3] Browser E2E via Wrangler/WebSocket: retention notice, client-side legacy .tar import to R2, live projector sync.');
+    console.log('PASS [2/3] Browser E2E via cf dev/WebSocket: retention notice, client-side legacy .tar import to R2, live projector sync.');
   } finally {
     await browser.close();
     await rm(tempDir, { recursive: true, force: true });
@@ -792,14 +805,14 @@ async function runBrowserSuite(server) {
 
 async function runAlarmRetentionSuite() {
   // 1. 验证未封存较长周期（15s）下，封存后缩短至 2.5s，解除封存恢复 15s，再次封存后到期彻底清理 DO 与 R2
-  const shortServer = await startWrangler({
+  const shortServer = await startCfDev({
     vars: {
       ALLOW_TEST_RETENTION: 'local-only',
       TEST_INACTIVE_RETENTION_MS: '15000',
       TEST_ARCHIVED_RETENTION_MS: '2500',
     },
   });
-  // 本地 wrangler dev 代理下 Node undici 复用 4s keep-alive 连接在 sleep 后可能挂起，时间敏感请求禁用连接池
+  // 本地 cf dev 代理下 Node undici 复用 4s keep-alive 连接在 sleep 后可能挂起，时间敏感请求禁用连接池
   const sendCommandFresh = (path, headers, payload) => new Promise((resolveReq, rejectReq) => {
     const body = JSON.stringify(payload);
     const req = http.request({
@@ -891,7 +904,7 @@ async function runAlarmRetentionSuite() {
   }
 }
 
-const server = await startWrangler();
+const server = await startCfDev();
 try {
   await runCloudApiContractTests(server.baseUrl, { label: 'Cloudflare Workers/DO/R2', expectedRealtime: 'ws' });
   await runApiAndWsSuite(server);

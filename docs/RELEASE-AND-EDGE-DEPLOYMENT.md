@@ -2,7 +2,7 @@
 
 本文档记录 Console Lite 下一阶段生产交付、低成本边缘云端架构与自动化发版的已确认设计方案。
 
-> **当前状态**：阶段一（双端自动化发版、`v2.0.0-rc.1`、NSIS/DMG 封装与默认云端地址注入）与阶段二（Cloudflare 边缘后端、双协议协商与浏览器端旧版 `.tar` 导入）代码均已完成独立审查并合入 `master`。当前仍待完成：Cloudflare 线上部署（创建生产 R2 桶、绑定域名与 `wrangler deploy`）、远端 CI 三平台实跑验收、`v2.0.0-rc.2` 升版，以及阶段三公网实机压测与 `v2.0.0` 正式发布。
+> **当前状态**：阶段一（双端自动化发版、`v2.0.0-rc.1`、NSIS/DMG 封装与默认云端地址注入）与阶段二（Cloudflare 边缘后端、双协议协商与浏览器端旧版 `.tar` 导入）代码均已完成独立审查并合入 `master`，Cloudflare 工程已迁移至 `cf` CLI（`cloudflare.config.ts`）。当前仍待完成：Cloudflare 线上部署（创建生产 R2 桶、绑定域名与 `cf deploy`）、远端 CI 三平台实跑验收、`v2.0.0-rc.2` 升版，以及阶段三公网实机压测与 `v2.0.0` 正式发布。
 
 ## 核心决策总览
 
@@ -32,7 +32,7 @@
 
 - **直接复用的纯 TypeScript / JS 领域模块**：`modern/server/model.ts`、`votes.ts`、`files.ts`、`records.ts`、`errors.ts`、`modern/common/markdown-bytes.js`。
 - **现有私有化后端保留不动**：`modern/server/` 继续服务高校机房与自建 PostgreSQL 场景，维持全部现有测试与数据库迁移脚本。
-- **新增边缘后端目录**：`modern/cloudflare/`，包含 `wrangler.jsonc`、Worker 路由入口、Meeting Durable Object 实现（SQLite Schema、事务执行、WebSocket Hibernation、Alarm 自动清理）及 R2 适配层。
+- **新增边缘后端目录**：`modern/cloudflare/`，包含 `cloudflare.config.ts`（`wrangler.config.ts` 存放 Wrangler bundler 构建设置）、Worker 路由入口、Meeting Durable Object 实现（SQLite Schema、事务执行、WebSocket Hibernation、Alarm 自动清理）及 R2 适配层。
 
 ### 1.3 关键分布式边界处理
 
@@ -114,6 +114,6 @@
 2. **阶段二：Cloudflare 边缘云端后端与 `v2.0.0-rc.2`**
    - 实现 `modern/cloudflare/`（Workers + Durable Objects SQLite + WebSocket Hibernation + R2 + 30d/14d Alarm 自动清理）。
    - 升级邀请令牌自包含 `<meetingId>` 路由与双协议实时协商（前端自动识别 `ws` / `sse`），补齐前端保留期提示与浏览器端旧版 `.tar` 解析链路。
-   - 补齐本地 Miniflare / Wrangler 端到端集成测试及双后端回归测试，发布 `v2.0.0-rc.2` 并接入官方域名部署验证。
+   - 补齐本地 `cf dev` / Miniflare 端到端集成测试及双后端回归测试，发布 `v2.0.0-rc.2` 并接入官方域名部署验证。
 3. **阶段三：公网实机演练与 `v2.0.0` 正式版**
    - 完成 Windows / macOS 双端安装包与 Cloudflare 公网大会场并发压测验收，收敛缺陷后正式发布 `v2.0.0`。
