@@ -59,3 +59,50 @@ export function isLauncherFrameUrl(frameUrl, launcherPath, platform = process.pl
     return false;
   }
 }
+
+/**
+ * 校验并规范化打包期注入的默认云端服务地址（仅允许根路径 HTTPS 或本机回环 HTTP）。
+ * 未配置或空白时返回空字符串；配置了非法 URL 时抛出明确错误以阻断坏包构建。
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeDefaultOrigin(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') {
+    throw new Error('CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN must be a valid https:// origin.');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN: "${trimmed}"`);
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (
+    url.username || url.password || url.pathname !== '/' || url.search || url.hash
+    || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
+  ) {
+    throw new Error(`CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN must be a root https:// origin (or loopback http://): "${trimmed}"`);
+  }
+  return `${url.origin}/`;
+}
+
+/**
+ * 清洗本地保存的 connection.json，仅保留非空白合法字符串的已知连接键，防止脏值或原型键污染。
+ * @param {unknown} raw
+ * @returns {{ endpoint?: string, controller?: string, projector?: string }}
+ */
+export function parseSavedConnection(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result = {};
+  for (const key of ['endpoint', 'controller', 'projector']) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
+    if (typeof value === 'string' && value.trim()) {
+      result[key] = value.trim();
+    }
+  }
+  return result;
+}

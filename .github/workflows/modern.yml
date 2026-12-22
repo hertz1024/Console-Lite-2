@@ -40,6 +40,7 @@ jobs:
           cache: npm
           cache-dependency-path: modern/package-lock.json
       - run: npm ci
+      - run: npm run verify:version
       - run: npm run check
       - run: npm run test:common
       - run: npm test

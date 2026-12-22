@@ -1,15 +1,17 @@
 {
   "name": "console-lite-desktop",
   "productName": "Console Lite",
-  "version": "0.4.0",
+  "version": "2.0.0-rc.1",
   "private": true,
   "type": "module",
   "main": "main.mjs",
   "scripts": {
     "start": "electron .",
     "package": "node package.mjs",
+    "package:installer": "node package.mjs --installer",
     "start:cloud": "electron ../cloud-desktop",
-    "package:cloud": "node package.mjs cloud"
+    "package:cloud": "node package.mjs cloud",
+    "package:cloud:installer": "node package.mjs cloud --installer"
   },
   "devDependencies": {
     "@electron/fuses": "^2.1.3",

@@ -16,7 +16,10 @@
         <label for="address">服务器地址或邀请链接</label>
         <input id="address" type="url" spellcheck="false" required autocomplete="off" placeholder="https://">
         <p id="status" role="status"></p>
-        <button id="submit" type="submit">连接</button>
+        <div class="actions">
+          <button id="use-default" class="secondary" type="button" hidden>使用默认云端地址</button>
+          <button id="submit" type="submit">连接</button>
+        </div>
       </form>
     </main>
   </body>

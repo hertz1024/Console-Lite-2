@@ -1,0 +1,313 @@
+name: Console Lite release
+
+# 后续接入商业代码签名与 Apple 公证时，按 runner.os 分别增加临时证书解码/Keychain 导入（含 if: always() 清理），
+# 并向对应平台打包步骤传入 APPLE_SIGN_IDENTITY / APPLE_NOTARY_* 或 WINDOWS_SIGN_PFX / WINDOWS_SIGN_PASSWORD。
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify/build (e.g. v2.0.0-rc.1)'
+        required: true
+        type: string
+      publish:
+        description: 'Publish a real GitHub Release after verification (leave false for dry-run)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: modern
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: console_lite_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/console_lite_test
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      SHOULD_PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: modern/package-lock.json
+      - run: npm ci
+      - name: Verify versions and check target tag/release availability
+        shell: bash
+        run: |
+          meta="$(npm run --silent verify:version -- --require-tag)"
+          version="$(node -e "console.log(JSON.parse(process.argv[1]).version)" "$meta")"
+          canonical_tag="v${version}"
+          if [ "$SHOULD_PUBLISH" = "true" ]; then
+            if gh release view "$canonical_tag" >/dev/null 2>&1; then
+              echo "GitHub Release $canonical_tag already exists." >&2
+              exit 1
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
+              tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha)"
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "Existing remote tag $canonical_tag points to $tag_sha, not current commit $GITHUB_SHA." >&2
+                exit 1
+              fi
+            fi
+          fi
+      - run: npm run check
+      - run: npm run test:common
+      - run: npm test
+      - run: npm run build:cloud
+      - run: npm exec -- playwright install --with-deps --only-shell chromium
+      - run: npm run test:cloud
+
+  local:
+    needs: [verify]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: modern
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: modern/package-lock.json
+      - run: npm ci
+      - run: npm run build:local
+      - run: npm run test:local
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-asset-local-html
+          path: modern/dist/local/Console-Lite-Local.html
+          if-no-files-found: error
+
+  desktop:
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: win32-x64
+            executable: Console Lite-win32-x64/Console Lite.exe
+            cloudExecutable: Console Lite Cloud-win32-x64/Console Lite Cloud.exe
+          - runner: macos-15
+            target: darwin-arm64
+            executable: Console Lite-darwin-arm64/Console Lite.app/Contents/MacOS/Console Lite
+            cloudExecutable: Console Lite Cloud-darwin-arm64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
+          - runner: macos-15-intel
+            target: darwin-x64
+            executable: Console Lite-darwin-x64/Console Lite.app/Contents/MacOS/Console Lite
+            cloudExecutable: Console Lite Cloud-darwin-x64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      electron_config_cache: ${{ runner.temp }}/electron-cache
+    defaults:
+      run:
+        working-directory: modern
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            modern/package-lock.json
+            modern/desktop/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: electron-${{ matrix.target }}-${{ hashFiles('modern/desktop/package-lock.json') }}
+      - run: npm ci
+      - run: npm ci --prefix desktop
+      - run: npm run build:desktop
+      - run: npm run package:desktop
+      - run: npm run test:desktop
+        env:
+          CONSOLE_LITE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/modern/dist/desktop/${{ matrix.executable }}
+      - run: npm run package:cloud-desktop
+      - run: npm run build:cloud
+      - name: Start rehearsal database on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cluster = Join-Path $env:RUNNER_TEMP 'console-lite-postgres'
+          if (Test-Path -LiteralPath $cluster) { Remove-Item -LiteralPath $cluster -Recurse -Force }
+          & (Join-Path $env:PGBIN 'initdb.exe') -D $cluster -U console_lite_test -A trust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:PGBIN 'pg_ctl.exe') -D $cluster -l (Join-Path $cluster 'server.log') -o '-h 127.0.0.1 -p 57415' -w start
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Start rehearsal database on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew list postgresql@16 >/dev/null 2>&1 || brew install postgresql@16
+          pg_bin="$(brew --prefix postgresql@16)/bin"
+          cluster="$RUNNER_TEMP/console-lite-postgres"
+          rm -rf "$cluster"
+          "$pg_bin/initdb" -D "$cluster" -U console_lite_test -A trust
+          "$pg_bin/pg_ctl" -D "$cluster" -l "$cluster/server.log" -o '-h 127.0.0.1 -p 57415' -w start
+      - if: runner.os == 'macOS'
+        run: npm exec -- playwright install --only-shell chromium
+      - name: Run packaged cloud desktop rehearsal
+        run: npm run test:cloud
+        env:
+          TEST_DATABASE_URL: postgresql://console_lite_test@127.0.0.1:57415/postgres
+          CONSOLE_LITE_CLOUD_EXECUTABLE: ${{ github.workspace }}/modern/dist/cloud-desktop/${{ matrix.cloudExecutable }}
+      - name: Stop rehearsal database on Windows
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cluster = Join-Path $env:RUNNER_TEMP 'console-lite-postgres'
+          if (Test-Path -LiteralPath $cluster) {
+            & (Join-Path $env:PGBIN 'pg_ctl.exe') -D $cluster -m fast -w stop 2>$null
+            Remove-Item -LiteralPath $cluster -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Stop rehearsal database on macOS
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          cluster="$RUNNER_TEMP/console-lite-postgres"
+          if [ -d "$cluster" ]; then
+            pg_bin="$(brew --prefix postgresql@16)/bin"
+            "$pg_bin/pg_ctl" -D "$cluster" -m fast -w stop || true
+            rm -rf "$cluster"
+          fi
+      - name: Ensure NSIS is available on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Clean rehearsal binaries before hardened release packaging
+        run: node -e "import('node:fs/promises').then((fs) => Promise.all([fs.rm('dist/desktop', { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }), fs.rm('dist/cloud-desktop', { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })]))"
+      - name: Package hardened local desktop release
+        run: npm run package:desktop:installer
+        env:
+          CONSOLE_LITE_DISABLE_INSPECT: '1'
+      - name: Package hardened cloud desktop release
+        run: npm run package:cloud-desktop:installer
+        env:
+          CONSOLE_LITE_DISABLE_INSPECT: '1'
+          CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN: ${{ vars.CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-asset-desktop-${{ matrix.target }}
+          path: |
+            modern/dist/desktop/Console-Lite-*-${{ matrix.target }}.zip
+            modern/dist/desktop/Console-Lite-*-${{ matrix.target }}-setup.exe
+            modern/dist/desktop/Console-Lite-*-${{ matrix.target }}.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-asset-cloud-${{ matrix.target }}
+          path: |
+            modern/dist/cloud-desktop/Console-Lite-Cloud-*-${{ matrix.target }}.zip
+            modern/dist/cloud-desktop/Console-Lite-Cloud-*-${{ matrix.target }}-setup.exe
+            modern/dist/cloud-desktop/Console-Lite-Cloud-*-${{ matrix.target }}.dmg
+          if-no-files-found: error
+
+  publish-release:
+    needs: [verify, local, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      SHOULD_PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-asset-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify release matrix and generate SHA256SUMS, manifest & notes
+        shell: bash
+        run: |
+          meta="$(node modern/scripts/verify-version.mjs --require-tag)"
+          version="$(node -e "console.log(JSON.parse(process.argv[1]).version)" "$meta")"
+          prerelease="$(node -e "console.log(JSON.parse(process.argv[1]).prerelease)" "$meta")"
+          node modern/scripts/prepare-release.mjs \
+            --dir release-assets \
+            --version "$version" \
+            --out-notes release-notes.md \
+            --out-manifest release-manifest.txt
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "RELEASE_PRERELEASE=$prerelease" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: summary-release-metadata
+          overwrite: true
+          path: |
+            release-assets/SHA256SUMS.txt
+            release-notes.md
+            release-manifest.txt
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: env.SHOULD_PUBLISH == 'true'
+        shell: bash
+        run: |
+          canonical_tag="v${RELEASE_VERSION}"
+          mapfile -t assets < release-manifest.txt
+          args=(
+            release create "$canonical_tag"
+            "${assets[@]}"
+            --title "Console Lite $canonical_tag"
+            --notes-file release-notes.md
+          )
+          if [ "$RELEASE_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
+              tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha)"
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "Existing remote tag $canonical_tag points to $tag_sha, not $GITHUB_SHA." >&2
+                exit 1
+              fi
+            else
+              args+=(--target "$GITHUB_SHA")
+            fi
+          fi
+          gh "${args[@]}"
