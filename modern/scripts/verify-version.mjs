@@ -6,28 +6,33 @@ import { assertUnifiedVersions } from '../common/release-meta.mjs';
 const modernRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
- * 读取指定根目录下三份清单与两份锁文件并校验版本号一致性。
+ * 读取指定根目录下四份清单与三份锁文件并校验版本号一致性。
  * @param {string} rootDir
  * @param {string} [tag]
  * @param {{ requireTag?: boolean }} [options]
  */
 export async function verifyWorkspaceVersions(rootDir = modernRoot, tag, options = {}) {
-  const [modernPkg, desktopPkg, cloudPkg, modernLock, desktopLock] = await Promise.all([
+  const [modernPkg, desktopPkg, cloudPkg, cfPkg, modernLock, desktopLock, cfLock] = await Promise.all([
     readFile(resolve(rootDir, 'package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'desktop/package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'cloud-desktop/package.json'), 'utf8').then(JSON.parse),
+    readFile(resolve(rootDir, 'cloudflare/package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'package-lock.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'desktop/package-lock.json'), 'utf8').then(JSON.parse),
+    readFile(resolve(rootDir, 'cloudflare/package-lock.json'), 'utf8').then(JSON.parse),
   ]);
   return assertUnifiedVersions(
     {
       modern: modernPkg.version,
       desktop: desktopPkg.version,
       cloudDesktop: cloudPkg.version,
-      modernLock: modernLock.version,
-      modernLockRoot: modernLock.packages?.['']?.version,
-      desktopLock: desktopLock.version,
-      desktopLockRoot: desktopLock.packages?.['']?.version,
+      cloudflare: cfPkg.version,
+      modernLock: modernLock.version ?? null,
+      modernLockRoot: modernLock.packages?.['']?.version ?? null,
+      desktopLock: desktopLock.version ?? null,
+      desktopLockRoot: desktopLock.packages?.['']?.version ?? null,
+      cloudflareLock: cfLock.version ?? null,
+      cloudflareLockRoot: cfLock.packages?.['']?.version ?? null,
     },
     tag,
     options,

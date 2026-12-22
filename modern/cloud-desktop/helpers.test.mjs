@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  isAllowedNavigation, isLauncherFrameUrl, MAX_RECORD_BYTES, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
+  isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, MAX_RECORD_BYTES, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
 } from './helpers.mjs';
 
 test('validateRecordContents accepts Uint8Array slices and preserves exact byteOffset/byteLength', () => {
@@ -105,4 +105,16 @@ test('parseSavedConnection keeps only non-empty known string keys and drops blan
   assert.deepEqual(parseSavedConnection({ endpoint: '   ', controller: 123 }), {});
   assert.deepEqual(parseSavedConnection(null), {});
   assert.deepEqual(parseSavedConnection(['https://a.example']), {});
+});
+
+test('isValidConnectionHash accepts legacy tokens, scoped UUID.token invites and meeting hashes', () => {
+  const secret = 'a'.repeat(43);
+  const uuid = '12345678-1234-4123-8123-123456789abc';
+  assert.equal(isValidConnectionHash(''), true);
+  assert.equal(isValidConnectionHash(`#invite=${secret}`), true);
+  assert.equal(isValidConnectionHash(`#invite=${uuid}.${secret}`), true);
+  assert.equal(isValidConnectionHash(`#meeting=${uuid}`), true);
+  assert.equal(isValidConnectionHash(`#invite=not-a-uuid.${secret}`), false);
+  assert.equal(isValidConnectionHash('#invite=short'), false);
+  assert.equal(isValidConnectionHash('#other=1'), false);
 });

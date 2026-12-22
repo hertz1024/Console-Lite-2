@@ -31,11 +31,16 @@ npm run start:desktop
 
 本地运行使用 Electron `45.3.3` 和 PDF.js `6.5.438`。两种本地形态均可离线使用。桌面版与 CLI（`npm run import:legacy`）支持只读导入原版 Electron 的 LevelDB／tar 数据包。上屏资料支持 PDF、Markdown (`.md`) 和图片。
 
-## 独立云端客户端
+## 独立云端客户端与双云端后端
 
 Windows 解压云端包后运行 `Console Lite Cloud.exe`。macOS 使用 `Console Lite Cloud.app`。两套应用使用不同的程序标识和数据目录。进入云端连接窗后填入服务器地址或会议邀请链接。**云端服务端必须部署在独立根域名或根路径（`/`）下**，客户端会拒绝非根路径连接地址与跨域重定向，以确保邀请链接与本地会话边界安全。
 
-用专用 PostgreSQL 数据库启动服务。将 `.env.example` 复制为 `.env` 并填写 `DATABASE_URL`。
+云端提供两套共用前端与领域规则的服务端实现（前端按 `/api/health` 自动协商实时通道与旧版导入模式）：
+
+- **Cloudflare 边缘无服务器后端（[`cloudflare/`](cloudflare/README.md)）**：基于 Workers + SQLite Durable Objects + R2，1 会议 1 隔离实例、WebSocket Hibernation 休眠近零计费、R2 零出站流量费、30 天无操作 / 封存 14 天由 DO Alarm 自动清理，适合潮汐型模联大会与公开低成本托管。
+- **Node.js + PostgreSQL 私有化后端（`server/`）**：采用 HTTP + SSE + PostgreSQL `LISTEN/NOTIFY`，适合高校或组委会在校内/自有服务器完全私有化部署。
+
+使用私有化 PostgreSQL 数据库启动服务时，将 `.env.example` 复制为 `.env` 并填写 `DATABASE_URL`：
 
 ```sh
 npm ci
@@ -80,7 +85,7 @@ npm start
 ## 工程与打包说明
 
 - **字体资源选型**：桌面本地版（`dist/desktop-renderer/`）打包内置完整 `NotoSansCJKsc` `.otf` 字体，以便离线单机环境下准确渲染用户自由输入的任意汉字与代表团名称，无法仅靠静态 UI 字符子集替代。
-- **桌面打包与版本统一**：`modern/package.json`、`desktop/package.json` 与 `cloud-desktop/package.json` 必须保持统一版本号（由 `npm run verify:version` 校验）。云端客户端（`cloud-desktop/`）与本地桌面端（`desktop/`）共用 `desktop/package.json` 与 `desktop/package-lock.json` 锁定的 Electron 及打包工具链依赖，打包阶段统一启用 `@electron/fuses` 安全熔断选项（默认启用 `RunAsNode=false`、`EnableNodeOptionsEnvironmentVariable=false`、`OnlyLoadAppFromAsar=true`，测试打包保留 `EnableNodeCliInspectArguments` 以兼容 Playwright `_electron.launch()` 实机 E2E 验证；正式发行构建通过 `CONSOLE_LITE_DISABLE_INSPECT=1` 一并禁用 CLI 调试参数）。
+- **桌面打包与版本统一**：`modern/package.json`、`desktop/package.json`、`cloud-desktop/package.json` 与 `cloudflare/package.json`（及对应锁文件）必须保持统一版本号（由 `npm run verify:version` 校验）。云端客户端（`cloud-desktop/`）与本地桌面端（`desktop/`）共用 `desktop/package.json` 与 `desktop/package-lock.json` 锁定的 Electron 及打包工具链依赖，打包阶段统一启用 `@electron/fuses` 安全熔断选项（默认启用 `RunAsNode=false`、`EnableNodeOptionsEnvironmentVariable=false`、`OnlyLoadAppFromAsar=true`，测试打包保留 `EnableNodeCliInspectArguments` 以兼容 Playwright `_electron.launch()` 实机 E2E 验证；正式发行构建通过 `CONSOLE_LITE_DISABLE_INSPECT=1` 一并禁用 CLI 调试参数）。
 
 ## 验证
 

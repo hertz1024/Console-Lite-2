@@ -45,8 +45,8 @@ export function semverToWindowsVersion(version) {
 }
 
 /**
- * 断言 modern、本地桌面版、云端桌面版及锁文件版本号完全一致，并严格校验可选或必选 Git Tag（禁止前后空白）。
- * @param {{ modern: unknown, desktop: unknown, cloudDesktop: unknown, modernLock?: unknown, modernLockRoot?: unknown, desktopLock?: unknown, desktopLockRoot?: unknown }} versions
+ * 断言 modern、本地桌面版、云端桌面版、Cloudflare 边缘后端及锁文件版本号完全一致，并严格校验可选或必选 Git Tag（禁止前后空白）。
+ * @param {{ modern: unknown, desktop: unknown, cloudDesktop: unknown, cloudflare?: unknown, modernLock?: unknown, modernLockRoot?: unknown, desktopLock?: unknown, desktopLockRoot?: unknown, cloudflareLock?: unknown, cloudflareLockRoot?: unknown }} versions
  * @param {string} [tag]
  * @param {{ requireTag?: boolean }} [options]
  * @returns {{ version: string, prerelease: boolean, windowsVersion: string }}
@@ -57,10 +57,13 @@ export function assertUnifiedVersions(versions, tag, options = {}) {
     ['modern/desktop/package.json', versions?.desktop],
     ['modern/cloud-desktop/package.json', versions?.cloudDesktop],
   ];
+  if (versions?.cloudflare !== undefined) entries.push(['modern/cloudflare/package.json', versions.cloudflare]);
   if (versions?.modernLock !== undefined) entries.push(['modern/package-lock.json (version)', versions.modernLock]);
   if (versions?.modernLockRoot !== undefined) entries.push(['modern/package-lock.json (packages[""].version)', versions.modernLockRoot]);
   if (versions?.desktopLock !== undefined) entries.push(['modern/desktop/package-lock.json (version)', versions.desktopLock]);
   if (versions?.desktopLockRoot !== undefined) entries.push(['modern/desktop/package-lock.json (packages[""].version)', versions.desktopLockRoot]);
+  if (versions?.cloudflareLock !== undefined) entries.push(['modern/cloudflare/package-lock.json (version)', versions.cloudflareLock]);
+  if (versions?.cloudflareLockRoot !== undefined) entries.push(['modern/cloudflare/package-lock.json (packages[""].version)', versions.cloudflareLockRoot]);
 
   for (const [label, value] of entries) {
     if (!isValidSemver(value)) {

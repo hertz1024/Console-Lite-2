@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  ApiError, meetingPath, request,
+  ApiError, getCachedCapabilities, loadCapabilities, meetingPath, request,
   type BatchInviteRequest, type BatchInviteResult, type Command, type CommandRequest, type ControlSnapshot, type Device, type Invitation,
-  type Ballot, type InvitationDetails, type InvitationRequest, type MeetingAccess, type OwnerAccess, type Role, type Snapshot,
+  type Ballot, type InvitationDetails, type InvitationRequest, type MeetingAccess, type OwnerAccess, type Role, type ServerCapabilities, type Snapshot,
 } from './api'
+import { openRealtimeStream, type RealtimeHandle } from './realtime'
+import type { BrowserLegacyArchive } from './legacy-browser'
 import TimerFace from './TimerFace.vue'
 import TimersView from './TimersView.vue'
 import AttendanceStrip from './AttendanceStrip.vue'
@@ -74,7 +76,10 @@ type LegacyConferenceSummary = {
   warnings: string[]
 }
 const legacyFile = shallowRef<File | null>(null)
+const legacyBrowserArchive = shallowRef<BrowserLegacyArchive | null>(null)
 const legacyConferences = shallowRef<LegacyConferenceSummary[]>([])
+const legacyProgress = ref('')
+const capabilities = shallowRef<ServerCapabilities>(getCachedCapabilities())
 const selectedLegacyId = ref('')
 const legacyBusy = ref(false)
 const legacyPicker = ref<HTMLInputElement | null>(null)
@@ -103,8 +108,8 @@ const problem = ref('')
 const clock = ref(performance.now())
 let serverAtSample = Date.now()
 let sampledAt = clock.value
-let stream: EventSource | null = null
-let reachabilityCheck: number | undefined
+let stream: RealtimeHandle | null = null
+let streamGeneration = 0
 let clockInterval: number | undefined
 let deviceInterval: number | undefined
 let accessLoad = 0
@@ -148,6 +153,15 @@ const canSend = computed(() => connected.value && !commandBusy.value && !pending
 const canCommand = computed(() => canSend.value && !archivedAt.value)
 const canAdmin = computed(() => connected.value && !adminBusy.value && isOwner.value)
 const canInvite = computed(() => canAdmin.value && !archivedAt.value)
+const retentionNotice = computed(() => {
+  const retention = capabilities.value.retention
+  if (!retention) return ''
+  const parts: string[] = []
+  if (retention.inactiveDays) parts.push(`未封存连续 ${retention.inactiveDays} 天无操作`)
+  if (retention.archivedDays) parts.push(`封存满 ${retention.archivedDays} 天`)
+  if (!parts.length) return ''
+  return `云端自动清理：${parts.join('或')}后将自动清除会议与资料，请及时导出备份。`
+})
 function formatInviteUrl(token: string) {
   const url = new URL(location.pathname, location.origin)
   url.hash = new URLSearchParams({ invite: token }).toString()
@@ -220,6 +234,7 @@ function report(error: unknown, fallback: string) {
     TIMER_PUBLISHED: '此计时器正在投影，请先切换或清空投影后再删除。',
     LEGACY_ARCHIVE_INVALID: '无法解析旧版归档，请选择旧版 Console Lite 导出的 .tar 文件。',
     LEGACY_ARCHIVE_EMPTY: '此归档中未找到旧版委员会数据。',
+    LEGACY_GZIP_UNSUPPORTED: '当前浏览器不支持 .tar.gz 解压，请先解压为 .tar 后重试。',
     LEGACY_CONFERENCE_NOT_FOUND: '归档中未找到选定的委员会。',
     IMPORT_BUSY: '当前正在处理其他旧版归档导入，请稍后重试。',
     RATE_LIMITED: '操作过于频繁，请稍后再试。',
@@ -250,9 +265,9 @@ function applySnapshot(incoming: Snapshot) {
 }
 
 function stopStream() {
+  streamGeneration += 1
   stream?.close()
   stream = null
-  window.clearTimeout(reachabilityCheck)
   connected.value = false
 }
 
@@ -287,8 +302,10 @@ function returnHome() {
   activeFileId.value = ''
   revokedProjector.value = false
   legacyFile.value = null
+  legacyBrowserArchive.value = null
   legacyConferences.value = []
   selectedLegacyId.value = ''
+  legacyProgress.value = ''
   mode.value = 'create'
   history.replaceState(null, '', location.pathname)
   resetNotice()
@@ -307,59 +324,55 @@ function endAccess() {
   problem.value = '此设备已失去会议访问权限。'
 }
 
-async function probeAccess(source: EventSource, id: string) {
-  if (source !== stream || connected.value) return
-  try {
-    const fresh = await request<Snapshot>(meetingPath(id))
-    if (source !== stream || connected.value) return
-    applySnapshot(fresh)
-    if (source.readyState === EventSource.CLOSED) connect(id)
-  } catch (error) {
-    if (source !== stream || connected.value) return
-    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-      endAccess()
-      return
-    }
-  }
-  if (source === stream && !connected.value) {
-    reachabilityCheck = window.setTimeout(() => void probeAccess(source, id), 3000)
-  }
-}
-
 function connect(id: string) {
   stopStream()
-  const source = new EventSource(`${meetingPath(id)}/events`)
-  stream = source
-  source.addEventListener('snapshot', event => {
-    if (source !== stream) return
-    let incoming: Snapshot
-    try {
-      incoming = JSON.parse((event as MessageEvent<string>).data) as Snapshot
-    } catch {
-      return
-    }
-    const wasConnected = connected.value
-    applySnapshot(incoming)
-    connected.value = true
-    if (!wasConnected && activeSection.value === 'devices') void loadAccess()
-  })
-  source.addEventListener('revoked', () => {
-    if (source === stream) endAccess()
-  })
-  source.addEventListener('error', () => {
-    if (source !== stream) return
-    connected.value = false
-    window.clearTimeout(reachabilityCheck)
-    reachabilityCheck = window.setTimeout(() => void probeAccess(source, id), 1200)
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  const generation = streamGeneration
+  void loadCapabilities().then((caps) => {
+    capabilities.value = caps
+    if (generation !== streamGeneration || meetingId.value !== id) return
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+    stream = openRealtimeStream({
+      meetingId: id,
+      mode: caps.realtime,
+      onSnapshot: (incoming) => {
+        if (generation !== streamGeneration) return
+        applySnapshot(incoming)
+      },
+      onRevoked: () => {
+        if (generation === streamGeneration) endAccess()
+      },
+      onConnectedChange: (online) => {
+        if (generation !== streamGeneration) return
+        const wasConnected = connected.value
+        connected.value = online
+        if (online && !wasConnected && activeSection.value === 'devices') void loadAccess()
+      },
+      onCapabilitiesUpdated: (updated) => {
+        capabilities.value = updated
+      },
+    })
   })
 }
 
 function onOffline() {
-  if (stream) stopStream()
+  // 无条件终止当前流与尚未返回的 loadCapabilities 建连，防止离线状态下继续建立连接
+  stopStream()
 }
 
 function onOnline() {
+  void loadCapabilities().then((caps) => { capabilities.value = caps })
   if (meetingId.value && !connected.value) connect(meetingId.value)
+}
+
+function onPageHide() {
+  stopStream()
+}
+
+function onPageShow(event: PageTransitionEvent) {
+  if (event.persisted && meetingId.value && !connected.value) {
+    connect(meetingId.value)
+  }
 }
 
 async function openMeeting(operation: 'create' | 'recover' | 'join') {
@@ -389,6 +402,11 @@ async function openMeeting(operation: 'create' | 'recover' | 'join') {
     inviteAttempt = ''
     recoveryInput.value = ''
     pendingRecovery.value = null
+    legacyFile.value = null
+    legacyBrowserArchive.value = null
+    legacyConferences.value = []
+    selectedLegacyId.value = ''
+    legacyProgress.value = ''
     history.replaceState(null, '', `#${new URLSearchParams({ meeting: access.meetingId })}`)
     connect(access.meetingId)
   } catch (error) {
@@ -422,8 +440,10 @@ async function handleLegacyArchiveSelect(event: Event) {
   if (!selected || legacyBusy.value || accessBusy.value) return
   resetNotice()
   legacyFile.value = null
+  legacyBrowserArchive.value = null
   legacyConferences.value = []
   selectedLegacyId.value = ''
+  legacyProgress.value = ''
   if (selected.size > MAX_LEGACY_ARCHIVE_BYTES) {
     problem.value = '旧版归档文件不能超过 100 MB。'
     return
@@ -433,6 +453,19 @@ async function handleLegacyArchiveSelect(event: Event) {
   const controller = new AbortController()
   legacyController = controller
   try {
+    const caps = await loadCapabilities()
+    capabilities.value = caps
+    if (legacyController !== controller || snapshot.value || mode.value !== 'import') return
+    if (caps.legacyImport === 'client') {
+      const { inspectLegacyArchiveInBrowser } = await import('./legacy-browser')
+      const result = await inspectLegacyArchiveInBrowser(selected, controller.signal)
+      if (legacyController !== controller || snapshot.value || mode.value !== 'import') return
+      legacyFile.value = selected
+      legacyBrowserArchive.value = result.archive
+      legacyConferences.value = result.conferences
+      selectedLegacyId.value = result.conferences[0]?.id ?? ''
+      return
+    }
     const signal = typeof AbortSignal.any === 'function'
       ? AbortSignal.any([controller.signal, AbortSignal.timeout(LEGACY_IMPORT_TIMEOUT_MS)])
       : controller.signal
@@ -482,28 +515,44 @@ async function confirmLegacyImport() {
   const controller = new AbortController()
   legacyController = controller
   try {
-    const signal = typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([controller.signal, AbortSignal.timeout(LEGACY_IMPORT_TIMEOUT_MS)])
-      : controller.signal
-    const query = new URLSearchParams({ conferenceId: selectedLegacyId.value })
-    const response = await fetch(`/api/meetings/import-legacy?${query}`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal,
-      headers: { 'Content-Type': 'application/x-tar' },
-      body: await file.arrayBuffer(),
-    })
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null)
-      throw new ApiError(response.status, payload?.error?.code)
+    let imported: OwnerAccess & { warnings?: string[] }
+    const browserArchive = legacyBrowserArchive.value
+    if (browserArchive) {
+      const { importLegacyConferenceFromBrowser } = await import('./legacy-browser')
+      legacyProgress.value = '正在创建委员会…'
+      imported = await importLegacyConferenceFromBrowser(browserArchive, selectedLegacyId.value, {
+        signal: controller.signal,
+        onProgress: (uploaded, total, fileName) => {
+          if (legacyController === controller) {
+            legacyProgress.value = `正在上传资料（${uploaded}/${total}）：${fileName}`
+          }
+        },
+      })
+    } else {
+      const signal = typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([controller.signal, AbortSignal.timeout(LEGACY_IMPORT_TIMEOUT_MS)])
+        : controller.signal
+      const query = new URLSearchParams({ conferenceId: selectedLegacyId.value })
+      const response = await fetch(`/api/meetings/import-legacy?${query}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal,
+        headers: { 'Content-Type': 'application/x-tar' },
+        body: await file.arrayBuffer(),
+      })
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null)
+        throw new ApiError(response.status, payload?.error?.code)
+      }
+      imported = await response.json() as OwnerAccess & { warnings?: string[] }
     }
-    const imported = await response.json() as OwnerAccess & { warnings?: string[] }
     if (legacyController !== controller) return
     meetingId.value = imported.meetingId
     applySnapshot(imported.snapshot)
     recoveryKey.value = imported.recoveryKey
     legacyFile.value = null
+    legacyBrowserArchive.value = null
     legacyConferences.value = []
     selectedLegacyId.value = ''
     history.replaceState(null, '', `#${new URLSearchParams({ meeting: imported.meetingId })}`)
@@ -525,6 +574,7 @@ async function confirmLegacyImport() {
     if (legacyController === controller) {
       legacyController = null
       accessBusy.value = false
+      legacyProgress.value = ''
     }
   }
 }
@@ -602,8 +652,14 @@ function changeLifecycle() {
     if (window.confirm('重新开放后，已授权的设备可以继续操作。确认重新开放？')) {
       void sendCommand({ type: 'meeting.reopen' })
     }
-  } else if (!openVotes.value.length && window.confirm('封存会暂停计时并撤销未使用的邀请。已发布的画面仍可查看。确认封存？')) {
-    void sendCommand({ type: 'meeting.archive' })
+  } else if (!openVotes.value.length) {
+    const retentionDays = capabilities.value.retention?.archivedDays
+    const archivePrompt = retentionDays
+      ? `封存会暂停计时并撤销未使用的邀请。已发布的画面仍可查看，封存满 ${retentionDays} 天后将自动清理。确认封存？`
+      : '封存会暂停计时并撤销未使用的邀请。已发布的画面仍可查看。确认封存？'
+    if (window.confirm(archivePrompt)) {
+      void sendCommand({ type: 'meeting.archive' })
+    }
   }
 }
 
@@ -823,7 +879,10 @@ function hasActiveClock(): boolean {
 onMounted(() => {
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
-  if (meetingId.value) connect(meetingId.value)
+  window.addEventListener('pagehide', onPageHide)
+  window.addEventListener('pageshow', onPageShow)
+  void loadCapabilities().then((caps) => { capabilities.value = caps })
+  if (meetingId.value && navigator.onLine !== false) connect(meetingId.value)
   let idleTicks = 0
   clockInterval = window.setInterval(() => {
     if (hasActiveClock()) {
@@ -882,6 +941,8 @@ onUnmounted(() => {
   legacyController = null
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
+  window.removeEventListener('pagehide', onPageHide)
+  window.removeEventListener('pageshow', onPageShow)
   window.clearInterval(clockInterval)
   window.clearInterval(deviceInterval)
 })
@@ -1008,6 +1069,7 @@ onUnmounted(() => {
           </button>
         </div>
         <p v-if="openVotes.length" class="hint">请先结束进行中的表决，再封存会议。</p>
+        <p v-if="retentionNotice" class="hint">{{ retentionNotice }}</p>
         <ul class="legacy-list record-exports" aria-label="可导出的会议记录">
           <li class="legacy-row">
             <div><strong>完整记录</strong><p class="hint">出席、发言名单和已结束的表决</p></div>
@@ -1203,6 +1265,7 @@ onUnmounted(() => {
           <p v-else-if="message" class="notice" role="status">{{ message }}</p>
           <form v-if="mode === 'create'" class="entry-form" @submit.prevent="openMeeting('create')">
             <label>委员会名<input v-model="title" required maxlength="120" :disabled="accessBusy"></label>
+            <p v-if="retentionNotice" class="hint">{{ retentionNotice }}</p>
             <button class="button button--primary" :disabled="accessBusy || !title.trim()">
               {{ accessBusy ? '正在创建…' : '创建委员会' }} <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
             </button>
@@ -1235,6 +1298,8 @@ onUnmounted(() => {
             <ul v-if="selectedLegacyConference?.warnings.length" class="hint legacy-warnings" aria-label="导入预检提示">
               <li v-for="(warning, idx) in selectedLegacyConference.warnings" :key="idx">{{ warning }}</li>
             </ul>
+            <p v-if="retentionNotice" class="hint">{{ retentionNotice }}</p>
+            <p v-if="legacyProgress" class="hint" role="status">{{ legacyProgress }}</p>
             <button class="button button--primary" type="submit" :disabled="accessBusy || legacyBusy || !selectedLegacyId">
               {{ accessBusy ? '正在导入…' : '导入并创建委员会' }} <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
             </button>

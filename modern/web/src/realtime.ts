@@ -1,0 +1,332 @@
+import { ApiError, getCachedCapabilities, loadCapabilities, meetingPath, request, type ServerCapabilities, type Snapshot } from './api'
+
+export interface RealtimeHandle {
+  close(): void
+}
+
+export interface RealtimeOptions {
+  meetingId: string
+  mode: 'ws' | 'sse'
+  onSnapshot: (snapshot: Snapshot) => void
+  onRevoked: () => void
+  onConnectedChange: (online: boolean) => void
+  onCapabilitiesUpdated?: (caps: ServerCapabilities) => void
+}
+
+const WS_HEARTBEAT_INTERVAL_MS = 45_000
+const WS_HEARTBEAT_TIMEOUT_MS = 10_000
+const WS_RECONNECT_BASE_MS = 1_000
+const WS_RECONNECT_MAX_MS = 8_000
+
+function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+/**
+ * 按服务端宣告的传输模式建立实时订阅连接（Cloudflare 端走休眠 WebSocket，Node/PG 端走 SSE）。
+ * 若首连短暂降级为 SSE 并在探活响应头观测到服务端支持 WebSocket，自动无感热切换为 WebSocket。
+ */
+export function openRealtimeStream(options: RealtimeOptions): RealtimeHandle {
+  let closed = false
+  let activeHandle: RealtimeHandle | null = null
+
+  const startTransport = (mode: 'ws' | 'sse') => {
+    if (closed) return
+    activeHandle?.close()
+    activeHandle = mode === 'ws'
+      ? createWebSocketTransport(options, () => closed, () => { closed = true })
+      : createSseTransport(options, () => closed, () => { closed = true }, (nextMode) => {
+        if (closed) return
+        void loadCapabilities().then((caps) => options.onCapabilitiesUpdated?.(caps))
+        startTransport(nextMode)
+      })
+  }
+
+  startTransport(options.mode)
+  return {
+    close() {
+      if (closed) return
+      closed = true
+      activeHandle?.close()
+      activeHandle = null
+    },
+  }
+}
+
+function createSseTransport(
+  options: RealtimeOptions,
+  isOuterClosed: () => boolean,
+  markOuterClosed: () => void,
+  onUpgradeMode: (mode: 'ws') => void,
+): RealtimeHandle {
+  let closed = false
+  let connected = false
+  let probing = false
+  let reachabilityTimer: number | undefined
+  let source: EventSource | null = null
+
+  const clearProbe = () => {
+    if (reachabilityTimer !== undefined) {
+      window.clearTimeout(reachabilityTimer)
+      reachabilityTimer = undefined
+    }
+  }
+
+  const scheduleProbe = (activeSource: EventSource, delayMs: number) => {
+    if (closed || isOuterClosed() || activeSource !== source || connected || probing || isBrowserOffline()) return
+    clearProbe()
+    reachabilityTimer = window.setTimeout(() => {
+      reachabilityTimer = undefined
+      void probeAccess(activeSource)
+    }, delayMs)
+  }
+
+  const probeAccess = async (activeSource: EventSource) => {
+    if (closed || isOuterClosed() || activeSource !== source || connected || probing || isBrowserOffline()) return
+    probing = true
+    try {
+      const fresh = await request<Snapshot>(meetingPath(options.meetingId))
+      if (closed || isOuterClosed() || activeSource !== source || connected) return
+      options.onSnapshot(fresh)
+      // 若在普通 API 响应头中探测到服务端实际为 WebSocket 模式，立即升级热切换
+      if (getCachedCapabilities().realtime === 'ws') {
+        close()
+        onUpgradeMode('ws')
+        return
+      }
+      if (activeSource.readyState === EventSource.CLOSED) {
+        probing = false
+        start()
+        return
+      }
+    } catch (error) {
+      if (closed || isOuterClosed() || activeSource !== source || connected) return
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        close()
+        markOuterClosed()
+        options.onRevoked()
+        return
+      }
+    } finally {
+      probing = false
+    }
+    scheduleProbe(activeSource, 3000)
+  }
+
+  const start = () => {
+    if (closed || isOuterClosed() || isBrowserOffline()) return
+    clearProbe()
+    source?.close()
+    connected = false
+    const current = new EventSource(`${meetingPath(options.meetingId)}/events`)
+    source = current
+    current.addEventListener('snapshot', (event) => {
+      if (closed || isOuterClosed() || current !== source) return
+      let incoming: Snapshot
+      try {
+        incoming = JSON.parse((event as MessageEvent<string>).data) as Snapshot
+      } catch {
+        return
+      }
+      connected = true
+      clearProbe()
+      options.onSnapshot(incoming)
+      options.onConnectedChange(true)
+    })
+    current.addEventListener('revoked', () => {
+      if (closed || isOuterClosed() || current !== source) return
+      close()
+      markOuterClosed()
+      options.onRevoked()
+    })
+    current.addEventListener('error', () => {
+      if (closed || isOuterClosed() || current !== source) return
+      connected = false
+      options.onConnectedChange(false)
+      scheduleProbe(current, 1200)
+    })
+  }
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    clearProbe()
+    source?.close()
+    source = null
+    connected = false
+  }
+
+  start()
+  return { close }
+}
+
+function createWebSocketTransport(
+  options: RealtimeOptions,
+  isOuterClosed: () => boolean,
+  markOuterClosed: () => void,
+): RealtimeHandle {
+  let closed = false
+  let socket: WebSocket | null = null
+  let reconnectTimer: number | undefined
+  let heartbeatTimer: number | undefined
+  let pongTimer: number | undefined
+  let retryDelay = WS_RECONNECT_BASE_MS
+
+  const clearTimers = () => {
+    if (reconnectTimer !== undefined) {
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
+    }
+    if (heartbeatTimer !== undefined) {
+      window.clearInterval(heartbeatTimer)
+      heartbeatTimer = undefined
+    }
+    if (pongTimer !== undefined) {
+      window.clearTimeout(pongTimer)
+      pongTimer = undefined
+    }
+  }
+
+  const clearPongTimer = () => {
+    if (pongTimer !== undefined) {
+      window.clearTimeout(pongTimer)
+      pongTimer = undefined
+    }
+  }
+
+  const scheduleReconnect = () => {
+    if (closed || isOuterClosed() || isBrowserOffline()) return
+    if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
+    const delay = retryDelay
+    retryDelay = Math.min(WS_RECONNECT_MAX_MS, retryDelay * 2)
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = undefined
+      void probeAndReconnect()
+    }, delay)
+  }
+
+  const handleDrop = (dropped: WebSocket | null) => {
+    if (closed || isOuterClosed()) return
+    if (dropped && dropped !== socket) return
+    clearTimers()
+    socket = null
+    if (dropped) {
+      try { dropped.close() } catch {}
+    }
+    options.onConnectedChange(false)
+    scheduleReconnect()
+  }
+
+  const probeAndReconnect = async () => {
+    if (closed || isOuterClosed() || isBrowserOffline()) return
+    try {
+      const fresh = await request<Snapshot>(meetingPath(options.meetingId))
+      if (closed || isOuterClosed()) return
+      options.onSnapshot(fresh)
+    } catch (error) {
+      if (closed || isOuterClosed()) return
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        close()
+        markOuterClosed()
+        options.onRevoked()
+        return
+      }
+      scheduleReconnect()
+      return
+    }
+    start()
+  }
+
+  const start = () => {
+    if (closed || isOuterClosed() || isBrowserOffline()) return
+    clearTimers()
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = `${protocol}//${location.host}${meetingPath(options.meetingId)}/ws`
+    let current: WebSocket
+    try {
+      current = new WebSocket(url)
+    } catch {
+      options.onConnectedChange(false)
+      scheduleReconnect()
+      return
+    }
+    socket = current
+
+    current.addEventListener('open', () => {
+      if (closed || isOuterClosed() || current !== socket) return
+      heartbeatTimer = window.setInterval(() => {
+        if (closed || isOuterClosed() || current !== socket || current.readyState !== WebSocket.OPEN) return
+        clearPongTimer()
+        try {
+          // 发送纯文本 ping，由 Cloudflare Durable Objects 自动响应而不唤醒休眠实例
+          current.send('ping')
+        } catch {
+          handleDrop(current)
+          return
+        }
+        pongTimer = window.setTimeout(() => {
+          handleDrop(current)
+        }, WS_HEARTBEAT_TIMEOUT_MS)
+      }, WS_HEARTBEAT_INTERVAL_MS)
+    })
+
+    current.addEventListener('message', (event) => {
+      if (closed || isOuterClosed() || current !== socket) return
+      clearPongTimer()
+      if (typeof event.data !== 'string') return
+      if (event.data === 'pong') return
+      let payload: { type?: string; snapshot?: Snapshot }
+      try {
+        payload = JSON.parse(event.data) as { type?: string; snapshot?: Snapshot }
+      } catch {
+        return
+      }
+      if (payload.type === 'revoked') {
+        close()
+        markOuterClosed()
+        options.onRevoked()
+        return
+      }
+      if (payload.type === 'snapshot' && payload.snapshot) {
+        retryDelay = WS_RECONNECT_BASE_MS
+        options.onSnapshot(payload.snapshot)
+        options.onConnectedChange(true)
+      }
+    })
+
+    current.addEventListener('close', (event) => {
+      if (closed || isOuterClosed() || current !== socket) return
+      clearTimers()
+      socket = null
+      if (event.code === 4001 || event.code === 4003) {
+        close()
+        markOuterClosed()
+        options.onRevoked()
+        return
+      }
+      options.onConnectedChange(false)
+      scheduleReconnect()
+    })
+
+    current.addEventListener('error', () => {
+      if (closed || isOuterClosed() || current !== socket) return
+      options.onConnectedChange(false)
+    })
+  }
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    clearTimers()
+    const current = socket
+    socket = null
+    try {
+      current?.close(1000, 'closed')
+    } catch {
+      // 忽略关闭瞬间的状态异常
+    }
+  }
+
+  start()
+  return { close }
+}

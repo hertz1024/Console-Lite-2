@@ -4,7 +4,8 @@ import { gzipSync } from 'node:zlib';
 import { compressSnappySimple, uncompressSnappy } from './snappy.js';
 import { readLevelDb, readLevelDbJson } from './leveldb.js';
 import { extractTarToMap } from './tar.js';
-import { convertLegacyToLocalDraft, readLegacyTarBytes } from './index.js';
+import { convertLegacyToLocalDraft, estimatePdfPageCount, readLegacyTarBytes } from './index.js';
+import { readLegacyTarBytesInBrowser } from './browser.js';
 
 const enc = new TextEncoder();
 
@@ -365,4 +366,47 @@ test('security hardening: blocks Snappy bomb, PAX UTF-8 paths, drive bypass, BM 
   assert.equal(parsed.conferences[0].files.length, 1);
   assert.equal(parsed.conferences[0].files[0].kind, 'markdown');
   assert.equal(parsed.conferences[0].files[0].mimeType, 'text/markdown');
+});
+
+test('browser legacy tar parser handles gzip archives, rejects gzip bombs/corrupt data and estimates PDF pages', async () => {
+  const mainWal = buildLogFile([
+    buildWriteBatch(1, [
+      { key: 'list', type: 1, value: enc.encode(JSON.stringify([{ id: 'c1', name: '浏览器导入委员会' }])) },
+    ]),
+  ]);
+  const confWal = buildLogFile([
+    buildWriteBatch(2, [
+      { key: 'seats', type: 1, value: enc.encode(JSON.stringify([{ name: '中国', present: true }])) },
+    ]),
+  ]);
+  const tarBytes = buildTar([
+    { name: 'storage/main.db/000001.log', data: mainWal },
+    { name: 'storage/c1.db/000001.log', data: confWal },
+  ]);
+  const gzipped = new Uint8Array(gzipSync(tarBytes));
+
+  const parsed = await readLegacyTarBytesInBrowser(gzipped, { maxBytes: 1024 * 1024 });
+  assert.equal(parsed.conferences.length, 1);
+  assert.equal(parsed.conferences[0].name, '浏览器导入委员会');
+  assert.equal(parsed.conferences[0].seats[0].name, '中国');
+
+  // gzip 炸弹 / 超限解压必须立即中止
+  const bigPlain = new Uint8Array(256 * 1024);
+  const bomb = new Uint8Array(gzipSync(bigPlain));
+  await assert.rejects(
+    () => readLegacyTarBytesInBrowser(bomb, { maxBytes: 8 * 1024 }),
+    (err) => err?.code === 'ARCHIVE_TOO_LARGE',
+  );
+
+  // 损坏 gzip 明确报错
+  const brokenGzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+  await assert.rejects(
+    () => readLegacyTarBytesInBrowser(brokenGzip, { maxBytes: 1024 * 1024 }),
+    (err) => err?.code === 'LEGACY_ARCHIVE_INVALID',
+  );
+
+  // 无 Buffer 依赖的 PDF 页数估算与加密 PDF 返回 null
+  assert.equal(estimatePdfPageCount(enc.encode('%PDF-1.7\n1 0 obj << /Type /Pages /Count 7 >> endobj\n')), 7);
+  assert.equal(estimatePdfPageCount(enc.encode('%PDF-1.7\n<< /Type /Page >> << /Type /Page >>')), 2);
+  assert.equal(estimatePdfPageCount(enc.encode('%PDF-1.7\n<< /Encrypt 1 0 R /Type /Pages /Count 5 >>')), null);
 });

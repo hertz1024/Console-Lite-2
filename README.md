@@ -29,12 +29,14 @@ npm run build
 
 - **本地桌面版**：`npm ci --prefix desktop && npm run build:desktop && npm run start:desktop`（打包：`npm run package:desktop`）
 - **本地便携 HTML**：`npm run build:local`，打开 `modern/dist/local/Console-Lite-Local.html`
-- **云端服务端与客户端**：配置 `modern/.env` 中的 `DATABASE_URL`，依次执行 `npm run db:migrate && npm run build:cloud && npm start`，客户端运行 `npm run start:cloud-desktop`（打包：`npm run package:cloud-desktop`）
+- **云端服务端与客户端**：
+  - **Cloudflare 边缘无服务器主部署**（推荐，按需弹性零休眠计费）：详见 [modern/cloudflare/README.md](modern/cloudflare/README.md)（Workers + SQLite Durable Objects + R2）。
+  - **Node.js + PostgreSQL 私有化部署**（高校/组委会自托管）：配置 `modern/.env` 中的 `DATABASE_URL`，依次执行 `npm run db:migrate && npm run build:cloud && npm start`；客户端运行 `npm run start:cloud-desktop`（打包：`npm run package:cloud-desktop`）。
 - **旧版数据迁移**：支持在本地桌面版菜单、云端入口页或通过 `npm run import:legacy -- <旧版 clexport.tar 或 storage 目录> --out <输出目录>` 无损导入旧版 LevelDB／`.tar` 数据。
 
 ## 仓库目录
 
-- `modern/`：现代新版全部源码（`common/`、`server/`、`web/`、`local/`、`desktop/`、`cloud-desktop/`）
+- `modern/`：现代新版全部源码（`common/`、`server/`、`cloudflare/`、`web/`、`local/`、`desktop/`、`cloud-desktop/`）
 - `fonts/`、`images/`：共享字体与桌面应用图标资产（含 Apache 2.0 与 SIL OFL 1.1 许可证）
 - `docs/`：现代化梳理、架构决策、产品延续基线与版本设计文档
 - `.github/workflows/modern.yml`：跨平台（Ubuntu / Windows / macOS）自动化测试与双端打包工作流

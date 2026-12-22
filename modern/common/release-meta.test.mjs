@@ -67,6 +67,14 @@ test('assertUnifiedVersions checks manifests, lockfiles, strict tag match and re
     () => assertUnifiedVersions({ modern: '2.0.0-rc.1', desktop: '2.0.0-rc.1', cloudDesktop: '2.0.0-rc.1', desktopLock: '0.3.2' }),
     /Version mismatch/,
   );
+  assert.throws(
+    () => assertUnifiedVersions({ modern: '2.0.0-rc.1', desktop: '2.0.0-rc.1', cloudDesktop: '2.0.0-rc.1', cloudflare: '2.0.0-rc.2' }),
+    /Version mismatch/,
+  );
+  assert.throws(
+    () => assertUnifiedVersions({ modern: '2.0.0-rc.1', desktop: '2.0.0-rc.1', cloudDesktop: '2.0.0-rc.1', cloudflareLock: null }),
+    /invalid version/,
+  );
 });
 
 test('expectedReleaseFiles returns all 13 cross-platform artifacts and formatReleaseNotes renders guidance', () => {

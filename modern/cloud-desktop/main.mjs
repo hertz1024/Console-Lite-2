@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  isAllowedNavigation, isLauncherFrameUrl, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
+  isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
 } from './helpers.mjs';
 
 const title = 'Console Lite Cloud';
@@ -30,7 +30,7 @@ function connectionUrl(value) {
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if (url.username || url.password || url.pathname !== '/' || url.search
       || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
-      || (url.hash && !/^#(?:invite=[A-Za-z0-9_-]{43}|meeting=[a-f\d-]{36})$/i.test(url.hash))) {
+      || !isValidConnectionHash(url.hash)) {
     throw new Error('请使用 HTTPS 服务器地址或有效的会议邀请链接。');
   }
   return url;
