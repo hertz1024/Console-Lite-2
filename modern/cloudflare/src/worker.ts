@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
-import { maxFileBytes, validateUpload, type MeetingFileKind } from '../../server/files.js';
+import { allowedFileMimeTypes, maxFileBytes, maxMarkdownBytes, validateUpload, type MeetingFileKind } from '../../server/files.js';
 import {
   accessRequired, AppError, commandBody, createBatchInvitesBody, createInviteBody, createMeetingBody, id,
   parseInviteMeetingId, recoverMeetingBody, redeemInviteBody, replaceFileQuery, structuredImportBody,
@@ -15,6 +15,14 @@ const COOKIE_NAME = 'console_grant';
 const COOKIE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60;
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_STRUCTURED_IMPORT_BYTES = 2 * 1024 * 1024;
+
+function decodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new AppError(400, 'INVALID_REQUEST', '请求路径参数编码无效。');
+  }
+}
 
 function buildCsp(origin: string): string {
   let wsOrigin = '';
@@ -53,27 +61,44 @@ function applySecurityHeaders(headers: Headers, origin: string, api = true): voi
   }
 }
 
-function isSecureRequest(request: Request, env: Env): boolean {
+/**
+ * 解析并严格校验允许的公开站源（仅允许 http: / https:），防止非法 WEB_ORIGIN 放行 Origin: null 或触发全局崩溃。
+ */
+function resolveAllowedOrigin(request: Request, env: Env): URL {
+  const configured = env.WEB_ORIGIN?.trim();
+  if (configured) {
+    let parsed: URL;
+    try {
+      parsed = new URL(configured);
+    } catch {
+      throw new AppError(500, 'INTERNAL_ERROR', '服务站源配置无效。');
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
+      throw new AppError(500, 'INTERNAL_ERROR', '服务站源配置无效。');
+    }
+    return parsed;
+  }
+  return new URL(request.url);
+}
+
+function isSecureRequest(request: Request, env: Env, originUrl: URL): boolean {
   if (env.SECURE_COOKIES === 'true') return true;
   if (env.SECURE_COOKIES === 'false') return false;
-  if (env.WEB_ORIGIN?.trim().startsWith('https://')) return true;
+  if (originUrl.protocol === 'https:') return true;
   return new URL(request.url).protocol === 'https:';
 }
 
-function allowedOrigin(request: Request, env: Env): string {
-  const configured = env.WEB_ORIGIN?.trim();
-  if (configured) return new URL(configured).origin;
-  return new URL(request.url).origin;
-}
-
-function assertSameOrigin(request: Request, env: Env, requireOriginHeader = false): void {
+function assertSameOrigin(request: Request, expectedOrigin: string, requireOriginHeader = false): void {
+  const secFetchSite = request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin') {
+    throw new AppError(403, 'FORBIDDEN', '请求来源与此站点不同。');
+  }
   const originHeader = request.headers.get('Origin');
-  const expected = allowedOrigin(request, env);
   if (!originHeader) {
     if (requireOriginHeader) throw new AppError(403, 'FORBIDDEN', '缺少请求来源头，已拒绝实时连接。');
     return;
   }
-  if (originHeader !== expected) {
+  if (originHeader !== expectedOrigin) {
     throw new AppError(403, 'FORBIDDEN', '请求来源与此站点不同。');
   }
 }
@@ -83,11 +108,9 @@ function requireGrantCookie(request: Request): string {
   if (!raw) throw accessRequired();
   for (const part of raw.split(';')) {
     const trimmed = part.trim();
-    if (trimmed.startsWith(`${COOKIE_NAME}=`)) {
-      const token = trimmed.slice(COOKIE_NAME.length + 1);
-      if (/^[A-Za-z0-9_-]{43}$/.test(token)) return token;
-      break;
-    }
+    if (!trimmed.startsWith(`${COOKIE_NAME}=`)) continue;
+    const token = trimmed.slice(COOKIE_NAME.length + 1);
+    if (/^[A-Za-z0-9_-]{43}$/.test(token)) return token;
   }
   throw accessRequired();
 }
@@ -116,45 +139,137 @@ function formatClearCookie(meetingId: string, secure: boolean): string {
   return parts.join('; ');
 }
 
+function parseContentLength(request: Request): number | undefined {
+  const header = request.headers.get('Content-Length');
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
 /**
- * 流式限容读取请求体字节，达到 maxBytes 时立刻中止防止超出 Worker 128 MB 内存限制。
+ * 在读入上传体前先校验 Content-Type 白名单并推导文件类型与字节上限，阻断非白名单与超限载荷消耗 Worker 内存。
+ */
+function precheckUploadHeaders(request: Request): { kind: MeetingFileKind; mimeType: string; maxBytes: number; declaredBytes?: number } {
+  const rawMime = (request.headers.get('Content-Type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  const mimeType = rawMime === 'text/x-markdown' ? 'text/markdown' : rawMime;
+  if (!allowedFileMimeTypes.includes(mimeType as typeof allowedFileMimeTypes[number])) {
+    throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
+  }
+  const kind: MeetingFileKind = mimeType === 'application/pdf' ? 'pdf'
+    : mimeType === 'text/markdown' ? 'markdown' : 'image';
+  const maxBytes = kind === 'markdown' ? maxMarkdownBytes : maxFileBytes;
+  const declaredBytes = parseContentLength(request);
+  if (declaredBytes !== undefined && declaredBytes > maxBytes) {
+    throw new AppError(
+      413,
+      'FILE_TOO_LARGE',
+      kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。',
+    );
+  }
+  return { kind, mimeType, maxBytes, declaredBytes };
+}
+
+/**
+ * 流式限容读取请求体字节，当存在准确 Content-Length 时直接单缓冲写入避免 2× 内存峰值，同时严格校验实际读取上限。
  */
 async function readBoundedBytes(request: Request, maxBytes: number, errorCode: string, errorMessage: string): Promise<Uint8Array> {
-  const contentLength = request.headers.get('Content-Length');
-  if (contentLength && /^\d+$/.test(contentLength.trim()) && Number(contentLength.trim()) > maxBytes) {
+  const declared = parseContentLength(request);
+  if (declared !== undefined && declared > maxBytes) {
     throw new AppError(413, errorCode, errorMessage);
   }
   if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
   try {
+    if (declared !== undefined && declared > 0) {
+      const target = new Uint8Array(declared);
+      let offset = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (offset + value.byteLength > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new AppError(413, errorCode, errorMessage);
+        }
+        if (offset + value.byteLength > target.byteLength) {
+          // 实际流长于声明的 Content-Length 时退回到动态扩容且不超过 maxBytes
+          const next = new Uint8Array(Math.min(maxBytes, Math.max(target.byteLength * 2, offset + value.byteLength)));
+          next.set(target.subarray(0, offset), 0);
+          next.set(value, offset);
+          offset += value.byteLength;
+          return await finishDynamicRead(reader, next, offset, maxBytes, errorCode, errorMessage);
+        }
+        target.set(value, offset);
+        offset += value.byteLength;
+      }
+      return offset === target.byteLength ? target : target.subarray(0, offset);
+    }
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (!value) continue;
+      if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel();
+        chunks.length = 0;
+        await reader.cancel().catch(() => {});
         throw new AppError(413, errorCode, errorMessage);
       }
       chunks.push(value);
     }
+    if (chunks.length === 1) return chunks[0]!;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
   } finally {
     reader.releaseLock();
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
+}
+
+async function finishDynamicRead(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  initialBuf: Uint8Array,
+  initialOffset: number,
+  maxBytes: number,
+  errorCode: string,
+  errorMessage: string,
+): Promise<Uint8Array> {
+  let buf = initialBuf;
+  let offset = initialOffset;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    if (offset + value.byteLength > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new AppError(413, errorCode, errorMessage);
+    }
+    if (offset + value.byteLength > buf.byteLength) {
+      const next = new Uint8Array(Math.min(maxBytes, Math.max(buf.byteLength * 2, offset + value.byteLength)));
+      next.set(buf.subarray(0, offset), 0);
+      buf = next;
+    }
+    buf.set(value, offset);
+    offset += value.byteLength;
   }
-  return merged;
+  return offset === buf.byteLength ? buf : buf.subarray(0, offset);
 }
 
 async function readJsonBody(request: Request, maxBytes = MAX_JSON_BYTES): Promise<unknown> {
   const bytes = await readBoundedBytes(request, maxBytes, 'PAYLOAD_TOO_LARGE', '请求体积超出允许上限。');
   if (bytes.byteLength === 0) return {};
+  const rawType = (request.headers.get('Content-Type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  if (rawType !== 'application/json' && !rawType.endsWith('+json')) {
+    throw new AppError(415, 'INVALID_REQUEST', '请求必须使用 application/json 格式。');
+  }
   try {
     return JSON.parse(new TextDecoder('utf-8').decode(bytes));
   } catch {
@@ -220,6 +335,9 @@ async function callDoJson<T>(
 function parseQueryObject(searchParams: URLSearchParams): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of searchParams.entries()) {
+    if (Object.hasOwn(out, key)) {
+      throw new AppError(400, 'INVALID_REQUEST', '查询参数不允许重复。');
+    }
     out[key] = value;
   }
   return out;
@@ -242,13 +360,14 @@ function apiError(error: unknown, origin: string): Response {
   return apiJson({ error: { code: 'INTERNAL_ERROR', message: '服务暂时无法处理请求。' } }, origin, 500);
 }
 
-async function handleApiRequest(request: Request, env: Env, url: URL, origin: string): Promise<Response> {
+async function handleApiRequest(request: Request, env: Env, url: URL, originUrl: URL): Promise<Response> {
   const method = request.method.toUpperCase();
   const path = url.pathname;
-  const secure = isSecureRequest(request, env);
+  const origin = originUrl.origin;
+  const secure = isSecureRequest(request, env, originUrl);
 
   if (method !== 'GET' && method !== 'HEAD') {
-    assertSameOrigin(request, env, false);
+    assertSameOrigin(request, origin, false);
   }
 
   if (method === 'GET' && path === '/api/health') {
@@ -261,6 +380,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
         retention: {
           inactiveDays: retention.inactiveDays,
           archivedDays: retention.archivedDays,
+          ...(retention.testRetentionActive ? { testOverride: true } : {}),
         },
       },
       origin,
@@ -319,7 +439,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   const recoverMatch = path.match(/^\/api\/meetings\/([^/]+)\/recover$/);
   if (recoverMatch && method === 'POST') {
-    const meetingId = id.parse(decodeURIComponent(recoverMatch[1]!));
+    const meetingId = id.parse(decodePathParam(recoverMatch[1]!));
     const { recoveryKey, attempt } = recoverMeetingBody.parse(await readJsonBody(request));
     const stub = getMeetingStub(env, meetingId);
     const { data } = await callDoJson<{ meetingId: string; token: string; recoveryKey: string; snapshot: unknown }>(
@@ -338,19 +458,28 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
     throw new AppError(404, 'NOT_FOUND', '未找到此接口。');
   }
 
-  const meetingId = id.parse(decodeURIComponent(meetingMatch[1]!));
+  const meetingId = id.parse(decodePathParam(meetingMatch[1]!));
   const subPath = meetingMatch[2] ?? '';
-  const grantToken = requireGrantCookie(request);
   const stub = getMeetingStub(env, meetingId);
 
   if (method === 'GET' && subPath === '/ws') {
-    // 浏览器 WebSocket 握手不触发 CORS 预检，必须严格校验同源 Origin 防跨站 WebSocket 劫持
-    assertSameOrigin(request, env, true);
+    // 先校验同源 Origin 与 Upgrade 头再查 Cookie，既防 CSWSH 又避免泄露 Cookie 存在性 Oracle
+    assertSameOrigin(request, origin, true);
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      throw new AppError(426, 'INVALID_REQUEST', '需要 WebSocket 升级请求。');
+    }
+    const grantToken = requireGrantCookie(request);
     const headers = new Headers();
-    headers.set('Upgrade', request.headers.get('Upgrade') ?? '');
+    headers.set('Upgrade', 'websocket');
     headers.set('X-Console-Token', grantToken);
-    return stub.fetch('https://meeting.internal/internal/ws', { method: 'GET', headers });
+    const response = await stub.fetch('https://meeting.internal/internal/ws', { method: 'GET', headers });
+    if (response.status === 101) return response;
+    const errorHeaders = new Headers(response.headers);
+    applySecurityHeaders(errorHeaders, origin, true);
+    return new Response(response.body, { status: response.status, headers: errorHeaders });
   }
+
+  const grantToken = requireGrantCookie(request);
 
   if (subPath === '') {
     if (method === 'GET') {
@@ -391,7 +520,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   const inviteOpMatch = subPath.match(/^\/invites\/([^/]+)(\/reissue)?$/);
   if (inviteOpMatch) {
-    const inviteId = id.parse(decodeURIComponent(inviteOpMatch[1]!));
+    const inviteId = id.parse(decodePathParam(inviteOpMatch[1]!));
     const isReissue = Boolean(inviteOpMatch[2]);
     if (isReissue && method === 'POST') {
       const { data } = await callDoJson(stub, `/internal/invites/${inviteId}/reissue`, { method: 'POST', token: grantToken });
@@ -412,7 +541,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   const deviceDeleteMatch = subPath.match(/^\/devices\/([^/]+)$/);
   if (deviceDeleteMatch && method === 'DELETE') {
-    const grantId = id.parse(decodeURIComponent(deviceDeleteMatch[1]!));
+    const grantId = id.parse(decodePathParam(deviceDeleteMatch[1]!));
     await callDoJson(stub, `/internal/devices/${grantId}`, { method: 'DELETE', token: grantToken });
     const headers = new Headers();
     applySecurityHeaders(headers, origin, true);
@@ -421,7 +550,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   const voteRoundMatch = subPath.match(/^\/votes\/([^/]+)\/rounds\/(\d+)(\/ballots\.csv)?$/);
   if (voteRoundMatch && method === 'GET') {
-    const voteId = id.parse(decodeURIComponent(voteRoundMatch[1]!));
+    const voteId = id.parse(decodePathParam(voteRoundMatch[1]!));
     const round = voteRoundNumber.parse(Number(voteRoundMatch[2]!));
     if (voteRoundMatch[3]) {
       const res = await stub.fetch(`https://meeting.internal/internal/votes/${voteId}/rounds/${round}/csv`, {
@@ -483,13 +612,19 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   if (method === 'POST' && subPath === '/files') {
     const query = uploadFileQuery.parse(parseQueryObject(url.searchParams));
-    const bytes = await readBoundedBytes(request, maxFileBytes, 'FILE_TOO_LARGE', '单个资料文件不能超过 20 MB。');
-    const contentType = request.headers.get('Content-Type') ?? '';
-    const { kind, mimeType } = validateUpload(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), contentType);
-
+    const precheck = precheckUploadHeaders(request);
+    // 先由 DO 校验权限、未封存与配额，通过后再读入请求体防止未认证 OOM DoS
     const { data: prepared } = await callDoJson<{ fileId: string; version: number; r2Key: string }>(
-      stub, '/internal/files/prepare-upload', { method: 'POST', token: grantToken, body: { sizeBytes: bytes.byteLength } },
+      stub, '/internal/files/prepare-upload', { method: 'POST', token: grantToken, body: { sizeBytes: precheck.declaredBytes } },
     );
+    const bytes = await readBoundedBytes(
+      request,
+      precheck.maxBytes,
+      'FILE_TOO_LARGE',
+      precheck.kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。',
+    );
+    const { kind, mimeType } = validateUpload(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), precheck.mimeType);
+
     await env.FILES.put(prepared.r2Key, bytes, { httpMetadata: { contentType: mimeType } });
     try {
       const { data: committed } = await callDoJson(stub, '/internal/files/commit-upload', {
@@ -497,6 +632,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
         token: grantToken,
         body: {
           fileId: prepared.fileId,
+          r2Key: prepared.r2Key,
           name: query.name,
           kind,
           mimeType,
@@ -513,20 +649,26 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   const fileReplaceMatch = subPath.match(/^\/files\/([^/]+)$/);
   if (fileReplaceMatch && method === 'PUT') {
-    const fileId = id.parse(decodeURIComponent(fileReplaceMatch[1]!));
+    const fileId = id.parse(decodePathParam(fileReplaceMatch[1]!));
     const query = replaceFileQuery.parse(parseQueryObject(url.searchParams));
-    const bytes = await readBoundedBytes(request, maxFileBytes, 'FILE_TOO_LARGE', '单个资料文件不能超过 20 MB。');
-    const contentType = request.headers.get('Content-Type') ?? '';
-    const { kind, mimeType } = validateUpload(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), contentType);
-
-    const { data: prepared } = await callDoJson<{ oldVersion: number; nextVersion: number; r2Key: string; oldR2Key: string }>(
+    const precheck = precheckUploadHeaders(request);
+    // 先校验权限、目标存在与同类匹配，并分配本次替换独享的不可变随机 R2 对象键
+    const { data: prepared } = await callDoJson<{ oldVersion: number; nextVersion: number; r2Key: string }>(
       stub,
       `/internal/files/${fileId}/prepare-replace`,
-      { method: 'POST', token: grantToken, body: { kind: kind as MeetingFileKind, sizeBytes: bytes.byteLength } },
+      { method: 'POST', token: grantToken, body: { kind: precheck.kind, sizeBytes: precheck.declaredBytes } },
     );
+    const bytes = await readBoundedBytes(
+      request,
+      precheck.maxBytes,
+      'FILE_TOO_LARGE',
+      precheck.kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。',
+    );
+    const { kind, mimeType } = validateUpload(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), precheck.mimeType);
+
     await env.FILES.put(prepared.r2Key, bytes, { httpMetadata: { contentType: mimeType } });
     try {
-      const { data: committed } = await callDoJson<{ file: unknown; snapshot: unknown; oldR2Key: string }>(
+      const { data: committed } = await callDoJson<{ file: unknown; snapshot: unknown }>(
         stub,
         `/internal/files/${fileId}/commit-replace`,
         {
@@ -534,6 +676,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
           token: grantToken,
           body: {
             expectedOldVersion: prepared.oldVersion,
+            r2Key: prepared.r2Key,
             kind,
             mimeType,
             sizeBytes: bytes.byteLength,
@@ -541,9 +684,9 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
           },
         },
       );
-      await env.FILES.delete(committed.oldR2Key).catch(() => {});
       return apiJson({ file: committed.file, snapshot: committed.snapshot }, origin);
     } catch (error) {
+      // 仅删除本次请求独享的随机键，绝不误删已提交版本
       await env.FILES.delete(prepared.r2Key).catch(() => {});
       throw error;
     }
@@ -551,27 +694,47 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 
   const fileContentMatch = subPath.match(/^\/files\/([^/]+)\/content$/);
   if (fileContentMatch && method === 'GET') {
-    const fileId = id.parse(decodeURIComponent(fileContentMatch[1]!));
+    const fileId = id.parse(decodePathParam(fileContentMatch[1]!));
     const download = url.searchParams.get('download') === '1';
-    const { data: meta } = await callDoJson<{
+
+    let { data: meta } = await callDoJson<{
       name: string; mimeType: string; version: number; etag: string; r2Key: string;
     }>(stub, `/internal/files/${fileId}/authorize-read`, { method: 'POST', token: grantToken, body: { download } });
 
-    const headers = new Headers({
-      'ETag': meta.etag,
+    const buildFileHeaders = (info: typeof meta) => new Headers({
+      'ETag': info.etag,
       'Cache-Control': download ? 'private, no-store' : 'private, no-cache',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox; frame-ancestors 'none'",
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
+      'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+      'X-Console-Realtime': 'ws',
     });
+
     if (!download && matchesIfNoneMatch(request.headers.get('If-None-Match'), meta.etag)) {
-      return new Response(null, { status: 304, headers });
+      return new Response(null, { status: 304, headers: buildFileHeaders(meta) });
     }
-    const object = await env.FILES.get(meta.r2Key);
+
+    let object = await env.FILES.get(meta.r2Key);
+    if (!object) {
+      // 若恰好命中并发原地替换刚清理旧版本的瞬间窗口，重查最新元数据重试一次
+      const retry = await callDoJson<typeof meta>(
+        stub, `/internal/files/${fileId}/authorize-read`, { method: 'POST', token: grantToken, body: { download } },
+      );
+      if (retry.data.r2Key !== meta.r2Key) {
+        meta = retry.data;
+        if (!download && matchesIfNoneMatch(request.headers.get('If-None-Match'), meta.etag)) {
+          return new Response(null, { status: 304, headers: buildFileHeaders(meta) });
+        }
+        object = await env.FILES.get(meta.r2Key);
+      }
+    }
     if (!object) {
       throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
     }
+
+    const headers = buildFileHeaders(meta);
     headers.set('Content-Type', meta.mimeType);
     if (download) {
       headers.set('Content-Disposition', buildContentDisposition(meta.name));
@@ -585,17 +748,40 @@ async function handleApiRequest(request: Request, env: Env, url: URL, origin: st
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const origin = allowedOrigin(request, env);
+    const fallbackOrigin = url.origin;
 
     if (url.pathname.startsWith('/api/') || url.pathname === '/api') {
       try {
-        return await handleApiRequest(request, env, url, origin);
+        const originUrl = resolveAllowedOrigin(request, env);
+        return await handleApiRequest(request, env, url, originUrl);
       } catch (error) {
+        let origin = fallbackOrigin;
+        try { origin = resolveAllowedOrigin(request, env).origin; } catch {}
         return apiError(error, origin);
       }
     }
 
-    const assetResponse = await env.ASSETS.fetch(request);
+    let origin = fallbackOrigin;
+    try {
+      origin = resolveAllowedOrigin(request, env).origin;
+    } catch (error) {
+      return apiError(error, fallbackOrigin);
+    }
+
+    const method = request.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      const headers = new Headers({ Allow: 'GET, HEAD' });
+      applySecurityHeaders(headers, origin, false);
+      return new Response(null, { status: 405, headers });
+    }
+
+    let assetRequest = request;
+    if (url.pathname === '/' || url.pathname === '/index') {
+      const indexUrl = new URL(url.toString());
+      indexUrl.pathname = '/index.html';
+      assetRequest = new Request(indexUrl.toString(), request);
+    }
+    const assetResponse = await env.ASSETS.fetch(assetRequest);
     const headers = new Headers(assetResponse.headers);
     applySecurityHeaders(headers, origin, false);
     return new Response(assetResponse.body, {

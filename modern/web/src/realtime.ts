@@ -1,4 +1,4 @@
-import { ApiError, meetingPath, request, type Snapshot } from './api'
+import { ApiError, getCachedCapabilities, loadCapabilities, meetingPath, request, type ServerCapabilities, type Snapshot } from './api'
 
 export interface RealtimeHandle {
   close(): void
@@ -10,6 +10,7 @@ export interface RealtimeOptions {
   onSnapshot: (snapshot: Snapshot) => void
   onRevoked: () => void
   onConnectedChange: (online: boolean) => void
+  onCapabilitiesUpdated?: (caps: ServerCapabilities) => void
 }
 
 const WS_HEARTBEAT_INTERVAL_MS = 45_000
@@ -17,9 +18,50 @@ const WS_HEARTBEAT_TIMEOUT_MS = 10_000
 const WS_RECONNECT_BASE_MS = 1_000
 const WS_RECONNECT_MAX_MS = 8_000
 
-function openSseStream(options: RealtimeOptions): RealtimeHandle {
+function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+/**
+ * 按服务端宣告的传输模式建立实时订阅连接（Cloudflare 端走休眠 WebSocket，Node/PG 端走 SSE）。
+ * 若首连短暂降级为 SSE 并在探活响应头观测到服务端支持 WebSocket，自动无感热切换为 WebSocket。
+ */
+export function openRealtimeStream(options: RealtimeOptions): RealtimeHandle {
+  let closed = false
+  let activeHandle: RealtimeHandle | null = null
+
+  const startTransport = (mode: 'ws' | 'sse') => {
+    if (closed) return
+    activeHandle?.close()
+    activeHandle = mode === 'ws'
+      ? createWebSocketTransport(options, () => closed, () => { closed = true })
+      : createSseTransport(options, () => closed, () => { closed = true }, (nextMode) => {
+        if (closed) return
+        void loadCapabilities().then((caps) => options.onCapabilitiesUpdated?.(caps))
+        startTransport(nextMode)
+      })
+  }
+
+  startTransport(options.mode)
+  return {
+    close() {
+      if (closed) return
+      closed = true
+      activeHandle?.close()
+      activeHandle = null
+    },
+  }
+}
+
+function createSseTransport(
+  options: RealtimeOptions,
+  isOuterClosed: () => boolean,
+  markOuterClosed: () => void,
+  onUpgradeMode: (mode: 'ws') => void,
+): RealtimeHandle {
   let closed = false
   let connected = false
+  let probing = false
   let reachabilityTimer: number | undefined
   let source: EventSource | null = null
 
@@ -30,37 +72,56 @@ function openSseStream(options: RealtimeOptions): RealtimeHandle {
     }
   }
 
+  const scheduleProbe = (activeSource: EventSource, delayMs: number) => {
+    if (closed || isOuterClosed() || activeSource !== source || connected || probing || isBrowserOffline()) return
+    clearProbe()
+    reachabilityTimer = window.setTimeout(() => {
+      reachabilityTimer = undefined
+      void probeAccess(activeSource)
+    }, delayMs)
+  }
+
   const probeAccess = async (activeSource: EventSource) => {
-    if (closed || activeSource !== source || connected) return
+    if (closed || isOuterClosed() || activeSource !== source || connected || probing || isBrowserOffline()) return
+    probing = true
     try {
       const fresh = await request<Snapshot>(meetingPath(options.meetingId))
-      if (closed || activeSource !== source || connected) return
+      if (closed || isOuterClosed() || activeSource !== source || connected) return
       options.onSnapshot(fresh)
+      // 若在普通 API 响应头中探测到服务端实际为 WebSocket 模式，立即升级热切换
+      if (getCachedCapabilities().realtime === 'ws') {
+        close()
+        onUpgradeMode('ws')
+        return
+      }
       if (activeSource.readyState === EventSource.CLOSED) {
+        probing = false
         start()
         return
       }
     } catch (error) {
-      if (closed || activeSource !== source || connected) return
+      if (closed || isOuterClosed() || activeSource !== source || connected) return
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         close()
+        markOuterClosed()
         options.onRevoked()
         return
       }
+    } finally {
+      probing = false
     }
-    if (!closed && activeSource === source && !connected) {
-      reachabilityTimer = window.setTimeout(() => void probeAccess(activeSource), 3000)
-    }
+    scheduleProbe(activeSource, 3000)
   }
 
   const start = () => {
+    if (closed || isOuterClosed() || isBrowserOffline()) return
     clearProbe()
     source?.close()
     connected = false
     const current = new EventSource(`${meetingPath(options.meetingId)}/events`)
     source = current
     current.addEventListener('snapshot', (event) => {
-      if (closed || current !== source) return
+      if (closed || isOuterClosed() || current !== source) return
       let incoming: Snapshot
       try {
         incoming = JSON.parse((event as MessageEvent<string>).data) as Snapshot
@@ -73,16 +134,16 @@ function openSseStream(options: RealtimeOptions): RealtimeHandle {
       options.onConnectedChange(true)
     })
     current.addEventListener('revoked', () => {
-      if (closed || current !== source) return
+      if (closed || isOuterClosed() || current !== source) return
       close()
+      markOuterClosed()
       options.onRevoked()
     })
     current.addEventListener('error', () => {
-      if (closed || current !== source) return
+      if (closed || isOuterClosed() || current !== source) return
       connected = false
       options.onConnectedChange(false)
-      clearProbe()
-      reachabilityTimer = window.setTimeout(() => void probeAccess(current), 1200)
+      scheduleProbe(current, 1200)
     })
   }
 
@@ -99,7 +160,11 @@ function openSseStream(options: RealtimeOptions): RealtimeHandle {
   return { close }
 }
 
-function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
+function createWebSocketTransport(
+  options: RealtimeOptions,
+  isOuterClosed: () => boolean,
+  markOuterClosed: () => void,
+): RealtimeHandle {
   let closed = false
   let socket: WebSocket | null = null
   let reconnectTimer: number | undefined
@@ -130,7 +195,8 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
   }
 
   const scheduleReconnect = () => {
-    if (closed) return
+    if (closed || isOuterClosed() || isBrowserOffline()) return
+    if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
     const delay = retryDelay
     retryDelay = Math.min(WS_RECONNECT_MAX_MS, retryDelay * 2)
     reconnectTimer = window.setTimeout(() => {
@@ -139,16 +205,29 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
     }, delay)
   }
 
+  const handleDrop = (dropped: WebSocket | null) => {
+    if (closed || isOuterClosed()) return
+    if (dropped && dropped !== socket) return
+    clearTimers()
+    socket = null
+    if (dropped) {
+      try { dropped.close() } catch {}
+    }
+    options.onConnectedChange(false)
+    scheduleReconnect()
+  }
+
   const probeAndReconnect = async () => {
-    if (closed) return
+    if (closed || isOuterClosed() || isBrowserOffline()) return
     try {
       const fresh = await request<Snapshot>(meetingPath(options.meetingId))
-      if (closed) return
+      if (closed || isOuterClosed()) return
       options.onSnapshot(fresh)
     } catch (error) {
-      if (closed) return
+      if (closed || isOuterClosed()) return
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         close()
+        markOuterClosed()
         options.onRevoked()
         return
       }
@@ -159,34 +238,40 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
   }
 
   const start = () => {
-    if (closed) return
+    if (closed || isOuterClosed() || isBrowserOffline()) return
     clearTimers()
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${protocol}//${location.host}${meetingPath(options.meetingId)}/ws`
-    const current = new WebSocket(url)
+    let current: WebSocket
+    try {
+      current = new WebSocket(url)
+    } catch {
+      options.onConnectedChange(false)
+      scheduleReconnect()
+      return
+    }
     socket = current
 
     current.addEventListener('open', () => {
-      if (closed || current !== socket) return
-      retryDelay = WS_RECONNECT_BASE_MS
+      if (closed || isOuterClosed() || current !== socket) return
       heartbeatTimer = window.setInterval(() => {
-        if (closed || current !== socket || current.readyState !== WebSocket.OPEN) return
+        if (closed || isOuterClosed() || current !== socket || current.readyState !== WebSocket.OPEN) return
         clearPongTimer()
         try {
           // 发送纯文本 ping，由 Cloudflare Durable Objects 自动响应而不唤醒休眠实例
           current.send('ping')
         } catch {
-          current.close()
+          handleDrop(current)
           return
         }
         pongTimer = window.setTimeout(() => {
-          if (!closed && current === socket) current.close()
+          handleDrop(current)
         }, WS_HEARTBEAT_TIMEOUT_MS)
       }, WS_HEARTBEAT_INTERVAL_MS)
     })
 
     current.addEventListener('message', (event) => {
-      if (closed || current !== socket) return
+      if (closed || isOuterClosed() || current !== socket) return
       clearPongTimer()
       if (typeof event.data !== 'string') return
       if (event.data === 'pong') return
@@ -198,6 +283,7 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
       }
       if (payload.type === 'revoked') {
         close()
+        markOuterClosed()
         options.onRevoked()
         return
       }
@@ -209,11 +295,12 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
     })
 
     current.addEventListener('close', (event) => {
-      if (closed || current !== socket) return
+      if (closed || isOuterClosed() || current !== socket) return
       clearTimers()
       socket = null
       if (event.code === 4001 || event.code === 4003) {
         close()
+        markOuterClosed()
         options.onRevoked()
         return
       }
@@ -222,7 +309,7 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
     })
 
     current.addEventListener('error', () => {
-      if (closed || current !== socket) return
+      if (closed || isOuterClosed() || current !== socket) return
       options.onConnectedChange(false)
     })
   }
@@ -242,11 +329,4 @@ function openWebSocketStream(options: RealtimeOptions): RealtimeHandle {
 
   start()
   return { close }
-}
-
-/**
- * 按服务端宣告的传输模式建立实时订阅连接（Cloudflare 端走休眠 WebSocket，Node/PG 端走 SSE）。
- */
-export function openRealtimeStream(options: RealtimeOptions): RealtimeHandle {
-  return options.mode === 'ws' ? openWebSocketStream(options) : openSseStream(options)
 }

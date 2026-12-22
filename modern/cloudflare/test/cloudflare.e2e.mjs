@@ -193,6 +193,7 @@ function connectRawWs({ port, path, cookie, origin }) {
         buffer = Buffer.concat([buffer, chunk]);
         parseFrames();
       });
+      socket.on('error', () => markClosed(1006));
       socket.on('close', () => markClosed(1006));
       parseFrames();
 
@@ -327,6 +328,23 @@ async function runApiAndWsSuite(server) {
   assert.equal(health.status, 'ok');
   assert.equal(health.realtime, 'ws');
   assert.equal(health.legacyImport, 'client');
+
+  // 静态入口与 _headers 安全头校验（html_handling: none 下 /、/index、/index.html 均须经 Worker 返回 200 + CSP）
+  let homeHtml = '';
+  for (const entryPath of ['/', '/index', '/index.html']) {
+    const htmlRes = await fetch(`${baseUrl}${entryPath}`, { redirect: 'manual' });
+    assert.equal(htmlRes.status, 200, `${entryPath} must return 200 without redirect`);
+    assert.ok(htmlRes.headers.get('content-security-policy')?.includes("default-src 'none'"), `${entryPath} missing CSP`);
+    assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+    if (entryPath === '/') homeHtml = await htmlRes.text();
+  }
+  const assetMatch = homeHtml.match(/(?:src|href)="(\/assets\/[^"]+)"/);
+  assert.ok(assetMatch, 'Built cloud index.html should reference a /assets/ bundle');
+  const assetRes = await fetch(`${baseUrl}${assetMatch[1]}`);
+  assert.equal(assetRes.status, 200);
+  assert.equal(assetRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(assetRes.headers.get('x-frame-options'), 'DENY');
   assert.deepEqual(health.retention, { inactiveDays: 30, archivedDays: 14 });
 
   // 1. 创建会议
@@ -342,7 +360,7 @@ async function runApiAndWsSuite(server) {
   const { meetingId, recoveryKey } = created;
   assert.ok(meetingId && recoveryKey.length === 43);
 
-  // 2. 防 CSWSH：缺失 Origin 或跨站 Origin 握手 WebSocket 必须返回 403
+  // 2. 防 CSWSH 与路径编码/查询参数边界：缺失 Origin、跨站 Origin、畸形编码、重复查询参数、非法 Content-Type
   const wsPath = `/api/meetings/${meetingId}/ws`;
   const noOriginWs = await connectRawWs({ port, path: wsPath, cookie: ownerCookie, origin: undefined });
   assert.equal(noOriginWs.upgraded, false);
@@ -352,7 +370,29 @@ async function runApiAndWsSuite(server) {
   assert.equal(evilOriginWs.upgraded, false);
   assert.equal(evilOriginWs.status, 403);
 
-  // 3. 合法主席 WebSocket + 边缘自动 ping -> pong 响应
+  // 跨站访问未带 Cookie 的 /ws 仍先返回 403，不泄露 Cookie 存在性 Oracle
+  const noCookieEvilWs = await connectRawWs({ port, path: wsPath, cookie: undefined, origin: 'https://evil.example' });
+  assert.equal(noCookieEvilWs.upgraded, false);
+  assert.equal(noCookieEvilWs.status, 403);
+
+  // 畸形 URL 编码应返回 400 而非 500
+  assert.equal((await fetch(`${baseUrl}/api/meetings/%ZZ`, { headers: { Cookie: ownerCookie } })).status, 400);
+  // 重复查询参数返回 400
+  assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}/files?name=a.md&name=b.md`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/markdown', Origin: baseUrl, Cookie: ownerCookie },
+    body: '# dup',
+  })).status, 400);
+  // 非 JSON Content-Type 提交 JSON 接口返回 415
+  assert.equal((await fetch(`${baseUrl}/api/meetings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain', Origin: baseUrl },
+    body: JSON.stringify({ title: 'plain-text-csrf' }),
+  })).status, 415);
+  // 静态路径拒绝非 GET/HEAD
+  assert.equal((await fetch(`${baseUrl}/`, { method: 'POST', headers: { Origin: baseUrl } })).status, 405);
+
+  // 3. 合法主席 WebSocket + 边缘自动 ping -> pong + 拒绝多余消息 + 单设备连接上限 429
   const ownerWs = await connectRawWs({ port, path: wsPath, cookie: ownerCookie, origin: baseUrl });
   assert.equal(ownerWs.upgraded, true);
   const initialOwnerMsg = JSON.parse(await ownerWs.nextMessage());
@@ -361,12 +401,30 @@ async function runApiAndWsSuite(server) {
   ownerWs.sendText('ping');
   assert.equal(await ownerWs.nextMessage(), 'pong');
 
-  const sendCmd = async (cookie, expectedRevision, command, expectedBallotVersion) => {
+  const spamWs = await connectRawWs({ port, path: wsPath, cookie: ownerCookie, origin: baseUrl });
+  assert.equal(spamWs.upgraded, true);
+  await spamWs.nextMessage();
+  spamWs.sendText('unexpected-frame');
+  assert.equal((await spamWs.waitClose()).code, 1008);
+
+  const extraSockets = [];
+  for (let i = 0; i < 7; i += 1) {
+    const extra = await connectRawWs({ port, path: wsPath, cookie: ownerCookie, origin: baseUrl });
+    assert.equal(extra.upgraded, true);
+    extraSockets.push(extra);
+  }
+  const overLimitWs = await connectRawWs({ port, path: wsPath, cookie: ownerCookie, origin: baseUrl });
+  assert.equal(overLimitWs.upgraded, false);
+  assert.equal(overLimitWs.status, 429);
+  for (const extra of extraSockets) extra.close();
+  await new Promise((done) => setTimeout(done, 150));
+
+  const sendCmd = async (cookie, expectedRevision, command, expectedBallotVersion, commandId = randomUUID()) => {
     const res = await fetch(`${baseUrl}/api/meetings/${meetingId}/commands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: baseUrl, Cookie: cookie },
       body: JSON.stringify({
-        commandId: randomUUID(),
+        commandId,
         expectedRevision,
         ...(expectedBallotVersion !== undefined ? { expectedBallotVersion } : {}),
         command,
@@ -376,17 +434,30 @@ async function runApiAndWsSuite(server) {
     return { status: res.status, payload };
   };
 
-  // 4. 点名、建投影与席位邀请（验证自包含 <meetingId>.<secret> 令牌路由）
+  // 4. 点名（含 110+ 字符超长中文引号席位名回归验证 P1-6）、命令幂等重放与 COMMAND_ID_REUSED 409
   let rev = created.snapshot.revision;
-  let r = await sendCmd(ownerCookie, rev, { type: 'seats.replace', names: ['中国', '法国'], rosterRevision: 0 });
+  const longSeatName = `超长代表团"${'联'.repeat(100)}"席位`;
+  const seatCmdId = randomUUID();
+  let r = await sendCmd(ownerCookie, rev, { type: 'seats.replace', names: ['中国', '法国', longSeatName], rosterRevision: 0 }, undefined, seatCmdId);
   assert.equal(r.status, 200);
+  // 幂等重放同 commandId 返回 200
+  const replay = await sendCmd(ownerCookie, rev, { type: 'seats.replace', names: ['中国', '法国', longSeatName], rosterRevision: 0 }, undefined, seatCmdId);
+  assert.equal(replay.status, 200);
+  // 不同载荷复用同 commandId 返回 409 COMMAND_ID_REUSED
+  const reused = await sendCmd(ownerCookie, rev, { type: 'timer.start' }, undefined, seatCmdId);
+  assert.equal(reused.status, 409);
+  assert.equal(reused.payload.error.code, 'COMMAND_ID_REUSED');
+
   rev = r.payload.snapshot.revision;
   const chinaId = r.payload.snapshot.seats.find((s) => s.name === '中国').id;
   const franceId = r.payload.snapshot.seats.find((s) => s.name === '法国').id;
+  const longSeatId = r.payload.snapshot.seats.find((s) => s.name === longSeatName).id;
 
   r = await sendCmd(ownerCookie, rev, { type: 'seats.set', seatId: chinaId, status: 'present' });
   rev = r.payload.snapshot.revision;
   r = await sendCmd(ownerCookie, rev, { type: 'seats.set', seatId: franceId, status: 'present' });
+  rev = r.payload.snapshot.revision;
+  r = await sendCmd(ownerCookie, rev, { type: 'seats.set', seatId: longSeatId, status: 'present' });
   rev = r.payload.snapshot.revision;
 
   const projInviteRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/invites`, {
@@ -406,13 +477,30 @@ async function runApiAndWsSuite(server) {
   assert.equal(voterInviteRes.status, 201);
   const voterInvite = await voterInviteRes.json();
 
+  const longVoterInviteRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/invites`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl, Cookie: ownerCookie },
+    body: JSON.stringify({ role: 'voter', seatId: longSeatId }),
+  });
+  const longVoterInvite = await longVoterInviteRes.json();
+
+  // 测试大写 UUID 前缀规范化与 5 分钟 attempt 重试窗
+  const upperProjToken = `${meetingId.toUpperCase()}.${projInvite.token.slice(meetingId.length + 1)}`;
+  const projAttempt = 'A'.repeat(43);
   const projRedeem = await fetch(`${baseUrl}/api/invites/redeem`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: baseUrl },
-    body: JSON.stringify({ token: projInvite.token }),
+    body: JSON.stringify({ token: upperProjToken, attempt: projAttempt }),
   });
   assert.equal(projRedeem.status, 200);
   const projCookie = extractGrantCookie(projRedeem);
+  const projRetry = await fetch(`${baseUrl}/api/invites/redeem`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ token: projInvite.token, attempt: projAttempt }),
+  });
+  assert.equal(projRetry.status, 200);
+  assert.equal(extractGrantCookie(projRetry), projCookie);
 
   const voterRedeem = await fetch(`${baseUrl}/api/invites/redeem`, {
     method: 'POST',
@@ -422,12 +510,28 @@ async function runApiAndWsSuite(server) {
   assert.equal(voterRedeem.status, 200);
   const voterCookie = extractGrantCookie(voterRedeem);
 
+  const longVoterRedeem = await fetch(`${baseUrl}/api/invites/redeem`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ token: longVoterInvite.token }),
+  });
+  assert.equal(longVoterRedeem.status, 200);
+  const longVoterCookie = extractGrantCookie(longVoterRedeem);
+
   const projWs = await connectRawWs({ port, path: wsPath, cookie: projCookie, origin: baseUrl });
   const voterWs = await connectRawWs({ port, path: wsPath, cookie: voterCookie, origin: baseUrl });
+  const longVoterWs = await connectRawWs({ port, path: wsPath, cookie: longVoterCookie, origin: baseUrl });
   assert.equal(JSON.parse(await projWs.nextMessage()).snapshot.role, 'projector');
   assert.equal(JSON.parse(await voterWs.nextMessage()).snapshot.role, 'voter');
+  assert.equal(JSON.parse(await longVoterWs.nextMessage()).snapshot.seat, longSeatName);
 
-  // 5. 电子记名表决 + WebSocket 实时广播 + 封票拒写
+  // 席位改名同步到在线 voter 终端
+  r = await sendCmd(ownerCookie, rev, { type: 'seats.rename', seatId: chinaId, name: '中华人民共和国' });
+  assert.equal(r.status, 200);
+  rev = r.payload.snapshot.revision;
+  assert.equal(JSON.parse(await voterWs.nextMessage()).snapshot.seat, '中华人民共和国');
+
+  // 5. 电子记名表决 + WebSocket 实时广播（含超长席位 43 字节摘要 attachment）+ 封票拒写
   r = await sendCmd(ownerCookie, rev, {
     type: 'votes.create', title: '决议草案表决', roundLimit: 3, target: 0, method: 'electronic', majority: 'simple',
   });
@@ -437,6 +541,7 @@ async function runApiAndWsSuite(server) {
   rev = r.payload.snapshot.revision;
   const voterBallotPush = JSON.parse(await voterWs.nextMessage());
   assert.equal(voterBallotPush.snapshot.activeBallot.voteId, voteId);
+  assert.equal(JSON.parse(await longVoterWs.nextMessage()).snapshot.activeBallot.voteId, voteId);
 
   r = await sendCmd(ownerCookie, rev, { type: 'projection.publish-vote', voteId, round: 1 });
   rev = r.payload.snapshot.revision;
@@ -454,7 +559,23 @@ async function runApiAndWsSuite(server) {
   const castAfterClose = await sendCmd(voterCookie, rev, { type: 'votes.cast', voteId, round: 1, ballot: 'no' }, 1);
   assert.equal(castAfterClose.status, 409);
 
-  // 6. R2 附件上传、权限隔离、ETag 304、原地版本替换与下载
+  // seats.replace 移除超长席位时立即踢掉其在线 voter WebSocket
+  r = await sendCmd(ownerCookie, rev, {
+    type: 'seats.replace',
+    names: ['中华人民共和国', '法国'],
+    rosterRevision: r.payload.snapshot.rosterRevision,
+  });
+  assert.equal(r.status, 200);
+  rev = r.payload.snapshot.revision;
+  let longVoterRevoked = false;
+  for (let i = 0; i < 6; i += 1) {
+    const msg = JSON.parse(await longVoterWs.nextMessage());
+    if (msg.type === 'revoked') { longVoterRevoked = true; break; }
+  }
+  assert.equal(longVoterRevoked, true);
+  assert.equal((await longVoterWs.waitClose()).code, 4001);
+
+  // 6. R2 附件上传、权限隔离、ETag 304、并发原地替换（回归验证 P0-1）与删除
   const mdV1 = '# 原始草案\n\n第一版正文';
   const uploadRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/files?name=${encodeURIComponent('草案.md')}`, {
     method: 'POST',
@@ -466,11 +587,9 @@ async function runApiAndWsSuite(server) {
   const fileId = uploaded.file.id;
   rev = uploaded.snapshot.revision;
 
-  // 未发布前投影无权读取；代表终端无权读取
   assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}/content`, { headers: { Cookie: projCookie } })).status, 403);
   assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}/content`, { headers: { Cookie: voterCookie } })).status, 403);
 
-  // 发布资料后投影可读 + 命中 ETag 304 + 禁止 download=1
   r = await sendCmd(ownerCookie, rev, { type: 'projection.publish-file', fileId, page: 1 });
   rev = r.payload.snapshot.revision;
   const projFileRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}/content`, { headers: { Cookie: projCookie } });
@@ -482,20 +601,43 @@ async function runApiAndWsSuite(server) {
   })).status, 304);
   assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}/content?download=1`, { headers: { Cookie: projCookie } })).status, 403);
 
-  // 原地替换（v2）同步推进版本且投影可读新内容
-  const mdV2 = '# 修订草案\n\n第二版正文';
-  const replaceRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'text/markdown', Origin: baseUrl, Cookie: ownerCookie },
-    body: mdV2,
-  });
-  assert.equal(replaceRes.status, 200);
-  const replaced = await replaceRes.json();
-  assert.equal(replaced.file.version, 2);
-  rev = replaced.snapshot.revision;
+  // 并发原地替换同一文件（4 路不同大载荷同时发起）：必存在成功者与冲突者（或有序递增），且最终胜出者 R2 内容 100% 完好一致
+  const pad = 'x'.repeat(256 * 1024);
+  const candidates = [
+    `# 修订草案 A\n\n${pad}\nBRANCH-A`,
+    `# 修订草案 B\n\n${pad}\nBRANCH-B`,
+    `# 修订草案 C\n\n${pad}\nBRANCH-C`,
+    `# 修订草案 D\n\n${pad}\nBRANCH-D`,
+  ];
+  const replaceResults = await Promise.all(candidates.map(async (body) => {
+    const res = await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'text/markdown', Origin: baseUrl, Cookie: ownerCookie },
+      body,
+    });
+    return { status: res.status, payload: await res.json(), body };
+  }));
+  const succeeded = replaceResults.filter((item) => item.status === 200);
+  const conflicted = replaceResults.filter((item) => item.status === 409);
+  assert.ok(succeeded.length >= 1, 'At least one concurrent replace must succeed');
+  assert.equal(succeeded.length + conflicted.length, candidates.length, 'Concurrent replaces must only yield 200 or 409');
+  succeeded.sort((a, b) => b.payload.file.version - a.payload.file.version);
+  const winner = succeeded[0];
+  assert.ok(winner.payload.file.version >= 2);
+  rev = winner.payload.snapshot.revision;
+
   const projFileV2 = await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}/content`, { headers: { Cookie: projCookie } });
-  assert.equal(await projFileV2.text(), mdV2);
+  assert.equal(projFileV2.status, 200);
+  assert.equal(await projFileV2.text(), winner.body);
   assert.notEqual(projFileV2.headers.get('etag'), etag1);
+
+  // 清空投影并删除文件，确认随后读取返回 404
+  r = await sendCmd(ownerCookie, rev, { type: 'projection.clear' });
+  rev = r.payload.snapshot.revision;
+  r = await sendCmd(ownerCookie, rev, { type: 'files.delete', fileId });
+  assert.equal(r.status, 200);
+  rev = r.payload.snapshot.revision;
+  assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}/files/${fileId}/content`, { headers: { Cookie: ownerCookie } })).status, 404);
 
   // 导出 HTML / CSV / Backup JSON
   assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}/record/meeting.html`, { headers: { Cookie: ownerCookie } })).status, 200);
@@ -513,21 +655,31 @@ async function runApiAndWsSuite(server) {
   });
   assert.equal(revokeRes.status, 204);
   let sawRevoked = false;
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     const msg = JSON.parse(await projWs.nextMessage());
     if (msg.type === 'revoked') { sawRevoked = true; break; }
   }
   assert.equal(sawRevoked, true);
   assert.equal((await projWs.waitClose()).code, 4001);
 
-  // 8. 恢复密钥轮换 -> 旧 owner 失权，新 owner 可删除整场会议（含 R2 清理）
+  // 8. 恢复密钥轮换与 5 分钟 attempt 重试窗 -> 旧 owner 失权，新 owner 永久删除整场会议
+  const recoverAttempt = 'B'.repeat(43);
   const recoverRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/recover`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: baseUrl },
-    body: JSON.stringify({ recoveryKey }),
+    body: JSON.stringify({ recoveryKey, attempt: recoverAttempt }),
   });
   assert.equal(recoverRes.status, 200);
   const newOwnerCookie = extractGrantCookie(recoverRes);
+  const recoveredBody = await recoverRes.json();
+
+  const recoverRetry = await fetch(`${baseUrl}/api/meetings/${meetingId}/recover`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ recoveryKey, attempt: recoverAttempt }),
+  });
+  assert.equal(recoverRetry.status, 200);
+  assert.equal((await recoverRetry.json()).recoveryKey, recoveredBody.recoveryKey);
   assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: ownerCookie } })).status, 401);
 
   const deleteRes = await fetch(`${baseUrl}/api/meetings/${meetingId}`, {
@@ -539,12 +691,13 @@ async function runApiAndWsSuite(server) {
 
   ownerWs.close();
   voterWs.close();
-  console.log('PASS [1/3] Cloudflare API, CSWSH, WebSocket Hibernation ping/pong, electronic vote, R2 versioned files, revoke & delete.');
+  console.log('PASS [1/3] Cloudflare API, CSWSH, WS limits/hibernation, concurrent R2 replace, retries, revoke & delete.');
 }
 
 async function runBrowserSuite(server) {
   const { chromium } = await import(pathToFileURL(join(modernRoot, 'node_modules/playwright/index.mjs')));
-  const browser = await chromium.launch(process.platform === 'win32' ? { channel: 'msedge' } : {});
+  const preferred = process.env.CONSOLE_LITE_BROWSER?.trim();
+  const browser = await chromium.launch(preferred ? { channel: preferred } : (process.platform === 'win32' ? { channel: 'msedge' } : {}));
   const tempDir = await mkdtemp(join(tmpdir(), 'console-lite-cf-tar-'));
   const tarPath = join(tempDir, 'legacy-sample.tar');
   await writeFile(tarPath, buildSampleLegacyTar());
@@ -609,8 +762,16 @@ async function runBrowserSuite(server) {
 }
 
 async function runAlarmRetentionSuite() {
-  const shortServer = await startWrangler({ vars: { TEST_RETENTION_MS: '1500' } });
+  // 1. 验证未封存较长周期（15s）下，封存后立即按较短封存周期（1.5s）到期并彻底清理 DO 与 R2
+  const shortServer = await startWrangler({
+    vars: {
+      ALLOW_TEST_RETENTION: 'local-only',
+      TEST_INACTIVE_RETENTION_MS: '15000',
+      TEST_ARCHIVED_RETENTION_MS: '1500',
+    },
+  });
   try {
+    assert.equal(shortServer.health.retention.testOverride, true);
     const createRes = await fetch(`${shortServer.baseUrl}/api/meetings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: shortServer.baseUrl },
@@ -618,7 +779,7 @@ async function runAlarmRetentionSuite() {
     });
     assert.equal(createRes.status, 201);
     const cookie = extractGrantCookie(createRes);
-    const { meetingId } = await createRes.json();
+    const { meetingId, snapshot } = await createRes.json();
 
     const uploadRes = await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files?name=${encodeURIComponent('temp.md')}`, {
       method: 'POST',
@@ -626,12 +787,23 @@ async function runAlarmRetentionSuite() {
       body: '# 临时文档',
     });
     assert.equal(uploadRes.status, 201);
-    const { file } = await uploadRes.json();
-
+    const { file, snapshot: afterUpload } = await uploadRes.json();
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 200);
 
-    // 等待 DO Alarm 触发清理（1.5s 保留期 + 轮询缓冲）
-    const deadline = Date.now() + 12_000;
+    // 封存会议 -> Alarm 应由 15s 缩短至 1.5s
+    const archiveRes = await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/commands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: shortServer.baseUrl, Cookie: cookie },
+      body: JSON.stringify({
+        commandId: randomUUID(),
+        expectedRevision: afterUpload.revision,
+        command: { type: 'meeting.archive' },
+      }),
+    });
+    assert.equal(archiveRes.status, 200);
+    assert.ok(snapshot);
+
+    const deadline = Date.now() + 10_000;
     let cleared = false;
     while (Date.now() < deadline) {
       const check = await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: cookie } });
@@ -639,11 +811,11 @@ async function runAlarmRetentionSuite() {
         cleared = true;
         break;
       }
-      await new Promise((done) => setTimeout(done, 400));
+      await new Promise((done) => setTimeout(done, 350));
     }
-    assert.equal(cleared, true, 'DO Alarm should automatically purge expired meeting storage');
+    assert.equal(cleared, true, 'DO Alarm should automatically purge archived meeting on shortened retention schedule');
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 401);
-    console.log('PASS [3/3] Durable Object Alarm automatically purged expired meeting and R2 objects.');
+    console.log('PASS [3/3] Durable Object Alarm honored archive retention shortening and purged meeting + R2 objects.');
   } finally {
     await shortServer.stop();
   }

@@ -1,5 +1,5 @@
 import { estimatePdfPageCount, readLegacyTarBytesInBrowser } from '../../common/legacy-import/browser.js'
-import { ApiError, meetingPath, request, type OwnerAccess, type Snapshot } from './api'
+import { ApiError, combineRequestSignal, meetingPath, request, type OwnerAccess, type Snapshot } from './api'
 
 const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 const MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -7,6 +7,9 @@ const MAX_MARKDOWN_BYTES = 2 * 1024 * 1024
 const MAX_MEETING_FILE_COUNT = 40
 const MAX_MEETING_FILE_BYTES = 100 * 1024 * 1024
 const MAX_PDF_PAGES = 2000
+const MAX_STRUCTURED_WARNINGS = 200
+const MAX_WARNING_LENGTH = 300
+const IMPORT_STEP_TIMEOUT_MS = 60_000
 
 type ParsedConference = Awaited<ReturnType<typeof readLegacyTarBytesInBrowser>>['conferences'][number]
 
@@ -25,14 +28,34 @@ export interface LegacyConferenceSummary {
   warnings: string[]
 }
 
+function sanitizeWarningsForStructuredApi(warnings: string[]): string[] {
+  const cleaned = warnings
+    .map((item) => item.trim().slice(0, MAX_WARNING_LENGTH))
+    .filter(Boolean)
+  if (cleaned.length <= MAX_STRUCTURED_WARNINGS) return cleaned
+  const omitted = cleaned.length - (MAX_STRUCTURED_WARNINGS - 1)
+  return [...cleaned.slice(0, MAX_STRUCTURED_WARNINGS - 1), `另有 ${omitted} 条旧版迁移提示已省略。`]
+}
+
+function toUploadBody(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes as Uint8Array<ArrayBuffer>
+  }
+  return new Uint8Array(bytes)
+}
+
 /**
  * 在浏览器本地解析旧版 .tar / .tar.gz 归档（零服务端大内存开销），返回委员会预览摘要及原始解析结果。
  */
-export async function inspectLegacyArchiveInBrowser(file: File): Promise<{
+export async function inspectLegacyArchiveInBrowser(
+  file: File,
+  signal?: AbortSignal,
+): Promise<{
   archive: BrowserLegacyArchive
   conferences: LegacyConferenceSummary[]
 }> {
   const raw = new Uint8Array(await file.arrayBuffer())
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   let parsed: BrowserLegacyArchive
   try {
     parsed = await readLegacyTarBytesInBrowser(raw, {
@@ -41,9 +64,14 @@ export async function inspectLegacyArchiveInBrowser(file: File): Promise<{
       maxConferences: 100,
       maxFilesPerConference: MAX_MEETING_FILE_COUNT * 2,
       maxDbDecompressedBytes: 32 * 1024 * 1024,
+      signal,
     })
-  } catch {
-    throw new ApiError(400, 'LEGACY_ARCHIVE_INVALID')
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'LEGACY_ARCHIVE_INVALID'
+    throw new ApiError(code === 'ARCHIVE_TOO_LARGE' ? 413 : 400, code)
   }
   if (!parsed.conferences.length) {
     throw new ApiError(400, 'LEGACY_ARCHIVE_EMPTY')
@@ -69,8 +97,12 @@ export async function inspectLegacyArchiveInBrowser(file: File): Promise<{
 export async function importLegacyConferenceFromBrowser(
   archive: BrowserLegacyArchive,
   conferenceId: string,
-  signal?: AbortSignal,
+  options?: {
+    signal?: AbortSignal
+    onProgress?: (uploaded: number, total: number, fileName: string) => void
+  },
 ): Promise<OwnerAccess & { warnings: string[] }> {
+  const signal = options?.signal
   const conf = archive.conferences.find((item) => item.id === conferenceId)
   if (!conf) throw new ApiError(404, 'LEGACY_CONFERENCE_NOT_FOUND')
 
@@ -116,22 +148,27 @@ export async function importLegacyConferenceFromBrowser(
         })),
       }
     }),
-    warnings,
+    warnings: sanitizeWarningsForStructuredApi(warnings),
   }
 
   const created = await request<OwnerAccess & { warnings?: string[] }>(
     '/api/meetings/import-structured',
     'POST',
     structuredPayload,
+    { signal, timeoutMs: IMPORT_STEP_TIMEOUT_MS },
   )
 
   let latestSnapshot: Snapshot = created.snapshot
-  const mergedWarnings = [...(created.warnings ?? warnings)]
+  const mergedWarnings = [...(created.warnings ?? structuredPayload.warnings)]
   let uploadedCount = 0
   let uploadedBytes = 0
+  const totalCandidates = conf.files.length
 
-  for (const rawFile of conf.files) {
-    if (signal?.aborted) break
+  for (let i = 0; i < totalCandidates; i += 1) {
+    const rawFile = conf.files[i]!
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
     if (uploadedCount >= MAX_MEETING_FILE_COUNT) {
       mergedWarnings.push(`资料数量超过上限，已跳过「${rawFile.name}」。`)
       continue
@@ -165,19 +202,24 @@ export async function importLegacyConferenceFromBrowser(
       }
     }
 
+    options?.onProgress?.(i + 1, totalCandidates, rawFile.name)
+    const { signal: fileSignal, cleanup } = combineRequestSignal(signal, IMPORT_STEP_TIMEOUT_MS)
     try {
       const query = new URLSearchParams({ name: rawFile.name })
       if (rawFile.kind === 'pdf') query.set('pageCount', String(pageCount))
-      const bodyBytes = new Uint8Array(rawFile.bytes)
       const uploadResponse = await fetch(`${meetingPath(created.meetingId)}/files?${query}`, {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
-        signal,
+        signal: fileSignal,
         headers: { 'Content-Type': rawFile.mimeType },
-        body: bodyBytes,
+        body: toUploadBody(rawFile.bytes),
       })
       if (!uploadResponse.ok) {
+        if (uploadResponse.status === 401 || uploadResponse.status === 403) {
+          mergedWarnings.push('上传资料期间会话已失效，已中止剩余资料上传。')
+          break
+        }
         mergedWarnings.push(`资料「${rawFile.name}」上传失败，已跳过。`)
         continue
       }
@@ -185,9 +227,15 @@ export async function importLegacyConferenceFromBrowser(
       latestSnapshot = uploaded.snapshot
       uploadedCount += 1
       uploadedBytes += rawFile.bytes.byteLength
-    } catch {
-      if (signal?.aborted) break
-      mergedWarnings.push(`资料「${rawFile.name}」上传失败，已跳过。`)
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (error instanceof DOMException && error.name === 'TimeoutError') {
+        mergedWarnings.push(`资料「${rawFile.name}」上传超时，已跳过。`)
+      } else {
+        mergedWarnings.push(`资料「${rawFile.name}」上传失败，已跳过。`)
+      }
+    } finally {
+      cleanup()
     }
   }
 

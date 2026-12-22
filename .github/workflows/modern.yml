@@ -65,8 +65,8 @@ jobs:
             modern/cloudflare/package-lock.json
       - run: npm ci
       - run: npm ci --prefix cloudflare
-      - run: npm run build:cloud
       - run: npm run check:cloudflare
+      - run: npm run build:cloud
       - run: npm exec -- playwright install --with-deps --only-shell chromium
       - run: npm run test:cloudflare
 

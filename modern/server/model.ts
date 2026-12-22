@@ -36,7 +36,10 @@ export const createBatchInvitesBody = z.strictObject({
 }).refine((value) => value.scope !== 'selected' || (value.seatIds !== undefined && value.seatIds.length > 0));
 const secret = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 export const INVITE_TOKEN_RE = /^(?:[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}\.)?[A-Za-z0-9_-]{43}$/i;
-const inviteToken = z.string().regex(INVITE_TOKEN_RE);
+const inviteToken = z.string().regex(INVITE_TOKEN_RE).transform((value) => {
+  const dot = value.indexOf('.');
+  return dot > 0 ? `${value.slice(0, dot).toLowerCase()}${value.slice(dot)}` : value;
+});
 
 /**
  * 生成携带会议 ID 前缀的一次性邀请令牌，支持边缘无全局表路由并向后兼容旧 43 位令牌。

@@ -24,6 +24,7 @@ type SqlMeetingRow = {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
+  deleting_at: number | null;
   draft: string;
   timers: string;
   published: string | null;
@@ -47,6 +48,7 @@ type MeetingRow = {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
+  deleting_at: number | null;
   draft: Timer;
   timers: StandaloneTimer[];
   published: Timer | null;
@@ -92,12 +94,24 @@ type CommandRow = {
 
 const INVITE_TTL_MS = 60 * 60 * 1000;
 const RETRY_WINDOW_MS = 5 * 60 * 1000;
+const COMMAND_RETENTION_MS = 24 * 60 * 60 * 1000;
+const DESTROY_RETRY_ALARM_MS = 60 * 1000;
+const MAX_WS_PER_MEETING = 500;
+const MAX_WS_PER_DEVICE = 8;
 
 const newSecret = () => randomBytes(32).toString('base64url');
 const digest = (secret: string) => createHash('sha256').update(secret).digest('hex');
 
 function archivedMeeting(): AppError {
   return new AppError(409, 'MEETING_ARCHIVED', '会议已封存，只有管理员可以重新开放。');
+}
+
+function decodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new AppError(400, 'INVALID_REQUEST', '请求路径参数编码无效。');
+  }
 }
 
 function canonicalJson(value: unknown): string {
@@ -134,6 +148,7 @@ function parseMeetingRow(row: SqlMeetingRow): MeetingRow {
     created_at: row.created_at,
     updated_at: row.updated_at,
     archived_at: row.archived_at,
+    deleting_at: row.deleting_at ?? null,
     draft: JSON.parse(row.draft) as Timer,
     timers: JSON.parse(row.timers) as StandaloneTimer[],
     published: row.published ? JSON.parse(row.published) as Timer : null,
@@ -209,9 +224,14 @@ function inviteDetails(row: Pick<InviteRow, 'id' | 'role' | 'expires_at' | 'seat
   return { ...details, role: row.role };
 }
 
-function voterViewKey(snapshot: Snapshot): string | undefined {
+/**
+ * 计算代表席位视图的固定 43 字节摘要，确保 serializeAttachment 体积恒远低于 2,048 字节硬上限。
+ */
+function voterViewDigest(snapshot: Snapshot): string | undefined {
   if (snapshot.role !== 'voter') return undefined;
-  return JSON.stringify([snapshot.title, snapshot.seat, snapshot.archivedAt, snapshot.activeBallot]);
+  return createHash('sha256')
+    .update(JSON.stringify([snapshot.title, snapshot.seat, snapshot.archivedAt, snapshot.activeBallot]))
+    .digest('base64url');
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -231,8 +251,9 @@ function errorResponse(error: unknown): Response {
 
 /**
  * 单场会议权威状态与实时广播 Durable Object：
- * - 1 会议 = 1 隔离 SQLite 实例，单线程串行执行命令与电子表决事务；
- * - 使用 WebSocket Hibernation + setWebSocketAutoResponse 实现静默期自动休眠近零计费；
+ * - 1 会议 = 1 隔离 SQLite 实例，仅在建会写入时初始化表结构，杜绝匿名随机 UUID 制造永久空 DO；
+ * - 使用 WebSocket Hibernation + setWebSocketAutoResponse('ping', 'pong') 实现静默期零唤醒计费；
+ * - 使用不可变唯一 R2 对象键 + file_blobs 映射与两阶段持久化销毁，彻底防止并发覆盖与 R2 泄露；
  * - 使用 DO Alarm 在未封存 30 天无操作或封存满 14 天后自动连带清理 R2 附件与本实例存储。
  */
 export class MeetingDurableObject extends DurableObject<Env> {
@@ -244,6 +265,24 @@ export class MeetingDurableObject extends DurableObject<Env> {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
+  /**
+   * 纯只读检测表结构是否已建立：对从未创建过会议的随机 UUID 不产生任何 SQLite 写入，避免持久化空 DO。
+   */
+  private hasSchema(): boolean {
+    if (this.schemaReady) return true;
+    const rows = this.ctx.storage.sql.exec<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meeting' LIMIT 1",
+    ).toArray();
+    if (rows.length > 0) {
+      this.schemaReady = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 仅在建会事务内调用，初始化全部核心表与安全约束索引。
+   */
   private ensureSchema(): void {
     if (this.schemaReady) return;
     this.ctx.storage.sql.exec(`
@@ -258,6 +297,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         archived_at INTEGER,
+        deleting_at INTEGER,
         draft TEXT NOT NULL,
         timers TEXT NOT NULL,
         published TEXT,
@@ -272,18 +312,29 @@ export class MeetingDurableObject extends DurableObject<Env> {
       );
       CREATE TABLE IF NOT EXISTS grants (
         id TEXT PRIMARY KEY,
-        role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'projector', 'voter')),
+        role TEXT NOT NULL CHECK (
+          role IN ('owner', 'editor', 'projector', 'voter')
+          AND ((role = 'voter') = (seat_id IS NOT NULL OR seat_name IS NOT NULL))
+        ),
         token_hash TEXT NOT NULL UNIQUE,
         seat_id TEXT,
         seat_name TEXT,
         created_at INTEGER NOT NULL,
         revoked_at INTEGER
       );
-      CREATE INDEX IF NOT EXISTS grants_active_voter_idx ON grants (role, seat_id, seat_name) WHERE revoked_at IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS grants_current_voter_idx
+        ON grants (COALESCE(seat_id, seat_name))
+        WHERE role = 'voter' AND revoked_at IS NULL;
+      CREATE INDEX IF NOT EXISTS grants_active_voter_idx
+        ON grants (role, seat_id, seat_name)
+        WHERE revoked_at IS NULL;
       CREATE TABLE IF NOT EXISTS invitations (
         token_hash TEXT PRIMARY KEY,
         id TEXT NOT NULL UNIQUE,
-        role TEXT NOT NULL CHECK (role IN ('editor', 'projector', 'voter')),
+        role TEXT NOT NULL CHECK (
+          role IN ('editor', 'projector', 'voter')
+          AND ((role = 'voter') = (seat_id IS NOT NULL OR seat_name IS NOT NULL))
+        ),
         expires_at INTEGER NOT NULL,
         used_at INTEGER,
         revoked_at INTEGER,
@@ -299,14 +350,29 @@ export class MeetingDurableObject extends DurableObject<Env> {
         result TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS commands_created_at_idx ON commands (created_at);
+      CREATE TABLE IF NOT EXISTS file_blobs (
+        file_id TEXT PRIMARY KEY,
+        r2_key TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pending_r2_deletes (
+        r2_key TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
     `);
     this.schemaReady = true;
   }
 
-  private getMeeting(): MeetingRow | null {
-    this.ensureSchema();
+  private getRawMeeting(): MeetingRow | null {
+    if (!this.hasSchema()) return null;
     const rows = this.ctx.storage.sql.exec<SqlMeetingRow>('SELECT * FROM meeting WHERE pk = 1').toArray();
     return rows.length ? parseMeetingRow(rows[0]!) : null;
+  }
+
+  private getMeeting(): MeetingRow | null {
+    const meeting = this.getRawMeeting();
+    if (!meeting || meeting.deleting_at !== null) return null;
+    return meeting;
   }
 
   private findGrantByToken(token: string): GrantRow | null {
@@ -314,7 +380,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
   }
 
   private findGrantByHash(tokenHash: string): GrantRow | null {
-    this.ensureSchema();
+    if (!this.hasSchema()) return null;
     const rows = this.ctx.storage.sql.exec<GrantRow>(
       'SELECT id, role, token_hash, seat_id, seat_name, created_at, revoked_at FROM grants WHERE token_hash = ? AND revoked_at IS NULL',
       tokenHash,
@@ -361,6 +427,54 @@ export class MeetingDurableObject extends DurableObject<Env> {
     return { grant, token };
   }
 
+  private lookupFileBlobKey(meetingId: string, file: MeetingFile): string {
+    const rows = this.ctx.storage.sql.exec<{ r2_key: string }>(
+      'SELECT r2_key FROM file_blobs WHERE file_id = ?',
+      file.id,
+    ).toArray();
+    return rows[0]?.r2_key ?? r2FileKey(meetingId, file.id, file.version ?? 1);
+  }
+
+  private enqueuePendingR2Deletes(keys: string[], now: number): void {
+    if (!keys.length || !this.hasSchema()) return;
+    for (const key of keys) {
+      this.ctx.storage.sql.exec(
+        'INSERT OR IGNORE INTO pending_r2_deletes (r2_key, created_at) VALUES (?, ?)',
+        key, now,
+      );
+    }
+  }
+
+  /**
+   * 尝试清理指定 R2 对象键以及此前因抖动记入 pending_r2_deletes 的补偿队列，永不抛出导致已提交写事务返回 500。
+   */
+  private async deleteR2KeysBestEffort(extraKeys: string[] = []): Promise<void> {
+    const keys = new Set(extraKeys);
+    if (this.hasSchema()) {
+      const pending = this.ctx.storage.sql.exec<{ r2_key: string }>(
+        'SELECT r2_key FROM pending_r2_deletes LIMIT 200',
+      ).toArray();
+      for (const row of pending) keys.add(row.r2_key);
+    }
+    if (keys.size === 0) return;
+
+    const list = [...keys];
+    try {
+      await this.env.FILES.delete(list);
+      if (this.hasSchema()) {
+        for (const key of list) {
+          this.ctx.storage.sql.exec('DELETE FROM pending_r2_deletes WHERE r2_key = ?', key);
+        }
+      }
+    } catch {
+      this.enqueuePendingR2Deletes(extraKeys, Date.now());
+    }
+  }
+
+  private pruneOldCommands(now: number): void {
+    this.ctx.storage.sql.exec('DELETE FROM commands WHERE created_at < ?', now - COMMAND_RETENTION_MS);
+  }
+
   private computeExpirationMs(meeting: MeetingRow): number {
     const retention = parseRetentionConfig(this.env);
     const inactiveDeadline = meeting.updated_at + retention.inactiveMs;
@@ -396,7 +510,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
     const activeGrants = new Map<string, GrantRow>();
     for (const row of this.ctx.storage.sql.exec<GrantRow>(
       'SELECT id, role, token_hash, seat_id, seat_name, created_at, revoked_at FROM grants WHERE revoked_at IS NULL',
-    )) {
+    ).toArray()) {
       activeGrants.set(row.token_hash, row);
     }
 
@@ -422,124 +536,123 @@ export class MeetingDurableObject extends DurableObject<Env> {
     }
 
     for (const ws of sockets) {
-      const attachment = ws.deserializeAttachment() as WebSocketAttachment | null;
-      if (!attachment) {
-        try { ws.close(4001, 'revoked'); } catch {}
-        continue;
-      }
-      const grant = activeGrants.get(attachment.tokenHash);
-      if (!grant) {
-        try {
-          ws.send(JSON.stringify({ type: 'revoked' }));
+      // 单连接异常严格隔离，绝不中断同场其他设备推送或导致已提交写事务返回 500
+      try {
+        const attachment = ws.deserializeAttachment() as WebSocketAttachment | null;
+        if (!attachment) {
           ws.close(4001, 'revoked');
-        } catch {}
-        continue;
-      }
-
-      const targetRevision = grant.role === 'projector' ? meeting.publication_revision : meeting.revision;
-      if (targetRevision <= attachment.lastRevision) continue;
-
-      let snapshot: Snapshot;
-      if (grant.role === 'voter') {
-        const seat = (grant.seat_id ? seatById.get(grant.seat_id)?.name : undefined) ?? grant.seat_name ?? '';
-        let activeBallot: SeatBallot | null = null;
-        if (openVote && openRound) {
-          const index = grant.seat_id && bySeatId.size > 0
-            ? bySeatId.get(grant.seat_id)
-            : bySeatName.get(seat);
-          if (index !== undefined) {
-            activeBallot = {
-              voteId: openVote.id,
-              title: openVote.title,
-              round: openVote.rounds.length,
-              ballot: openRound.ballots[index] ?? null,
-              version: openRound.versions?.[index] ?? 0,
-            };
-          }
-        }
-        snapshot = {
-          meetingId: meeting.id,
-          title: meeting.title,
-          serverNow: now,
-          revision: meeting.revision,
-          role: 'voter',
-          grantId: grant.id,
-          seat,
-          ...(grant.seat_id ? { seatId: grant.seat_id } : {}),
-          activeBallot,
-          ...archive,
-        };
-        const nextVoterView = voterViewKey(snapshot);
-        if (nextVoterView === attachment.voterView) {
-          ws.serializeAttachment({ ...attachment, lastRevision: targetRevision });
           continue;
         }
-        ws.serializeAttachment({ ...attachment, lastRevision: targetRevision, voterView: nextVoterView });
-      } else {
-        const base = {
-          meetingId: meeting.id,
-          title: meeting.title,
-          serverNow: now,
-          published: meeting.published,
-          ...(meeting.published_speaker_list ? { publishedSpeakerList: meeting.published_speaker_list } : {}),
-          ...(meeting.published_vote ? { publishedVote: meeting.published_vote } : {}),
-          ...(meeting.published_file ? { publishedFile: meeting.published_file } : {}),
-          ...(attendance ? { attendance } : {}),
-        };
-        if (grant.role === 'projector') {
-          snapshot = { ...base, role: 'projector', revision: meeting.publication_revision };
-        } else {
-          voteSummaries ??= summarizeVotes(meeting.votes);
-          snapshot = {
-            ...base,
-            ...archive,
-            role: grant.role,
-            grantId: grant.id,
-            revision: meeting.revision,
-            draft: meeting.draft,
-            timers: normalizedTimers,
-            seats,
-            rosterRevision: meeting.roster_revision,
-            speakerLists: meeting.speaker_lists,
-            votes: voteSummaries,
-            files: meeting.files ?? [],
-          };
+        const grant = activeGrants.get(attachment.tokenHash);
+        if (!grant) {
+          ws.send(JSON.stringify({ type: 'revoked' }));
+          ws.close(4001, 'revoked');
+          continue;
         }
-        ws.serializeAttachment({ ...attachment, lastRevision: targetRevision });
-      }
 
-      try {
+        const targetRevision = grant.role === 'projector' ? meeting.publication_revision : meeting.revision;
+        if (targetRevision <= attachment.lastRevision) continue;
+
+        let snapshot: Snapshot;
+        let nextAttachment: WebSocketAttachment;
+        if (grant.role === 'voter') {
+          const seat = (grant.seat_id ? seatById.get(grant.seat_id)?.name : undefined) ?? grant.seat_name ?? '';
+          let activeBallot: SeatBallot | null = null;
+          if (openVote && openRound) {
+            const index = grant.seat_id && bySeatId.size > 0
+              ? bySeatId.get(grant.seat_id)
+              : bySeatName.get(seat);
+            if (index !== undefined) {
+              activeBallot = {
+                voteId: openVote.id,
+                title: openVote.title,
+                round: openVote.rounds.length,
+                ballot: openRound.ballots[index] ?? null,
+                version: openRound.versions?.[index] ?? 0,
+              };
+            }
+          }
+          snapshot = {
+            meetingId: meeting.id,
+            title: meeting.title,
+            serverNow: now,
+            revision: meeting.revision,
+            role: 'voter',
+            grantId: grant.id,
+            seat,
+            ...(grant.seat_id ? { seatId: grant.seat_id } : {}),
+            activeBallot,
+            ...archive,
+          };
+          const nextHash = voterViewDigest(snapshot);
+          if (nextHash === attachment.voterViewHash) {
+            ws.serializeAttachment({ ...attachment, lastRevision: targetRevision });
+            continue;
+          }
+          nextAttachment = { ...attachment, lastRevision: targetRevision, voterViewHash: nextHash };
+        } else {
+          const base = {
+            meetingId: meeting.id,
+            title: meeting.title,
+            serverNow: now,
+            published: meeting.published,
+            ...(meeting.published_speaker_list ? { publishedSpeakerList: meeting.published_speaker_list } : {}),
+            ...(meeting.published_vote ? { publishedVote: meeting.published_vote } : {}),
+            ...(meeting.published_file ? { publishedFile: meeting.published_file } : {}),
+            ...(attendance ? { attendance } : {}),
+          };
+          if (grant.role === 'projector') {
+            snapshot = { ...base, role: 'projector', revision: meeting.publication_revision };
+          } else {
+            voteSummaries ??= summarizeVotes(meeting.votes);
+            snapshot = {
+              ...base,
+              ...archive,
+              role: grant.role,
+              grantId: grant.id,
+              revision: meeting.revision,
+              draft: meeting.draft,
+              timers: normalizedTimers,
+              seats,
+              rosterRevision: meeting.roster_revision,
+              speakerLists: meeting.speaker_lists,
+              votes: voteSummaries,
+              files: meeting.files ?? [],
+            };
+          }
+          nextAttachment = { ...attachment, lastRevision: targetRevision };
+        }
+
+        ws.serializeAttachment(nextAttachment);
         ws.send(JSON.stringify({ type: 'snapshot', snapshot }));
       } catch {
-        try { ws.close(1011, 'send_failed'); } catch {}
+        try { ws.close(1011, 'broadcast_error'); } catch {}
       }
     }
   }
 
   private handleCreate(meetingId: string, title: string) {
-    this.ensureSchema();
     const now = Date.now();
     const recoveryKey = newSecret();
     const timers: StandaloneTimer[] = [defaultTimer];
-    const result = this.ctx.storage.transactionSync(() => {
-      if (this.getMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      if (this.getRawMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
       this.ctx.storage.sql.exec(
         `INSERT INTO meeting (
           pk, id, title, recovery_hash, recovery_retry_expires_at, revision, publication_revision,
-          created_at, updated_at, archived_at, draft, timers, published, seats, roster_revision,
+          created_at, updated_at, archived_at, deleting_at, draft, timers, published, seats, roster_revision,
           speaker_lists, published_speaker_list, votes, published_vote, files, published_file
-        ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, ?, ?, NULL, '[]', 0, '[]', NULL, '[]', NULL, '[]', NULL)`,
+        ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, NULL, ?, ?, NULL, '[]', 0, '[]', NULL, '[]', NULL, '[]', NULL)`,
         meetingId, title, digest(recoveryKey), now, now, JSON.stringify(defaultTimer), JSON.stringify(timers),
       );
       const { grant, token } = this.insertGrant('owner', now);
       const meeting = this.getMeeting()!;
       return { meeting, token, recoveryKey, snapshot: buildSnapshot(meeting, grant, now) };
     });
-    return result;
   }
 
   private handleStructuredImport(meetingId: string, payload: StructuredImportRequest) {
-    this.ensureSchema();
     const now = Date.now();
     const recoveryKey = newSecret();
 
@@ -606,13 +719,14 @@ export class MeetingDurableObject extends DurableObject<Env> {
     });
 
     return this.ctx.storage.transactionSync(() => {
-      if (this.getMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
+      this.ensureSchema();
+      if (this.getRawMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
       this.ctx.storage.sql.exec(
         `INSERT INTO meeting (
           pk, id, title, recovery_hash, recovery_retry_expires_at, revision, publication_revision,
-          created_at, updated_at, archived_at, draft, timers, published, seats, roster_revision,
+          created_at, updated_at, archived_at, deleting_at, draft, timers, published, seats, roster_revision,
           speaker_lists, published_speaker_list, votes, published_vote, files, published_file
-        ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, ?, ?, NULL, ?, 0, ?, NULL, ?, NULL, '[]', NULL)`,
+        ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, NULL, ?, ?, NULL, ?, 0, ?, NULL, ?, NULL, '[]', NULL)`,
         meetingId, payload.title, digest(recoveryKey), now, now,
         JSON.stringify(draft), JSON.stringify(timers), JSON.stringify(seats),
         JSON.stringify(speakerLists), JSON.stringify(votes),
@@ -630,6 +744,9 @@ export class MeetingDurableObject extends DurableObject<Env> {
   }
 
   private handleRecover(meetingId: string, recoveryKey: string, attempt?: string) {
+    const invalidRecovery = new AppError(401, 'RECOVERY_INVALID', '恢复密钥无效或已更换。');
+    if (!this.hasSchema()) throw invalidRecovery;
+
     const issueSecret = (purpose: 'key' | 'grant') => attempt
       ? createHmac('sha256', recoveryKey).update(`console-lite:recover:${purpose}:${meetingId}:${attempt}`).digest('base64url')
       : newSecret();
@@ -637,9 +754,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
     const replacementHash = digest(replacementKey);
     const token = issueSecret('grant');
     const suppliedHash = Buffer.from(digest(recoveryKey));
-    const invalidRecovery = new AppError(401, 'RECOVERY_INVALID', '恢复密钥无效或已更换。');
-
     const now = Date.now();
+
     return this.ctx.storage.transactionSync(() => {
       const meeting = this.getMeeting();
       if (!meeting || meeting.id !== meetingId) throw invalidRecovery;
@@ -787,12 +903,14 @@ export class MeetingDurableObject extends DurableObject<Env> {
   }
 
   private handleRedeemInvite(token: string, attempt?: string) {
+    const invalidInvite = new AppError(404, 'INVITE_INVALID', '邀请已过期、已使用或已撤销。');
+    if (!this.hasSchema()) throw invalidInvite;
+
     const hash = digest(token);
     const attemptHash = attempt ? digest(attempt) : null;
     const grantToken = attempt
       ? createHmac('sha256', token).update(`console-lite:invite-grant:${attempt}`).digest('base64url')
       : undefined;
-    const invalidInvite = new AppError(404, 'INVITE_INVALID', '邀请已过期、已使用或已撤销。');
     const now = Date.now();
 
     return this.ctx.storage.transactionSync(() => {
@@ -1021,7 +1139,9 @@ export class MeetingDurableObject extends DurableObject<Env> {
         );
 
         if (fileBeforeDelete) {
-          deletedR2Keys.push(r2FileKey(meeting.id, fileBeforeDelete.id, fileBeforeDelete.version ?? 1));
+          const blobKey = this.lookupFileBlobKey(meeting.id, fileBeforeDelete);
+          this.ctx.storage.sql.exec('DELETE FROM file_blobs WHERE file_id = ?', fileBeforeDelete.id);
+          deletedR2Keys.push(blobKey);
         }
 
         if (command.type === 'seats.replace') {
@@ -1031,15 +1151,17 @@ export class MeetingDurableObject extends DurableObject<Env> {
           const removedIds = new Set(previousSeats.filter((seat) => seat.id && !retainedIds.has(seat.id)).map((seat) => seat.id));
           const removedNames = new Set(previousSeats.filter((seat) => !retainedNames.has(seat.name)).map((seat) => seat.name));
           if (removedIds.size || removedNames.size) {
-            for (const row of this.ctx.storage.sql.exec<GrantRow>(
+            const voterGrants = this.ctx.storage.sql.exec<GrantRow>(
               "SELECT id, role, token_hash, seat_id, seat_name, created_at, revoked_at FROM grants WHERE role = 'voter' AND revoked_at IS NULL",
-            )) {
+            ).toArray();
+            for (const row of voterGrants) {
               const removed = row.seat_id ? removedIds.has(row.seat_id) : (row.seat_name ? removedNames.has(row.seat_name) : false);
               if (removed) this.ctx.storage.sql.exec('UPDATE grants SET revoked_at = ? WHERE id = ?', now, row.id);
             }
-            for (const row of this.ctx.storage.sql.exec<InviteRow>(
+            const voterInvites = this.ctx.storage.sql.exec<InviteRow>(
               "SELECT token_hash, id, role, expires_at, used_at, revoked_at, redemption_hash, seat_id, seat_name FROM invitations WHERE role = 'voter' AND used_at IS NULL AND revoked_at IS NULL",
-            )) {
+            ).toArray();
+            for (const row of voterInvites) {
               const removed = row.seat_id ? removedIds.has(row.seat_id) : (row.seat_name ? removedNames.has(row.seat_name) : false);
               if (removed) this.ctx.storage.sql.exec('UPDATE invitations SET revoked_at = ? WHERE id = ?', now, row.id);
             }
@@ -1064,11 +1186,14 @@ export class MeetingDurableObject extends DurableObject<Env> {
         'INSERT INTO commands (id, grant_id, expected_revision, request, result, created_at) VALUES (?, ?, ?, ?, ?, ?)',
         request.commandId, grant.id, request.expectedRevision, storedRequest, JSON.stringify(snapshot), now,
       );
+      if (meeting.revision % 25 === 0) {
+        this.pruneOldCommands(now);
+      }
       return { snapshot, meeting: this.getMeeting()!, changed: true, deletedR2Keys };
     });
   }
 
-  private handlePrepareUpload(token: string, sizeBytes: number) {
+  private handlePrepareUpload(token: string, declaredSizeBytes?: number) {
     const { meeting, grant } = this.requireGrant(token);
     if (grant.role !== 'owner' && grant.role !== 'editor') {
       throw new AppError(403, 'FORBIDDEN', '此设备没有上传资料的权限。');
@@ -1076,16 +1201,20 @@ export class MeetingDurableObject extends DurableObject<Env> {
     if (meeting.archived_at) throw archivedMeeting();
     const existing = meeting.files ?? [];
     const usedBytes = existing.reduce((sum, item) => sum + item.sizeBytes, 0);
-    if (existing.length >= maxMeetingFileCount || usedBytes + sizeBytes > maxMeetingFileBytes) {
+    const added = typeof declaredSizeBytes === 'number' && Number.isFinite(declaredSizeBytes) && declaredSizeBytes > 0
+      ? declaredSizeBytes
+      : 0;
+    if (existing.length >= maxMeetingFileCount || usedBytes + added > maxMeetingFileBytes) {
       throw new AppError(409, 'FILE_LIMIT', '会议资料数量或总容量已达到上限。');
     }
     const fileId = randomUUID();
-    return { fileId, version: 1, r2Key: r2FileKey(meeting.id, fileId, 1) };
+    const blobId = randomUUID();
+    return { fileId, version: 1, r2Key: r2FileKey(meeting.id, fileId, 1, blobId) };
   }
 
   private handleCommitUpload(
     token: string,
-    input: { fileId: string; name: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number },
+    input: { fileId: string; r2Key: string; name: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number },
   ) {
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
@@ -1111,6 +1240,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       };
       const files = [...existing, file];
       const nextRev = meeting.revision + 1;
+      this.ctx.storage.sql.exec('INSERT OR REPLACE INTO file_blobs (file_id, r2_key) VALUES (?, ?)', file.id, input.r2Key);
       this.ctx.storage.sql.exec(
         'UPDATE meeting SET files = ?, revision = ?, updated_at = ? WHERE pk = 1',
         JSON.stringify(files), nextRev, now,
@@ -1120,7 +1250,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
     });
   }
 
-  private handlePrepareReplace(token: string, fileId: string, kind: MeetingFileKind, sizeBytes: number) {
+  private handlePrepareReplace(token: string, fileId: string, kind: MeetingFileKind, declaredSizeBytes?: number) {
     const { meeting, grant } = this.requireGrant(token);
     if (grant.role !== 'owner' && grant.role !== 'editor') {
       throw new AppError(403, 'FORBIDDEN', '此设备没有更新资料的权限。');
@@ -1131,23 +1261,26 @@ export class MeetingDurableObject extends DurableObject<Env> {
     if (!target) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
     if (target.kind !== kind) throw new AppError(400, 'FILE_KIND_MISMATCH', '原地替换资料时必须上传相同类型的文件。');
     const otherBytes = existing.reduce((sum, item) => sum + (item.id === fileId ? 0 : item.sizeBytes), 0);
-    if (otherBytes + sizeBytes > maxMeetingFileBytes) {
+    const added = typeof declaredSizeBytes === 'number' && Number.isFinite(declaredSizeBytes) && declaredSizeBytes > 0
+      ? declaredSizeBytes
+      : 0;
+    if (otherBytes + added > maxMeetingFileBytes) {
       throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
     }
     const oldVersion = target.version ?? 1;
     const nextVersion = oldVersion + 1;
+    const blobId = randomUUID();
     return {
       oldVersion,
       nextVersion,
-      r2Key: r2FileKey(meeting.id, fileId, nextVersion),
-      oldR2Key: r2FileKey(meeting.id, fileId, oldVersion),
+      r2Key: r2FileKey(meeting.id, fileId, nextVersion, blobId),
     };
   }
 
   private handleCommitReplace(
     token: string,
     fileId: string,
-    input: { expectedOldVersion: number; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number },
+    input: { expectedOldVersion: number; r2Key: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number },
   ) {
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
@@ -1172,6 +1305,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
       }
 
+      const oldR2Key = this.lookupFileBlobKey(meeting.id, target);
       const nextVersion = currentVersion + 1;
       const nextPageCount = input.kind === 'pdf' ? input.pageCount : 1;
       const updatedFile: MeetingFile = {
@@ -1197,6 +1331,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         pubChanged = true;
       }
       const nextPubRev = meeting.publication_revision + Number(pubChanged);
+      this.ctx.storage.sql.exec('INSERT OR REPLACE INTO file_blobs (file_id, r2_key) VALUES (?, ?)', fileId, input.r2Key);
       this.ctx.storage.sql.exec(
         'UPDATE meeting SET files = ?, published_file = ?, revision = ?, publication_revision = ?, updated_at = ? WHERE pk = 1',
         JSON.stringify(files), publishedFile ? JSON.stringify(publishedFile) : null, nextRev, nextPubRev, now,
@@ -1206,7 +1341,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         file: updatedFile,
         snapshot: buildSnapshot(updated, grant, now),
         meeting: updated,
-        oldR2Key: r2FileKey(meeting.id, fileId, currentVersion),
+        oldR2Key,
       };
     });
   }
@@ -1228,7 +1363,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       mimeType: file.mimeType,
       version,
       etag,
-      r2Key: r2FileKey(meeting.id, file.id, version),
+      r2Key: this.lookupFileBlobKey(meeting.id, file),
     };
   }
 
@@ -1284,7 +1419,19 @@ export class MeetingDurableObject extends DurableObject<Env> {
     };
   }
 
-  private async destroyMeetingStorage(meetingId: string, closeReason: string): Promise<void> {
+  /**
+   * 两阶段持久化销毁第一阶段：同步事务内标记 deleting_at、吊销全部访问凭据并设兜底重试 Alarm，彻底阻断清理期间并发写入或重连。
+   */
+  private async markDeletingAndDisconnect(meetingId: string, closeReason: string): Promise<void> {
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      if (!this.hasSchema()) return;
+      this.ctx.storage.sql.exec('UPDATE meeting SET deleting_at = COALESCE(deleting_at, ?) WHERE pk = 1', now);
+      this.ctx.storage.sql.exec('UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE revoked_at IS NULL', now);
+      this.ctx.storage.sql.exec('UPDATE invitations SET revoked_at = COALESCE(revoked_at, ?) WHERE used_at IS NULL AND revoked_at IS NULL', now);
+    });
+    // 若下文 R2 清理出现临时抖动，60 秒后 Alarm 将幂等续删直至彻底完成
+    await this.ctx.storage.setAlarm(now + DESTROY_RETRY_ALARM_MS);
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(JSON.stringify({ type: 'revoked' }));
@@ -1300,24 +1447,37 @@ export class MeetingDurableObject extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    const meeting = this.getMeeting();
+    const meeting = this.getRawMeeting();
     if (!meeting) return;
+    if (meeting.deleting_at !== null) {
+      await this.markDeletingAndDisconnect(meeting.id, 'deleted');
+      return;
+    }
     const deadline = this.computeExpirationMs(meeting);
     if (Date.now() < deadline) {
       await this.ctx.storage.setAlarm(deadline);
+      await this.deleteR2KeysBestEffort();
       return;
     }
-    await this.destroyMeetingStorage(meeting.id, 'expired');
+    await this.markDeletingAndDisconnect(meeting.id, 'expired');
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (message === 'ping') {
       try { ws.send('pong'); } catch {}
+      return;
     }
+    // 协议仅接受纯文本 ping，拒绝任意多余消息以防恶意客户端反复唤醒休眠 DO
+    try { ws.close(1008, 'unsupported_message'); } catch {}
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    try { ws.close(1011, 'ws_error'); } catch {}
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    try { ws.close(code, reason); } catch {}
+    const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+    try { ws.close(safeCode, reason); } catch {}
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -1331,6 +1491,12 @@ export class MeetingDurableObject extends DurableObject<Env> {
           return jsonResponse({ error: { code: 'INVALID_REQUEST', message: '需要 WebSocket 升级请求。' } }, 426);
         }
         const { meeting, grant } = this.requireGrant(token);
+        if (
+          this.ctx.getWebSockets().length >= MAX_WS_PER_MEETING
+          || this.ctx.getWebSockets(grant.id).length >= MAX_WS_PER_DEVICE
+        ) {
+          throw new AppError(429, 'RATE_LIMITED', '实时连接数已达到上限，请稍后再试。');
+        }
         const now = Date.now();
         const initial = buildSnapshot(meeting, grant, now);
         const pair = new WebSocketPair();
@@ -1341,7 +1507,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
           grantId: grant.id,
           role: grant.role,
           lastRevision: initial.revision,
-          voterView: voterViewKey(initial),
+          voterViewHash: voterViewDigest(initial),
         };
         server.serializeAttachment(attachment);
         server.send(JSON.stringify({ type: 'snapshot', snapshot: initial }));
@@ -1405,7 +1571,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
 
       if (request.method === 'DELETE' && path === '/internal/meeting') {
         const { meeting } = this.requireOwner(token);
-        await this.destroyMeetingStorage(meeting.id, 'deleted');
+        await this.markDeletingAndDisconnect(meeting.id, 'deleted');
         return new Response(null, { status: 204 });
       }
 
@@ -1415,9 +1581,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
         if (result.changed) {
           await this.scheduleRetentionAlarm(result.meeting);
           this.broadcastUpdates();
-          if (result.deletedR2Keys.length > 0) {
-            await this.env.FILES.delete(result.deletedR2Keys);
-          }
+          await this.deleteR2KeysBestEffort(result.deletedR2Keys);
         }
         return jsonResponse({ snapshot: result.snapshot });
       }
@@ -1442,7 +1606,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
 
       const inviteAction = path.match(/^\/internal\/invites\/([^/]+)(\/reissue)?$/);
       if (inviteAction) {
-        const inviteId = decodeURIComponent(inviteAction[1]!);
+        const inviteId = decodePathParam(inviteAction[1]!);
         const isReissue = Boolean(inviteAction[2]);
         if (isReissue && request.method === 'POST') {
           const { issued, meeting } = this.handleChangeInvite(token, inviteId, true);
@@ -1462,7 +1626,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
 
       const deviceDelete = path.match(/^\/internal\/devices\/([^/]+)$/);
       if (deviceDelete && request.method === 'DELETE') {
-        const meeting = this.handleRevokeDevice(token, decodeURIComponent(deviceDelete[1]!));
+        const meeting = this.handleRevokeDevice(token, decodePathParam(deviceDelete[1]!));
         await this.scheduleRetentionAlarm(meeting);
         this.broadcastUpdates();
         return new Response(null, { status: 204 });
@@ -1470,7 +1634,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
 
       const voteRoundMatch = path.match(/^\/internal\/votes\/([^/]+)\/rounds\/(\d+)(\/csv)?$/);
       if (voteRoundMatch && request.method === 'GET') {
-        const voteId = decodeURIComponent(voteRoundMatch[1]!);
+        const voteId = decodePathParam(voteRoundMatch[1]!);
         const round = Number(voteRoundMatch[2]!);
         const { title, vote } = this.handleReadVote(token, voteId);
         if (voteRoundMatch[3]) {
@@ -1499,36 +1663,38 @@ export class MeetingDurableObject extends DurableObject<Env> {
       }
 
       if (request.method === 'POST' && path === '/internal/files/prepare-upload') {
-        const body = await request.json() as { sizeBytes: number };
+        const body = await request.json() as { sizeBytes?: number };
         return jsonResponse(this.handlePrepareUpload(token, body.sizeBytes));
       }
 
       if (request.method === 'POST' && path === '/internal/files/commit-upload') {
         const body = await request.json() as {
-          fileId: string; name: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number;
+          fileId: string; r2Key: string; name: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number;
         };
         const committed = this.handleCommitUpload(token, body);
         await this.scheduleRetentionAlarm(committed.meeting);
         this.broadcastUpdates();
+        await this.deleteR2KeysBestEffort();
         return jsonResponse({ file: committed.file, snapshot: committed.snapshot }, 201);
       }
 
       const fileOp = path.match(/^\/internal\/files\/([^/]+)\/(prepare-replace|commit-replace|authorize-read)$/);
       if (fileOp && request.method === 'POST') {
-        const fileId = decodeURIComponent(fileOp[1]!);
+        const fileId = decodePathParam(fileOp[1]!);
         const action = fileOp[2]!;
         if (action === 'prepare-replace') {
-          const body = await request.json() as { kind: MeetingFileKind; sizeBytes: number };
+          const body = await request.json() as { kind: MeetingFileKind; sizeBytes?: number };
           return jsonResponse(this.handlePrepareReplace(token, fileId, body.kind, body.sizeBytes));
         }
         if (action === 'commit-replace') {
           const body = await request.json() as {
-            expectedOldVersion: number; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number;
+            expectedOldVersion: number; r2Key: string; kind: MeetingFileKind; mimeType: string; sizeBytes: number; pageCount: number;
           };
           const committed = this.handleCommitReplace(token, fileId, body);
           await this.scheduleRetentionAlarm(committed.meeting);
           this.broadcastUpdates();
-          return jsonResponse({ file: committed.file, snapshot: committed.snapshot, oldR2Key: committed.oldR2Key });
+          await this.deleteR2KeysBestEffort([committed.oldR2Key]);
+          return jsonResponse({ file: committed.file, snapshot: committed.snapshot });
         }
         const body = await request.json() as { download?: boolean };
         return jsonResponse(this.handleAuthorizeFileRead(token, fileId, Boolean(body.download)));

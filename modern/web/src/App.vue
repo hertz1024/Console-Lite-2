@@ -78,6 +78,7 @@ type LegacyConferenceSummary = {
 const legacyFile = shallowRef<File | null>(null)
 const legacyBrowserArchive = shallowRef<BrowserLegacyArchive | null>(null)
 const legacyConferences = shallowRef<LegacyConferenceSummary[]>([])
+const legacyProgress = ref('')
 const capabilities = shallowRef<ServerCapabilities>(getCachedCapabilities())
 const selectedLegacyId = ref('')
 const legacyBusy = ref(false)
@@ -233,6 +234,7 @@ function report(error: unknown, fallback: string) {
     TIMER_PUBLISHED: '此计时器正在投影，请先切换或清空投影后再删除。',
     LEGACY_ARCHIVE_INVALID: '无法解析旧版归档，请选择旧版 Console Lite 导出的 .tar 文件。',
     LEGACY_ARCHIVE_EMPTY: '此归档中未找到旧版委员会数据。',
+    LEGACY_GZIP_UNSUPPORTED: '当前浏览器不支持 .tar.gz 解压，请先解压为 .tar 后重试。',
     LEGACY_CONFERENCE_NOT_FOUND: '归档中未找到选定的委员会。',
     IMPORT_BUSY: '当前正在处理其他旧版归档导入，请稍后重试。',
     RATE_LIMITED: '操作过于频繁，请稍后再试。',
@@ -303,6 +305,7 @@ function returnHome() {
   legacyBrowserArchive.value = null
   legacyConferences.value = []
   selectedLegacyId.value = ''
+  legacyProgress.value = ''
   mode.value = 'create'
   history.replaceState(null, '', location.pathname)
   resetNotice()
@@ -323,10 +326,12 @@ function endAccess() {
 
 function connect(id: string) {
   stopStream()
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
   const generation = streamGeneration
   void loadCapabilities().then((caps) => {
     capabilities.value = caps
     if (generation !== streamGeneration || meetingId.value !== id) return
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return
     stream = openRealtimeStream({
       meetingId: id,
       mode: caps.realtime,
@@ -343,16 +348,31 @@ function connect(id: string) {
         connected.value = online
         if (online && !wasConnected && activeSection.value === 'devices') void loadAccess()
       },
+      onCapabilitiesUpdated: (updated) => {
+        capabilities.value = updated
+      },
     })
   })
 }
 
 function onOffline() {
-  if (stream) stopStream()
+  // 无条件终止当前流与尚未返回的 loadCapabilities 建连，防止离线状态下继续建立连接
+  stopStream()
 }
 
 function onOnline() {
+  void loadCapabilities().then((caps) => { capabilities.value = caps })
   if (meetingId.value && !connected.value) connect(meetingId.value)
+}
+
+function onPageHide() {
+  stopStream()
+}
+
+function onPageShow(event: PageTransitionEvent) {
+  if (event.persisted && meetingId.value && !connected.value) {
+    connect(meetingId.value)
+  }
 }
 
 async function openMeeting(operation: 'create' | 'recover' | 'join') {
@@ -382,6 +402,11 @@ async function openMeeting(operation: 'create' | 'recover' | 'join') {
     inviteAttempt = ''
     recoveryInput.value = ''
     pendingRecovery.value = null
+    legacyFile.value = null
+    legacyBrowserArchive.value = null
+    legacyConferences.value = []
+    selectedLegacyId.value = ''
+    legacyProgress.value = ''
     history.replaceState(null, '', `#${new URLSearchParams({ meeting: access.meetingId })}`)
     connect(access.meetingId)
   } catch (error) {
@@ -418,6 +443,7 @@ async function handleLegacyArchiveSelect(event: Event) {
   legacyBrowserArchive.value = null
   legacyConferences.value = []
   selectedLegacyId.value = ''
+  legacyProgress.value = ''
   if (selected.size > MAX_LEGACY_ARCHIVE_BYTES) {
     problem.value = '旧版归档文件不能超过 100 MB。'
     return
@@ -432,7 +458,7 @@ async function handleLegacyArchiveSelect(event: Event) {
     if (legacyController !== controller || snapshot.value || mode.value !== 'import') return
     if (caps.legacyImport === 'client') {
       const { inspectLegacyArchiveInBrowser } = await import('./legacy-browser')
-      const result = await inspectLegacyArchiveInBrowser(selected)
+      const result = await inspectLegacyArchiveInBrowser(selected, controller.signal)
       if (legacyController !== controller || snapshot.value || mode.value !== 'import') return
       legacyFile.value = selected
       legacyBrowserArchive.value = result.archive
@@ -493,7 +519,15 @@ async function confirmLegacyImport() {
     const browserArchive = legacyBrowserArchive.value
     if (browserArchive) {
       const { importLegacyConferenceFromBrowser } = await import('./legacy-browser')
-      imported = await importLegacyConferenceFromBrowser(browserArchive, selectedLegacyId.value, controller.signal)
+      legacyProgress.value = '正在创建委员会…'
+      imported = await importLegacyConferenceFromBrowser(browserArchive, selectedLegacyId.value, {
+        signal: controller.signal,
+        onProgress: (uploaded, total, fileName) => {
+          if (legacyController === controller) {
+            legacyProgress.value = `正在上传资料（${uploaded}/${total}）：${fileName}`
+          }
+        },
+      })
     } else {
       const signal = typeof AbortSignal.any === 'function'
         ? AbortSignal.any([controller.signal, AbortSignal.timeout(LEGACY_IMPORT_TIMEOUT_MS)])
@@ -540,6 +574,7 @@ async function confirmLegacyImport() {
     if (legacyController === controller) {
       legacyController = null
       accessBusy.value = false
+      legacyProgress.value = ''
     }
   }
 }
@@ -844,8 +879,10 @@ function hasActiveClock(): boolean {
 onMounted(() => {
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
+  window.addEventListener('pagehide', onPageHide)
+  window.addEventListener('pageshow', onPageShow)
   void loadCapabilities().then((caps) => { capabilities.value = caps })
-  if (meetingId.value) connect(meetingId.value)
+  if (meetingId.value && navigator.onLine !== false) connect(meetingId.value)
   let idleTicks = 0
   clockInterval = window.setInterval(() => {
     if (hasActiveClock()) {
@@ -904,6 +941,8 @@ onUnmounted(() => {
   legacyController = null
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
+  window.removeEventListener('pagehide', onPageHide)
+  window.removeEventListener('pageshow', onPageShow)
   window.clearInterval(clockInterval)
   window.clearInterval(deviceInterval)
 })
@@ -1259,6 +1298,8 @@ onUnmounted(() => {
             <ul v-if="selectedLegacyConference?.warnings.length" class="hint legacy-warnings" aria-label="导入预检提示">
               <li v-for="(warning, idx) in selectedLegacyConference.warnings" :key="idx">{{ warning }}</li>
             </ul>
+            <p v-if="retentionNotice" class="hint">{{ retentionNotice }}</p>
+            <p v-if="legacyProgress" class="hint" role="status">{{ legacyProgress }}</p>
             <button class="button button--primary" type="submit" :disabled="accessBusy || legacyBusy || !selectedLegacyId">
               {{ accessBusy ? '正在导入…' : '导入并创建委员会' }} <span class="material-icons" aria-hidden="true">keyboard_arrow_right</span>
             </button>

@@ -6,7 +6,7 @@ import { assertUnifiedVersions } from '../common/release-meta.mjs';
 const modernRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
- * 读取指定根目录下三份清单与两份锁文件并校验版本号一致性。
+ * 读取指定根目录下四份清单与三份锁文件并校验版本号一致性。
  * @param {string} rootDir
  * @param {string} [tag]
  * @param {{ requireTag?: boolean }} [options]
@@ -27,12 +27,12 @@ export async function verifyWorkspaceVersions(rootDir = modernRoot, tag, options
       desktop: desktopPkg.version,
       cloudDesktop: cloudPkg.version,
       cloudflare: cfPkg.version,
-      modernLock: modernLock.version,
-      modernLockRoot: modernLock.packages?.['']?.version,
-      desktopLock: desktopLock.version,
-      desktopLockRoot: desktopLock.packages?.['']?.version,
-      cloudflareLock: cfLock.version,
-      cloudflareLockRoot: cfLock.packages?.['']?.version,
+      modernLock: modernLock.version ?? null,
+      modernLockRoot: modernLock.packages?.['']?.version ?? null,
+      desktopLock: desktopLock.version ?? null,
+      desktopLockRoot: desktopLock.packages?.['']?.version ?? null,
+      cloudflareLock: cfLock.version ?? null,
+      cloudflareLockRoot: cfLock.packages?.['']?.version ?? null,
     },
     tag,
     options,
