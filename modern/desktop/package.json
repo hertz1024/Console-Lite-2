@@ -8,8 +8,10 @@
   "scripts": {
     "start": "electron .",
     "package": "node package.mjs",
+    "package:installer": "node package.mjs --installer",
     "start:cloud": "electron ../cloud-desktop",
-    "package:cloud": "node package.mjs cloud"
+    "package:cloud": "node package.mjs cloud",
+    "package:cloud:installer": "node package.mjs cloud --installer"
   },
   "devDependencies": {
     "@electron/fuses": "^2.1.3",

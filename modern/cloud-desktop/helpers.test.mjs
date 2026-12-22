@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  isAllowedNavigation, isLauncherFrameUrl, MAX_RECORD_BYTES, normalizeDefaultOrigin, validateRecordContents,
+  isAllowedNavigation, isLauncherFrameUrl, MAX_RECORD_BYTES, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
 } from './helpers.mjs';
 
 test('validateRecordContents accepts Uint8Array slices and preserves exact byteOffset/byteLength', () => {
@@ -87,4 +87,22 @@ test('normalizeDefaultOrigin accepts root HTTPS and loopback HTTP origins and re
   assert.throws(() => normalizeDefaultOrigin('https://user:pass@console.example.org/'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
   assert.throws(() => normalizeDefaultOrigin('not-a-url'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
   assert.throws(() => normalizeDefaultOrigin(12345), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+});
+
+test('parseSavedConnection keeps only non-empty known string keys and drops blank or polluted properties', () => {
+  assert.deepEqual(
+    parseSavedConnection({
+      endpoint: ' https://console.example.org/ ',
+      controller: 'https://console.example.org/#meeting=123',
+      projector: '   ',
+      unknown: 'ignored',
+    }),
+    {
+      endpoint: 'https://console.example.org/',
+      controller: 'https://console.example.org/#meeting=123',
+    },
+  );
+  assert.deepEqual(parseSavedConnection({ endpoint: '   ', controller: 123 }), {});
+  assert.deepEqual(parseSavedConnection(null), {});
+  assert.deepEqual(parseSavedConnection(['https://a.example']), {});
 });

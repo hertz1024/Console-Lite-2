@@ -88,3 +88,21 @@ export function normalizeDefaultOrigin(value) {
   }
   return `${url.origin}/`;
 }
+
+/**
+ * 清洗本地保存的 connection.json，仅保留非空白合法字符串的已知连接键，防止脏值或原型键污染。
+ * @param {unknown} raw
+ * @returns {{ endpoint?: string, controller?: string, projector?: string }}
+ */
+export function parseSavedConnection(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result = {};
+  for (const key of ['endpoint', 'controller', 'projector']) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
+    if (typeof value === 'string' && value.trim()) {
+      result[key] = value.trim();
+    }
+  }
+  return result;
+}

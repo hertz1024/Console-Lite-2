@@ -24,8 +24,10 @@
     "build:desktop": "node local/build.mjs --desktop",
     "start:desktop": "npm run start --prefix desktop",
     "package:desktop": "npm run package --prefix desktop",
+    "package:desktop:installer": "npm run package:installer --prefix desktop",
     "start:cloud-desktop": "npm run start:cloud --prefix desktop",
     "package:cloud-desktop": "npm run package:cloud --prefix desktop",
+    "package:cloud-desktop:installer": "npm run package:cloud:installer --prefix desktop",
     "test:desktop": "node --test desktop/documents.test.mjs desktop/helpers.test.mjs && node desktop/smoke.mjs"
   },
   "dependencies": {

@@ -6,34 +6,70 @@ import { assertUnifiedVersions } from '../common/release-meta.mjs';
 const modernRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
- * 读取指定根目录下三份清单并校验版本号一致性。
+ * 读取指定根目录下三份清单与两份锁文件并校验版本号一致性。
  * @param {string} rootDir
  * @param {string} [tag]
+ * @param {{ requireTag?: boolean }} [options]
  */
-export async function verifyWorkspaceVersions(rootDir = modernRoot, tag) {
-  const [modernPkg, desktopPkg, cloudPkg] = await Promise.all([
+export async function verifyWorkspaceVersions(rootDir = modernRoot, tag, options = {}) {
+  const [modernPkg, desktopPkg, cloudPkg, modernLock, desktopLock] = await Promise.all([
     readFile(resolve(rootDir, 'package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'desktop/package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'cloud-desktop/package.json'), 'utf8').then(JSON.parse),
+    readFile(resolve(rootDir, 'package-lock.json'), 'utf8').then(JSON.parse),
+    readFile(resolve(rootDir, 'desktop/package-lock.json'), 'utf8').then(JSON.parse),
   ]);
   return assertUnifiedVersions(
-    { modern: modernPkg.version, desktop: desktopPkg.version, cloudDesktop: cloudPkg.version },
+    {
+      modern: modernPkg.version,
+      desktop: desktopPkg.version,
+      cloudDesktop: cloudPkg.version,
+      modernLock: modernLock.version,
+      modernLockRoot: modernLock.packages?.['']?.version,
+      desktopLock: desktopLock.version,
+      desktopLockRoot: desktopLock.packages?.['']?.version,
+    },
     tag,
+    options,
   );
 }
 
 /**
- * 解析命令行中的 --tag 参数。
+ * 解析命令行参数，支持 --tag=<val> / --tag <val> 与 --require-tag，拒绝缺值与未知参数。
  * @param {string[]} argv
- * @returns {string | undefined}
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{ tag: string | undefined, requireTag: boolean }}
  */
-export function parseTagArg(argv) {
+export function parseVerifyArgs(argv, env = process.env) {
+  let tag;
+  let tagExplicit = false;
+  let requireTag = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg.startsWith('--tag=')) return arg.slice('--tag='.length);
-    if (arg === '--tag' && i + 1 < argv.length) return argv[i + 1];
+    if (arg === '--require-tag') {
+      requireTag = true;
+      continue;
+    }
+    if (arg.startsWith('--tag=')) {
+      tag = arg.slice('--tag='.length);
+      tagExplicit = true;
+      continue;
+    }
+    if (arg === '--tag') {
+      if (i + 1 >= argv.length) throw new Error('Missing value for --tag.');
+      tag = argv[++i];
+      tagExplicit = true;
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}`);
   }
-  return process.env.RELEASE_TAG || undefined;
+  if (!tagExplicit && env.RELEASE_TAG !== undefined) {
+    tag = env.RELEASE_TAG;
+  }
+  if (tagExplicit && tag === '') {
+    throw new Error('Option --tag cannot be empty.');
+  }
+  return { tag, requireTag };
 }
 
 function isDirectRun() {
@@ -45,7 +81,7 @@ function isDirectRun() {
 }
 
 if (isDirectRun()) {
-  const tag = parseTagArg(process.argv.slice(2));
-  const result = await verifyWorkspaceVersions(modernRoot, tag);
+  const { tag, requireTag } = parseVerifyArgs(process.argv.slice(2));
+  const result = await verifyWorkspaceVersions(modernRoot, tag, { requireTag });
   console.log(JSON.stringify(result));
 }

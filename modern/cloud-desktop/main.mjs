@@ -2,7 +2,9 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, scree
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isAllowedNavigation, isLauncherFrameUrl, normalizeDefaultOrigin, validateRecordContents } from './helpers.mjs';
+import {
+  isAllowedNavigation, isLauncherFrameUrl, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
+} from './helpers.mjs';
 
 const title = 'Console Lite Cloud';
 const launcher = fileURLToPath(new URL('./launcher.html', import.meta.url));
@@ -16,6 +18,7 @@ const settingsPath = join(app.getPath('userData'), 'connection.json');
 const buildConfigPath = fileURLToPath(new URL('./build-config.json', import.meta.url));
 const settings = {};
 let defaultOrigin = '';
+let initialized = false;
 let settingsWrites = Promise.resolve();
 let controller;
 let projector;
@@ -242,7 +245,7 @@ const fromLauncher = (event) => event.sender === controller?.webContents
   && event.senderFrame === event.sender.mainFrame
   && isLauncherFrameUrl(event.senderFrame?.url, launcher);
 ipcMain.handle('cloud:current', (event) => fromLauncher(event)
-  ? { endpoint: settings.endpoint || defaultOrigin, defaultOrigin, problem }
+  ? { endpoint: settings.endpoint || '', defaultOrigin, problem }
   : null);
 ipcMain.handle('cloud:connect', (event, value) => fromLauncher(event) ? connect(value) : null);
 ipcMain.handle('cloud:save-record', async (event, path, name, contents) => {
@@ -312,24 +315,26 @@ async function startWindow() {
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.whenReady().then(async () => {
-    try {
-      const built = JSON.parse(await readFile(buildConfigPath, 'utf8'));
-      defaultOrigin = normalizeDefaultOrigin(built?.defaultOrigin);
-    } catch {
-      defaultOrigin = '';
-    }
-    if (!app.isPackaged && process.env.CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN) {
+    if (app.isPackaged) {
+      try {
+        const built = JSON.parse(await readFile(buildConfigPath, 'utf8'));
+        defaultOrigin = normalizeDefaultOrigin(built?.defaultOrigin);
+      } catch {
+        defaultOrigin = '';
+      }
+    } else if (process.env.CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN) {
       try {
         defaultOrigin = normalizeDefaultOrigin(process.env.CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN);
       } catch {
-        // 开发环境环境变量畸形时安全忽略，回退为空默认地址
+        defaultOrigin = '';
       }
     }
     try {
-      Object.assign(settings, JSON.parse(await readFile(settingsPath, 'utf8')));
+      Object.assign(settings, parseSavedConnection(JSON.parse(await readFile(settingsPath, 'utf8'))));
     } catch {
       // First launch has no saved endpoint.
     }
+    initialized = true;
     makeMenu();
     screen.on('display-added', makeMenu);
     screen.on('display-removed', makeMenu);
@@ -337,6 +342,6 @@ else {
     await startWindow();
   });
   app.on('second-instance', () => controller?.focus());
-  app.on('activate', () => { if (!controller) void startWindow(); });
+  app.on('activate', () => { if (initialized && !controller) void startWindow(); });
   app.on('window-all-closed', () => { if (!isMac) app.quit(); });
 }

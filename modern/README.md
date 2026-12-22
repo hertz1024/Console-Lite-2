@@ -23,7 +23,7 @@ npm run start:desktop
 - **表决历史**　可准备多项具名表决。每轮保存开票时的席位名单和封票结果。在「轮次」里选中记录，再点右上角投影按钮上屏。「补录上一轮」沿用上一轮席位和票态，「重新表决」按最新出席名单以空票开始。准备另一轮时，投影继续显示已发布的轮次。
 - **计票口径**　支持按出席席位或出席并投票者计算过半数、三分之二，也支持指定赞成票数和仅计票。按出席并投票者计算时，分母只计赞成和反对。打开本地版 v1／v2 的会议时，有票的旧议题导入为一轮可继续计票的记录，保留原门槛。
 
-运行 `npm run package:desktop` 将当前平台的程序打包到 `dist/desktop/`。传入 `--installer` 或设置 `CONSOLE_LITE_BUILD_INSTALLER=1` 时，Windows 会额外使用 NSIS 生成免管理员安装包（`*-setup.exe`，自动注册 `.clmeeting` 双击关联），macOS 会额外使用 `hdiutil` 生成带 `/Applications` 快捷方式的 `.dmg`。GitHub Actions 为 Windows x64、Apple Silicon 和 Intel Mac 配置了测试与 Tag 触发的自动化 Release 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）。当前公开构建暂未接入商业签名证书与 Apple 公证（macOS 使用临时签名，预留 `APPLE_SIGN_IDENTITY`、`APPLE_NOTARY_*` 与 `WINDOWS_SIGN_PFX` 环境变量以便日后接入）。
+运行 `npm run package:desktop` 将当前平台的程序打包为便携 `.zip` 到 `dist/desktop/`；运行 `npm run package:desktop:installer`（或设置 `CONSOLE_LITE_BUILD_INSTALLER=1`）时，Windows 会额外使用 NSIS 生成免管理员安装包（`*-setup.exe`，自动注册 `.clmeeting` 双击关联），macOS 会额外使用 `hdiutil` 生成带 `/Applications` 快捷方式的 `.dmg`。GitHub Actions 为 Windows x64、Apple Silicon 和 Intel Mac 配置了测试与 Tag 触发的自动化 Release 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）。当前公开构建暂未接入商业签名证书与 Apple 公证（macOS 使用临时签名，`modern/desktop/package.mjs` 已预留 `APPLE_SIGN_IDENTITY`、`APPLE_NOTARY_*` 与 `WINDOWS_SIGN_PFX` 签名与公证钩子以便日后接入）。
 
 ## 便携 HTML
 
@@ -44,7 +44,7 @@ npm run build:cloud
 npm start
 ```
 
-另开终端运行 `npm ci --prefix desktop` 和 `npm run start:cloud-desktop`。同机演练时填入 `http://127.0.0.1:3000`，会场多设备连接实际部署的 HTTPS 地址。运行 `npm run package:cloud-desktop` 会把当前平台的云端应用打包到 `dist/cloud-desktop/`（设置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://...` 可在打包期注入首次启动默认云端地址，同时始终允许用户在启动器切换到自建私服；设置 `CONSOLE_LITE_BUILD_INSTALLER=1` 可同时生成安装包）。
+另开终端运行 `npm ci --prefix desktop` 和 `npm run start:cloud-desktop`。同机演练时填入 `http://127.0.0.1:3000`，会场多设备连接实际部署的 HTTPS 地址。运行 `npm run package:cloud-desktop` 会把当前平台的云端应用打包为便携 `.zip` 到 `dist/cloud-desktop/`，运行 `npm run package:cloud-desktop:installer`（或设置 `CONSOLE_LITE_BUILD_INSTALLER=1`）会额外生成安装包；设置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://...` 可在打包期注入首次启动默认云端地址，同时始终允许用户在启动器切换到自建私服或一键切回默认云端地址。
 
 当前云端支持委员会创建与旧版 `.tar` 归档直接导入、角色邀请、席位三态点名（含拼音排序）与稳定席位改名、批量逐席独立入场、多份具名发言名单与联动计时（含拼音 Trie 补全、拖拽重排与行内改名）、多独立计时器与搜索过滤、多轮表决（含按票态分组视图）、PDF／Markdown／图片资料投影与原地覆盖替换和原文件下载、正式投影、重连、撤销、恢复、整场备份与永久删除。选择计时器、发言名单或资料上屏后，启停计时、推进发言、翻页、滚屏与原地替换会实时更新投影。更改计时名称或时长后需重新发布。断线时投影保留上次确认画面并标注连接中断，重新连接后同步服务器状态。
 

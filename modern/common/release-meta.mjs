@@ -1,7 +1,7 @@
-const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
 /**
- * 校验字符串是否符合项目支持的 SemVer 版本格式（允许预发布后缀，不含构建元数据）。
+ * 校验字符串是否严格符合 SemVer 2.0.0（允许预发布后缀且禁止数字段前导零，不含构建元数据）。
  * @param {unknown} value
  * @returns {value is string}
  */
@@ -22,8 +22,9 @@ export function isPrereleaseVersion(version) {
 }
 
 /**
- * 将 SemVer 版本号转换为 Windows 资源信息（VIProductVersion）所需的四段纯数字格式 X.Y.Z.W。
- * 预发布版会取末段纯数字作为第四段（例如 2.0.0-rc.1 -> 2.0.0.1），正式版第四段为 0。
+ * 将 SemVer 版本号转换为 Windows 资源信息（VIProductVersion）所需的四段纯数字格式 X.Y.Z.0。
+ * 第四段固定为 0，避免预发布版（如 2.0.0-rc.1）的 PE 数字版本高于正式版（2.0.0）导致倒挂；
+ * 完整预发布版本字符串保留在 FileVersion / ProductVersion / DisplayVersion 字段中。
  * @param {string} version
  * @returns {string}
  */
@@ -35,52 +36,54 @@ export function semverToWindowsVersion(version) {
   const major = Number(match[1]);
   const minor = Number(match[2]);
   const patch = Number(match[3]);
-  const prerelease = match[4] ?? '';
-  let revision = 0;
-  if (prerelease) {
-    const parts = prerelease.split('.');
-    const tail = parts[parts.length - 1];
-    if (/^\d+$/.test(tail)) {
-      revision = Number(tail);
-    }
-  }
-  for (const part of [major, minor, patch, revision]) {
+  for (const part of [major, minor, patch]) {
     if (!Number.isInteger(part) || part < 0 || part > 65535) {
       throw new Error(`Version component out of Windows VIProductVersion range (0-65535): ${version}`);
     }
   }
-  return `${major}.${minor}.${patch}.${revision}`;
+  return `${major}.${minor}.${patch}.0`;
 }
 
 /**
- * 断言 modern、本地桌面版与云端桌面版三份清单版本号完全一致，并可选校验 Git Tag。
- * @param {{ modern: unknown, desktop: unknown, cloudDesktop: unknown }} versions
+ * 断言 modern、本地桌面版、云端桌面版及锁文件版本号完全一致，并严格校验可选或必选 Git Tag（禁止前后空白）。
+ * @param {{ modern: unknown, desktop: unknown, cloudDesktop: unknown, modernLock?: unknown, modernLockRoot?: unknown, desktopLock?: unknown, desktopLockRoot?: unknown }} versions
  * @param {string} [tag]
+ * @param {{ requireTag?: boolean }} [options]
  * @returns {{ version: string, prerelease: boolean, windowsVersion: string }}
  */
-export function assertUnifiedVersions(versions, tag) {
+export function assertUnifiedVersions(versions, tag, options = {}) {
   const entries = [
     ['modern/package.json', versions?.modern],
     ['modern/desktop/package.json', versions?.desktop],
     ['modern/cloud-desktop/package.json', versions?.cloudDesktop],
   ];
+  if (versions?.modernLock !== undefined) entries.push(['modern/package-lock.json (version)', versions.modernLock]);
+  if (versions?.modernLockRoot !== undefined) entries.push(['modern/package-lock.json (packages[""].version)', versions.modernLockRoot]);
+  if (versions?.desktopLock !== undefined) entries.push(['modern/desktop/package-lock.json (version)', versions.desktopLock]);
+  if (versions?.desktopLockRoot !== undefined) entries.push(['modern/desktop/package-lock.json (packages[""].version)', versions.desktopLockRoot]);
+
   for (const [label, value] of entries) {
     if (!isValidSemver(value)) {
       throw new Error(`${label} has invalid version: ${String(value)}`);
     }
   }
   const version = /** @type {string} */ (versions.modern);
-  if (versions.desktop !== version || versions.cloudDesktop !== version) {
-    throw new Error(
-      `Version mismatch across manifests: modern=${versions.modern}, desktop=${versions.desktop}, cloudDesktop=${versions.cloudDesktop}`,
-    );
-  }
-  if (tag !== undefined && tag !== '') {
-    const trimmed = String(tag).trim();
-    if (!trimmed.startsWith('v') || trimmed.slice(1) !== version) {
-      throw new Error(`Release tag "${trimmed}" does not match package version "v${version}".`);
+  for (const [label, value] of entries.slice(1)) {
+    if (value !== version) {
+      throw new Error(`Version mismatch: ${label}=${value}, expected ${version}`);
     }
   }
+
+  const hasTag = tag !== undefined && tag !== '';
+  if (options.requireTag && !hasTag) {
+    throw new Error('Release tag is required when --require-tag is enabled.');
+  }
+  if (hasTag) {
+    if (typeof tag !== 'string' || tag !== `v${version}`) {
+      throw new Error(`Release tag ${JSON.stringify(tag)} does not strictly match "v${version}".`);
+    }
+  }
+
   return {
     version,
     prerelease: isPrereleaseVersion(version),
@@ -156,7 +159,8 @@ export function formatReleaseNotes(version) {
     '所有发布产物均附带 `SHA256SUMS.txt` 校验清单：',
     '',
     '- **Windows PowerShell**：`Get-FileHash <文件名> -Algorithm SHA256` 并对照 `SHA256SUMS.txt`',
-    '- **macOS / Linux**：`shasum -a 256 -c SHA256SUMS.txt --ignore-missing`',
+    '- **macOS**：`shasum -a 256 --ignore-missing -c SHA256SUMS.txt`',
+    '- **Linux**：`sha256sum --ignore-missing -c SHA256SUMS.txt`',
     '',
   ].join('\n');
 }

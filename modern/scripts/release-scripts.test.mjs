@@ -5,33 +5,53 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { expectedReleaseFiles } from '../common/release-meta.mjs';
 import { prepareReleaseAssets } from './prepare-release.mjs';
+import { parseVerifyArgs } from './verify-version.mjs';
 
-test('prepareReleaseAssets validates all 13 files, writes SHA256SUMS.txt and release notes', async () => {
+test('prepareReleaseAssets validates all 13 files, writes SHA256SUMS.txt, notes and manifest', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'console-lite-release-test-'));
   try {
     const version = '2.0.0-rc.1';
     for (const file of expectedReleaseFiles(version)) {
       await writeFile(join(workDir, file), `payload:${file}\n`, 'utf8');
     }
-    const notesPath = join(workDir, 'release-notes.md');
-    const summary = await prepareReleaseAssets({ dir: workDir, version, outNotes: notesPath });
-    assert.equal(summary.count, 13);
-    assert.equal(summary.prerelease, true);
+    const notesPath = join(workDir, '..', 'console-lite-test-notes.md');
+    const manifestPath = join(workDir, '..', 'console-lite-test-manifest.txt');
+    try {
+      const summary = await prepareReleaseAssets({
+        dir: workDir,
+        version,
+        outNotes: notesPath,
+        outManifest: manifestPath,
+      });
+      assert.equal(summary.count, 13);
+      assert.equal(summary.prerelease, true);
+      assert.equal(summary.assetPaths.length, 14);
 
-    const sums = await readFile(join(workDir, 'SHA256SUMS.txt'), 'utf8');
-    const lines = sums.trim().split('\n');
-    assert.equal(lines.length, 13);
-    for (const line of lines) {
-      assert.match(line, /^[0-9a-f]{64}  Console-Lite/);
+      const sums = await readFile(join(workDir, 'SHA256SUMS.txt'), 'utf8');
+      const lines = sums.trim().split('\n');
+      assert.equal(lines.length, 13);
+      const expectedSorted = expectedReleaseFiles(version).sort();
+      lines.forEach((line, index) => {
+        assert.match(line, /^[0-9a-f]{64}  Console-Lite/);
+        assert.ok(line.endsWith(`  ${expectedSorted[index]}`));
+      });
+
+      const manifestLines = (await readFile(manifestPath, 'utf8')).trim().split('\n');
+      assert.equal(manifestLines.length, 14);
+      assert.ok(manifestLines[manifestLines.length - 1].endsWith('SHA256SUMS.txt'));
+
+      const notes = await readFile(notesPath, 'utf8');
+      assert.match(notes, /# Console Lite v2\.0\.0-rc\.1/);
+    } finally {
+      await rm(notesPath, { force: true });
+      await rm(manifestPath, { force: true });
     }
-    const notes = await readFile(notesPath, 'utf8');
-    assert.match(notes, /# Console Lite v2\.0\.0-rc\.1/);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
 });
 
-test('prepareReleaseAssets fails when any required artifact is missing or empty', async () => {
+test('prepareReleaseAssets rejects missing, empty and unexpected files', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'console-lite-release-missing-'));
   try {
     const version = '2.0.0-rc.1';
@@ -49,7 +69,23 @@ test('prepareReleaseAssets fails when any required artifact is missing or empty'
       () => prepareReleaseAssets({ dir: workDir, version }),
       /Missing or empty release artifacts: Console-Lite-Local\.html/,
     );
+
+    await writeFile(join(workDir, files[files.length - 1]), 'ok', 'utf8');
+    await writeFile(join(workDir, 'release-notes.md'), 'stray', 'utf8');
+    await assert.rejects(
+      () => prepareReleaseAssets({ dir: workDir, version }),
+      /Unexpected files in release directory: release-notes\.md/,
+    );
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('parseVerifyArgs validates flags and rejects empty or unknown options', () => {
+  assert.deepEqual(parseVerifyArgs(['--tag=v2.0.0-rc.1', '--require-tag'], {}), { tag: 'v2.0.0-rc.1', requireTag: true });
+  assert.deepEqual(parseVerifyArgs(['--tag', 'v2.0.0'], {}), { tag: 'v2.0.0', requireTag: false });
+  assert.deepEqual(parseVerifyArgs(['--require-tag'], { RELEASE_TAG: 'v2.0.0-rc.1' }), { tag: 'v2.0.0-rc.1', requireTag: true });
+  assert.throws(() => parseVerifyArgs(['--tag='], {}), /cannot be empty/);
+  assert.throws(() => parseVerifyArgs(['--tag'], {}), /Missing value/);
+  assert.throws(() => parseVerifyArgs(['--unknown'], {}), /Unknown argument/);
 });
