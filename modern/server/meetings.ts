@@ -4,7 +4,7 @@ import { estimatePdfPageCount, readLegacyTarBytesAsync } from '../common/legacy-
 import { transaction } from './database.js';
 import { maxMeetingFileBytes, maxMeetingFileCount, maxPdfPages, validateUpload } from './files.js';
 import {
-  accessRequired, AppError, applyCommand, defaultTimer, getAttendance, normalizeSeats, normalizeTimers,
+  accessRequired, AppError, applyCommand, defaultTimer, formatScopedInviteToken, getAttendance, normalizeSeats, normalizeTimers,
   pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
   type BatchInviteRequest, type CommandRequest, type InvitationDetails, type InvitationRequest, type MeetingFile, type PublishedFile,
   type Role, type Seat, type Snapshot, type SpeakerList, type StandaloneTimer, type Timer,
@@ -349,7 +349,7 @@ function inviteDetails(row: InviteRow, seats: Seat[]): InvitationDetails {
 async function issueInvite(client: PoolClient, meeting: MeetingRow, invitation: InvitationRequest) {
   if (meeting.archived_at) throw archivedMeeting();
   const seats = normalizeSeats(meeting.seats);
-  const token = newSecret();
+  const token = formatScopedInviteToken(meeting.id, newSecret());
   let seatId: string | null = null;
   let seatName: string | null = null;
   if (invitation.role === 'voter') {
@@ -422,7 +422,7 @@ export async function createBatchInvites(pool: Pool, meetingId: string, grantTok
 
     const seatIds = targets.map((seat) => seat.id);
     const seatNames = targets.map((seat) => seat.name);
-    const tokens = targets.map(() => newSecret());
+    const tokens = targets.map(() => formatScopedInviteToken(meetingId, newSecret()));
     const tokenHashes = tokens.map((token) => digest(token));
     const tokenBySeatId = new Map(targets.map((seat, index) => [seat.id, tokens[index]!]));
 

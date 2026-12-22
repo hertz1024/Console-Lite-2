@@ -222,6 +222,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
 
   app.use('/api', (request, response, next) => {
     response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Console-Realtime', 'sse');
     const origin = request.get('origin');
     const protocol = options.secureCookies ? 'https' : request.protocol;
     const validHost = normalizedWebOrigin ? undefined : parseHostHeader(request.get('host'));
@@ -236,7 +237,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
   app.get('/api/health', async (_request, response) => {
     try {
       await pool.query('select 1');
-      response.json({ status: 'ok' });
+      response.json({ status: 'ok', realtime: 'sse', legacyImport: 'server' });
     } catch {
       response.status(503).json({ status: 'unavailable' });
     }

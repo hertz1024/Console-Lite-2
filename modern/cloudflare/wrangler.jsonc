@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "console-lite-cloud",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "../dist/cloud",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/", "/index.html"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MEETINGS",
+        "class_name": "MeetingDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MeetingDurableObject"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "FILES",
+      "bucket_name": "console-lite-files"
+    }
+  ],
+  "vars": {
+    "INACTIVE_RETENTION_DAYS": "30",
+    "ARCHIVED_RETENTION_DAYS": "14"
+  }
+}

@@ -35,7 +35,28 @@ export const createBatchInvitesBody = z.strictObject({
   skipJoined: z.boolean().optional(),
 }).refine((value) => value.scope !== 'selected' || (value.seatIds !== undefined && value.seatIds.length > 0));
 const secret = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-export const redeemInviteBody = z.strictObject({ token: secret, attempt: secret.optional() });
+export const INVITE_TOKEN_RE = /^(?:[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}\.)?[A-Za-z0-9_-]{43}$/i;
+const inviteToken = z.string().regex(INVITE_TOKEN_RE);
+
+/**
+ * 生成携带会议 ID 前缀的一次性邀请令牌，支持边缘无全局表路由并向后兼容旧 43 位令牌。
+ */
+export function formatScopedInviteToken(meetingId: string, tokenSecret: string): string {
+  return `${meetingId.toLowerCase()}.${tokenSecret}`;
+}
+
+/**
+ * 从自包含邀请令牌中解析目标会议 UUID；若为旧版无前缀令牌则返回 null。
+ */
+export function parseInviteMeetingId(token: string): string | null {
+  const dot = token.indexOf('.');
+  if (dot <= 0) return null;
+  const candidate = token.slice(0, dot).toLowerCase();
+  const parsed = id.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+export const redeemInviteBody = z.strictObject({ token: inviteToken, attempt: secret.optional() });
 export const recoverMeetingBody = z.strictObject({ recoveryKey: secret, attempt: secret.optional() });
 export const uploadFileQuery = z.strictObject({
   name: label,
@@ -50,6 +71,41 @@ const revision = z.number().int().min(0).max(2_147_483_647);
 const positiveDurationMs = z.number().int().min(1_000).max(86_400_000);
 const totalDurationMs = z.number().int().min(0).max(86_400_000).refine((value) => value === 0 || value >= 1_000);
 export const voteRoundNumber = z.number().int().positive();
+
+export const structuredImportBody = z.strictObject({
+  title: label,
+  seats: z.array(z.strictObject({
+    name: label,
+    present: z.boolean(),
+  })).max(listLimit).refine((items) => new Set(items.map((item) => item.name)).size === items.length),
+  timers: z.array(z.strictObject({
+    label,
+    durationMs: positiveDurationMs,
+    remainingMs: z.number().int().min(0).max(86_400_000),
+  })).max(100),
+  speakerLists: z.array(z.strictObject({
+    name: label,
+    entries: z.array(label).max(listLimit),
+    currentIndex: z.number().int().min(0).max(listLimit),
+    eachDurationMs: positiveDurationMs,
+    eachRemainingMs: z.number().int().min(0).max(86_400_000),
+    totalDurationMs,
+    totalRemainingMs: z.number().int().min(0).max(86_400_000),
+  })).max(50),
+  votes: z.array(z.strictObject({
+    title: label,
+    target: z.number().int().min(-1).max(listLimit),
+    roundLimit: z.number().int().min(0).max(100),
+    hasActivity: z.boolean(),
+    running: z.boolean(),
+    matrix: z.array(z.strictObject({
+      name: label,
+      ballot: z.enum(ballots).nullable(),
+    })).max(listLimit).refine((items) => new Set(items.map((item) => item.name)).size === items.length),
+  })).max(100),
+  warnings: z.array(z.string().trim().min(1).max(300)).max(200).optional(),
+});
+export type StructuredImportRequest = z.infer<typeof structuredImportBody>;
 
 export const commandBody = z.strictObject({
   commandId: id,

@@ -86,6 +86,29 @@ jobs:
       - run: npm exec -- playwright install --with-deps --only-shell chromium
       - run: npm run test:cloud
 
+  cloudflare:
+    needs: [verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: modern
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            modern/package-lock.json
+            modern/cloudflare/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix cloudflare
+      - run: npm run build:cloud
+      - run: npm run check:cloudflare
+      - run: npm exec -- playwright install --with-deps --only-shell chromium
+      - run: npm run test:cloudflare
+
   local:
     needs: [verify]
     runs-on: windows-2025
@@ -241,7 +264,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [verify, local, desktop]
+    needs: [verify, cloudflare, local, desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

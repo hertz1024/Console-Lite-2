@@ -2,6 +2,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_RECORD_BYTES = 64 * 1024 * 1024;
+const CONNECTION_HASH_RE = /^#(?:invite=(?:[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}\.)?[A-Za-z0-9_-]{43}|meeting=[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})$/i;
+
+/**
+ * 校验云端客户端连接 URL 的 hash 片段：允许旧 43 位邀请令牌、带会议 UUID 前缀的自包含邀请令牌与会议 ID。
+ * @param {string} hash
+ * @returns {boolean}
+ */
+export function isValidConnectionHash(hash) {
+  return typeof hash === 'string' && (hash === '' || CONNECTION_HASH_RE.test(hash));
+}
 
 /**
  * 校验云端保存记录的二进制视图，确保仅接受非空且未超限的 Uint8Array 并返回精确切片。

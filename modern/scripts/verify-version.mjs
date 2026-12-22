@@ -12,22 +12,27 @@ const modernRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
  * @param {{ requireTag?: boolean }} [options]
  */
 export async function verifyWorkspaceVersions(rootDir = modernRoot, tag, options = {}) {
-  const [modernPkg, desktopPkg, cloudPkg, modernLock, desktopLock] = await Promise.all([
+  const [modernPkg, desktopPkg, cloudPkg, cfPkg, modernLock, desktopLock, cfLock] = await Promise.all([
     readFile(resolve(rootDir, 'package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'desktop/package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'cloud-desktop/package.json'), 'utf8').then(JSON.parse),
+    readFile(resolve(rootDir, 'cloudflare/package.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'package-lock.json'), 'utf8').then(JSON.parse),
     readFile(resolve(rootDir, 'desktop/package-lock.json'), 'utf8').then(JSON.parse),
+    readFile(resolve(rootDir, 'cloudflare/package-lock.json'), 'utf8').then(JSON.parse),
   ]);
   return assertUnifiedVersions(
     {
       modern: modernPkg.version,
       desktop: desktopPkg.version,
       cloudDesktop: cloudPkg.version,
+      cloudflare: cfPkg.version,
       modernLock: modernLock.version,
       modernLockRoot: modernLock.packages?.['']?.version,
       desktopLock: desktopLock.version,
       desktopLockRoot: desktopLock.packages?.['']?.version,
+      cloudflareLock: cfLock.version,
+      cloudflareLockRoot: cfLock.packages?.['']?.version,
     },
     tag,
     options,
