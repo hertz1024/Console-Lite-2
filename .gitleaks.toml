@@ -1,0 +1,24 @@
+title = "Console Lite gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude build outputs, lockfiles, synthetic test fixtures and vendored assets"
+paths = [
+  '''modern/dist/''',
+  '''modern/node_modules/''',
+  '''modern/desktop/node_modules/''',
+  '''modern/cloudflare/node_modules/''',
+  '''modern/cloudflare/\.wrangler/''',
+  '''modern/common/visual-baselines/''',
+  '''fonts/''',
+  '''images/''',
+  '''package-lock\.json$''',
+]
+regexes = [
+  '''postgres://postgres(:postgres)?@127\.0\.0\.1''',
+  '''postgresql://console_lite_test@127\.0\.0\.1''',
+  '''console-lite-qa''',
+  '''ALLOW_TEST_RETENTION''',
+]

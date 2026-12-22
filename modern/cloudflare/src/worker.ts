@@ -344,7 +344,7 @@ function parseQueryObject(searchParams: URLSearchParams): Record<string, string>
 }
 
 function apiJson(data: unknown, origin: string, status = 200, extraHeaders?: Record<string, string>): Response {
-  const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8', ...(extraHeaders ?? {}) });
+  const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
   applySecurityHeaders(headers, origin, true);
   return new Response(JSON.stringify(data), { status, headers });
 }

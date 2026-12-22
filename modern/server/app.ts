@@ -232,7 +232,28 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     }
     next();
   });
-  app.use('/api', express.json({ limit: '256kb' }));
+  app.use('/api', (request, _response, next) => {
+    const method = request.method.toUpperCase();
+    // 与 Cloudflare Worker 对齐：排除二进制上传及不读体的 reissue 端点，兼容 Express 默认大小写不敏感与末尾斜杠
+    const isBinaryOrBodyless = /^(?:\/meetings\/import-legacy|\/meetings\/[^/]+\/files(?:\/[^/]+)?|\/meetings\/[^/]+\/invites\/[^/]+\/reissue)\/?$/i.test(request.path);
+    if ((method === 'POST' || method === 'PUT') && !isBinaryOrBodyless) {
+      const lengthHeader = request.get('content-length');
+      const length = lengthHeader !== undefined && /^\d+$/.test(lengthHeader.trim()) ? Number(lengthHeader.trim()) : 0;
+      const hasBody = length > 0 || Boolean(request.get('transfer-encoding'));
+      const rawType = (request.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+      if (hasBody && rawType !== 'application/json' && !rawType.endsWith('+json')) {
+        throw new AppError(415, 'INVALID_REQUEST', '请求必须使用 application/json 格式。');
+      }
+    }
+    next();
+  });
+  app.use('/api', express.json({
+    limit: '256kb',
+    type: (request) => {
+      const rawType = (request.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+      return rawType === 'application/json' || rawType.endsWith('+json');
+    },
+  }));
 
   app.get('/api/health', async (_request, response) => {
     try {

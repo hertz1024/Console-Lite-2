@@ -60,6 +60,10 @@ jobs:
           cache-dependency-path: modern/package-lock.json
       - run: npm ci
       - run: npm run verify:version
+      - run: npm run lint
+      - run: npm run lint:deadcode
+      - run: npm run audit:electron
+      - run: npm run audit:deps
       - run: npm run check
       - run: npm run test:common
       - run: node --test local/model.test.js desktop/documents.test.mjs desktop/helpers.test.mjs

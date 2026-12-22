@@ -376,6 +376,7 @@ try {
       await rm(installer, { force: true });
       execFileSync(makensis, [
         '/INPUTCHARSET', 'UTF8',
+        '/WX',
         '/V2',
         `/DPRODUCT_NAME=${manifest.productName}`,
         `/DAPP_EXE=${appExe}`,

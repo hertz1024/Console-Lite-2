@@ -241,6 +241,7 @@ function renderStage(stage, scene) {
     counters.remove();
     if (scene.file?.kind === 'markdown') {
       const container = element('div', '', 'stage-file-markdown');
+      // nosemgrep: console-lite-no-raw-html-dom (html 来自 renderSafeMarkdown 净化输出)
       container.innerHTML = scene.file.html || '';
       body.append(container);
       const ratio = typeof scene.file.scrollRatio === 'number' ? scene.file.scrollRatio : 0;
@@ -1782,6 +1783,7 @@ async function consoleApp() {
       const renderKey = `${file.localKey}:${file.frame.version ?? 1}`;
       if (fileMdPreview.dataset.renderedKey !== renderKey) {
         clearTimeout(mdScrollTimer);
+        // nosemgrep: console-lite-no-raw-html-dom (html 来自 renderSafeMarkdown 净化输出)
         fileMdPreview.innerHTML = file.frame.html || '';
         fileMdPreview.dataset.renderedKey = renderKey;
         const maxScroll = Math.max(0, fileMdPreview.scrollHeight - fileMdPreview.clientHeight);
