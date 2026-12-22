@@ -4,8 +4,6 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
-!include "StrFunc.nsh"
-${UnStrLoc}
 
 !ifndef PRODUCT_NAME
   !error "PRODUCT_NAME must be defined"
@@ -39,6 +37,10 @@ ${UnStrLoc}
 !endif
 !ifndef REGISTER_CLMEETING
   !define REGISTER_CLMEETING 0
+!endif
+!if ${REGISTER_CLMEETING} == 1
+  !include "StrFunc.nsh"
+  ${UnStrLoc}
 !endif
 
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
