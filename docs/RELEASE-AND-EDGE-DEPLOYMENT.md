@@ -2,7 +2,7 @@
 
 本文档记录 Console Lite 下一阶段生产交付、低成本边缘云端架构与自动化发版的已确认设计方案。
 
-> **当前状态**：设计共识已落盘，尚未开始业务代码改造，本地 `master`（`2212e2a`）亦尚未推送至远端。待确认启动实施后按分阶段计划推进。
+> **当前状态**：阶段一（双端自动化发版、`v2.0.0-rc.1`、NSIS/DMG 封装与默认云端地址注入）与阶段二（Cloudflare 边缘后端、双协议协商与浏览器端旧版 `.tar` 导入）代码均已完成独立审查并合入 `master`。当前仍待完成：Cloudflare 线上部署（创建生产 R2 桶、绑定域名与 `wrangler deploy`）、远端 CI 三平台实跑验收、`v2.0.0-rc.2` 升版，以及阶段三公网实机压测与 `v2.0.0` 正式发布。
 
 ## 核心决策总览
 
@@ -32,7 +32,7 @@
 
 - **直接复用的纯 TypeScript / JS 领域模块**：`modern/server/model.ts`、`votes.ts`、`files.ts`、`records.ts`、`errors.ts`、`modern/common/markdown-bytes.js`。
 - **现有私有化后端保留不动**：`modern/server/` 继续服务高校机房与自建 PostgreSQL 场景，维持全部现有测试与数据库迁移脚本。
-- **新增边缘后端目录（实施阶段创建）**：`modern/cloudflare/`，包含 `wrangler.toml`、Worker 路由入口、Meeting Durable Object 实现（SQLite Schema、事务执行、WebSocket Hibernation、Alarm 自动清理）及 R2 适配层。
+- **新增边缘后端目录**：`modern/cloudflare/`，包含 `wrangler.jsonc`、Worker 路由入口、Meeting Durable Object 实现（SQLite Schema、事务执行、WebSocket Hibernation、Alarm 自动清理）及 R2 适配层。
 
 ### 1.3 关键分布式边界处理
 
@@ -62,9 +62,9 @@
 
 ### 2.1 版本号统一与发版规则
 
-- 将 `modern/package.json`、`modern/desktop/package.json`、`modern/cloud-desktop/package.json` 统一为同一版本号。
+- 将 `modern/package.json`、`modern/desktop/package.json`、`modern/cloud-desktop/package.json` 与 `modern/cloudflare/package.json`（及对应锁文件）统一为同一版本号。
 - 首个现代版公开发布从 **`v2.0.0-rc.1`**（GitHub Pre-release）起步，覆盖现有旧版 `v1.0.6` 之上的主版本演进；经真实机器与首次发布链路验证后推进至 `v2.0.0` 正式版。
-- 发布流水线在构建前强制断言 Git Tag（去除前缀 `v`）与三份 `package.json` 中的 `version` 完全一致；Tag 包含 `-` 后缀（如 `-rc.1`）时自动将 Release 标记为 Pre-release。
+- 发布流水线在构建前强制断言 Git Tag（去除前缀 `v`）与四份 `package.json` 及三份锁文件中的 `version` 完全一致；Tag 包含 `-` 后缀（如 `-rc.1`）时自动将 Release 标记为 Pre-release。
 
 ### 2.2 打包流水线与安全加固
 

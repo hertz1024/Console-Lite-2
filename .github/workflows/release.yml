@@ -142,18 +142,20 @@ jobs:
             target: win32-x64
             executable: Console Lite-win32-x64/Console Lite.exe
             cloudExecutable: Console Lite Cloud-win32-x64/Console Lite Cloud.exe
+            rehearseCloudDb: true
           - runner: macos-15
             target: darwin-arm64
             executable: Console Lite-darwin-arm64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-arm64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
+            rehearseCloudDb: true
           - runner: macos-15-intel
             target: darwin-x64
             executable: Console Lite-darwin-x64/Console Lite.app/Contents/MacOS/Console Lite
             cloudExecutable: Console Lite Cloud-darwin-x64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
+            # Homebrew 已停止提供 Intel macOS bottle，跳过现场源码编译 PostgreSQL，改用无数据库启动烟测
+            rehearseCloudDb: false
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    env:
-      electron_config_cache: ${{ runner.temp }}/electron-cache
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: modern
@@ -174,42 +176,64 @@ jobs:
       - run: npm ci --prefix desktop
       - run: npm run build:desktop
       - run: npm run package:desktop
+        env:
+          electron_config_cache: ${{ runner.temp }}/electron-cache
       - run: npm run test:desktop
         env:
           CONSOLE_LITE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/modern/dist/desktop/${{ matrix.executable }}
       - run: npm run package:cloud-desktop
-      - run: npm run build:cloud
+        env:
+          electron_config_cache: ${{ runner.temp }}/electron-cache
+      - if: matrix.rehearseCloudDb
+        run: npm run build:cloud
       - name: Start rehearsal database on Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.rehearseCloudDb
         shell: pwsh
         run: |
           $cluster = Join-Path $env:RUNNER_TEMP 'console-lite-postgres'
           if (Test-Path -LiteralPath $cluster) { Remove-Item -LiteralPath $cluster -Recurse -Force }
-          & (Join-Path $env:PGBIN 'initdb.exe') -D $cluster -U console_lite_test -A trust
+          & (Join-Path $env:PGBIN 'initdb.exe') -D $cluster -U console_lite_test -A trust --encoding=UTF8 --no-locale
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & (Join-Path $env:PGBIN 'pg_ctl.exe') -D $cluster -l (Join-Path $cluster 'server.log') -o '-h 127.0.0.1 -p 57415' -w start
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Start rehearsal database on macOS
-        if: runner.os == 'macOS'
+          $logFile = Join-Path $cluster 'server.log'
+          & (Join-Path $env:PGBIN 'pg_ctl.exe') -D $cluster -l $logFile -o '-h 127.0.0.1 -p 57415' -w start
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile }
+            exit $LASTEXITCODE
+          }
+      - name: Start rehearsal database on macOS (Apple Silicon bottle only)
+        if: runner.os == 'macOS' && matrix.rehearseCloudDb
         shell: bash
         env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          brew list postgresql@16 >/dev/null 2>&1 || brew install postgresql@16
+          if ! brew list --versions postgresql@16 >/dev/null 2>&1; then
+            brew install --force-bottle postgresql@16
+          fi
           pg_bin="$(brew --prefix postgresql@16)/bin"
           cluster="$RUNNER_TEMP/console-lite-postgres"
           rm -rf "$cluster"
-          "$pg_bin/initdb" -D "$cluster" -U console_lite_test -A trust
-          "$pg_bin/pg_ctl" -D "$cluster" -l "$cluster/server.log" -o '-h 127.0.0.1 -p 57415' -w start
-      - if: runner.os == 'macOS'
+          "$pg_bin/initdb" -D "$cluster" -U console_lite_test -A trust --encoding=UTF8 --no-locale
+          if ! "$pg_bin/pg_ctl" -D "$cluster" -l "$cluster/server.log" -o '-h 127.0.0.1 -p 57415' -w start; then
+            [ -f "$cluster/server.log" ] && cat "$cluster/server.log"
+            exit 1
+          fi
+      - if: runner.os == 'macOS' && matrix.rehearseCloudDb
         run: npm exec -- playwright install --only-shell chromium
       - name: Run packaged cloud desktop rehearsal
+        if: matrix.rehearseCloudDb
         run: npm run test:cloud
         env:
           TEST_DATABASE_URL: postgresql://console_lite_test@127.0.0.1:57415/postgres
           CONSOLE_LITE_CLOUD_EXECUTABLE: ${{ github.workspace }}/modern/dist/cloud-desktop/${{ matrix.cloudExecutable }}
+      - name: Run cloud desktop launcher smoke (no local PostgreSQL)
+        if: '!matrix.rehearseCloudDb'
+        run: npm run test:cloud-launcher
+        env:
+          CONSOLE_LITE_CLOUD_EXECUTABLE: ${{ github.workspace }}/modern/dist/cloud-desktop/${{ matrix.cloudExecutable }}
       - name: Stop rehearsal database on Windows
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && matrix.rehearseCloudDb
         shell: pwsh
         run: |
           $cluster = Join-Path $env:RUNNER_TEMP 'console-lite-postgres'
@@ -217,8 +241,9 @@ jobs:
             & (Join-Path $env:PGBIN 'pg_ctl.exe') -D $cluster -m fast -w stop 2>$null
             Remove-Item -LiteralPath $cluster -Recurse -Force -ErrorAction SilentlyContinue
           }
+          $global:LASTEXITCODE = 0
       - name: Stop rehearsal database on macOS
-        if: always() && runner.os == 'macOS'
+        if: always() && runner.os == 'macOS' && matrix.rehearseCloudDb
         shell: bash
         run: |
           cluster="$RUNNER_TEMP/console-lite-postgres"
@@ -241,11 +266,13 @@ jobs:
         run: npm run package:desktop:installer
         env:
           CONSOLE_LITE_DISABLE_INSPECT: '1'
+          electron_config_cache: ${{ runner.temp }}/electron-cache
       - name: Package hardened cloud desktop release
         run: npm run package:cloud-desktop:installer
         env:
           CONSOLE_LITE_DISABLE_INSPECT: '1'
           CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN: ${{ vars.CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN }}
+          electron_config_cache: ${{ runner.temp }}/electron-cache
       - uses: actions/upload-artifact@v7
         with:
           name: release-asset-desktop-${{ matrix.target }}

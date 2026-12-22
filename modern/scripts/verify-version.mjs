@@ -26,7 +26,7 @@ export async function verifyWorkspaceVersions(rootDir = modernRoot, tag, options
       modern: modernPkg.version,
       desktop: desktopPkg.version,
       cloudDesktop: cloudPkg.version,
-      cloudflare: cfPkg.version,
+      cloudflare: cfPkg.version ?? null,
       modernLock: modernLock.version ?? null,
       modernLockRoot: modernLock.packages?.['']?.version ?? null,
       desktopLock: desktopLock.version ?? null,

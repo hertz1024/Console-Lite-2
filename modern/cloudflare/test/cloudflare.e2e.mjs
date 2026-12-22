@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer } from 'node:net';
@@ -662,6 +663,29 @@ async function runApiAndWsSuite(server) {
   assert.equal(sawRevoked, true);
   assert.equal((await projWs.waitClose()).code, 4001);
 
+  // 同席位二次兑换 voter 邀请 -> 立即撤销旧 voter 凭证并踢掉旧 voter WS
+  const secondVoterInviteRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/invites`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl, Cookie: ownerCookie },
+    body: JSON.stringify({ role: 'voter', seatId: chinaId }),
+  });
+  assert.equal(secondVoterInviteRes.status, 201);
+  const secondVoterInvite = await secondVoterInviteRes.json();
+  const secondVoterRedeem = await fetch(`${baseUrl}/api/invites/redeem`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ token: secondVoterInvite.token }),
+  });
+  assert.equal(secondVoterRedeem.status, 200);
+  let sawVoterReplaced = false;
+  for (let i = 0; i < 8; i += 1) {
+    const msg = JSON.parse(await voterWs.nextMessage());
+    if (msg.type === 'revoked') { sawVoterReplaced = true; break; }
+  }
+  assert.equal(sawVoterReplaced, true, 'Re-redeeming a voter seat must revoke the previous voter WebSocket');
+  assert.equal((await voterWs.waitClose()).code, 4001);
+  assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: voterCookie } })).status, 401);
+
   // 8. 恢复密钥轮换与 5 分钟 attempt 重试窗 -> 旧 owner 失权，新 owner 永久删除整场会议
   const recoverAttempt = 'B'.repeat(43);
   const recoverRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/recover`, {
@@ -697,7 +721,11 @@ async function runApiAndWsSuite(server) {
 async function runBrowserSuite(server) {
   const { chromium } = await import(pathToFileURL(join(modernRoot, 'node_modules/playwright/index.mjs')));
   const preferred = process.env.CONSOLE_LITE_BROWSER?.trim();
-  const browser = await chromium.launch(preferred ? { channel: preferred } : (process.platform === 'win32' ? { channel: 'msedge' } : {}));
+  const winEdge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+  const launchOptions = preferred
+    ? (/[\\/]/.test(preferred) || existsSync(preferred) ? { executablePath: preferred } : { channel: preferred })
+    : (process.platform === 'win32' && existsSync(winEdge) ? { executablePath: winEdge } : {});
+  const browser = await chromium.launch(launchOptions);
   const tempDir = await mkdtemp(join(tmpdir(), 'console-lite-cf-tar-'));
   const tarPath = join(tempDir, 'legacy-sample.tar');
   await writeFile(tarPath, buildSampleLegacyTar());
@@ -762,13 +790,35 @@ async function runBrowserSuite(server) {
 }
 
 async function runAlarmRetentionSuite() {
-  // 1. 验证未封存较长周期（15s）下，封存后立即按较短封存周期（1.5s）到期并彻底清理 DO 与 R2
+  // 1. 验证未封存较长周期（15s）下，封存后缩短至 2.5s，解除封存恢复 15s，再次封存后到期彻底清理 DO 与 R2
   const shortServer = await startWrangler({
     vars: {
       ALLOW_TEST_RETENTION: 'local-only',
       TEST_INACTIVE_RETENTION_MS: '15000',
-      TEST_ARCHIVED_RETENTION_MS: '1500',
+      TEST_ARCHIVED_RETENTION_MS: '2500',
     },
+  });
+  // 本地 wrangler dev 代理下 Node undici 复用 4s keep-alive 连接在 sleep 后可能挂起，时间敏感请求禁用连接池
+  const sendCommandFresh = (path, headers, payload) => new Promise((resolveReq, rejectReq) => {
+    const body = JSON.stringify(payload);
+    const req = http.request({
+      host: '127.0.0.1',
+      port: shortServer.port,
+      path,
+      method: 'POST',
+      agent: false,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(body)),
+        ...headers,
+      },
+    }, (res) => {
+      let text = '';
+      res.on('data', (chunk) => { text += chunk.toString('utf8'); });
+      res.on('end', () => resolveReq({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    req.on('error', rejectReq);
+    req.end(body);
   });
   try {
     assert.equal(shortServer.health.retention.testOverride, true);
@@ -790,18 +840,37 @@ async function runAlarmRetentionSuite() {
     const { file, snapshot: afterUpload } = await uploadRes.json();
     assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 200);
 
-    // 封存会议 -> Alarm 应由 15s 缩短至 1.5s
-    const archiveRes = await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/commands`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: shortServer.baseUrl, Cookie: cookie },
-      body: JSON.stringify({
-        commandId: randomUUID(),
-        expectedRevision: afterUpload.revision,
-        command: { type: 'meeting.archive' },
-      }),
-    });
+    // 封存会议 -> Alarm 应由 15s 缩短至 2.5s；随后在到期前解除封存，应恢复 15s 长保留期
+    const archiveRes = await sendCommandFresh(
+      `/api/meetings/${meetingId}/commands`,
+      { Origin: shortServer.baseUrl, Cookie: cookie },
+      { commandId: randomUUID(), expectedRevision: afterUpload.revision, command: { type: 'meeting.archive' } },
+    );
     assert.equal(archiveRes.status, 200);
+    const archivedBody = archiveRes.body;
     assert.ok(snapshot);
+
+    await new Promise((done) => setTimeout(done, 300));
+    const reopenRes = await sendCommandFresh(
+      `/api/meetings/${meetingId}/commands`,
+      { Origin: shortServer.baseUrl, Cookie: cookie },
+      { commandId: randomUUID(), expectedRevision: archivedBody.snapshot.revision, command: { type: 'meeting.reopen' } },
+    );
+    assert.equal(reopenRes.status, 200);
+    const reopenedBody = reopenRes.body;
+
+    // 等待超过首次 2.5s 封存窗口，确认解除封存确实取消了短期清理
+    await new Promise((done) => setTimeout(done, 2600));
+    assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: cookie } })).status, 200);
+    assert.equal((await fetch(`${shortServer.baseUrl}/api/meetings/${meetingId}/files/${file.id}/content`, { headers: { Cookie: cookie } })).status, 200);
+
+    // 再次封存 -> 2.5s 到期后自动清理 DO 与 R2
+    const reArchiveRes = await sendCommandFresh(
+      `/api/meetings/${meetingId}/commands`,
+      { Origin: shortServer.baseUrl, Cookie: cookie },
+      { commandId: randomUUID(), expectedRevision: reopenedBody.snapshot.revision, command: { type: 'meeting.archive' } },
+    );
+    assert.equal(reArchiveRes.status, 200);
 
     const deadline = Date.now() + 10_000;
     let cleared = false;

@@ -72,6 +72,10 @@ test('assertUnifiedVersions checks manifests, lockfiles, strict tag match and re
     /Version mismatch/,
   );
   assert.throws(
+    () => assertUnifiedVersions({ modern: '2.0.0-rc.1', desktop: '2.0.0-rc.1', cloudDesktop: '2.0.0-rc.1', cloudflare: null }),
+    /invalid version/,
+  );
+  assert.throws(
     () => assertUnifiedVersions({ modern: '2.0.0-rc.1', desktop: '2.0.0-rc.1', cloudDesktop: '2.0.0-rc.1', cloudflareLock: null }),
     /invalid version/,
   );

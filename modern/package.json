@@ -18,6 +18,7 @@
     "test:common": "node --test common/helpers.test.mjs common/release-meta.test.mjs scripts/release-scripts.test.mjs common/legacy-import/legacy-import.test.mjs",
     "test": "node --env-file-if-exists=.env --import tsx --test server/*.test.ts",
     "test:cloud": "node --test cloud-desktop/helpers.test.mjs && node --env-file-if-exists=.env --import tsx web/smoke.mjs",
+    "test:cloud-launcher": "node --test cloud-desktop/helpers.test.mjs && node cloud-desktop/launcher-smoke.mjs",
     "test:cloudflare": "npm run test --prefix cloudflare",
     "test:local": "node --test local/model.test.js && node local/smoke.mjs",
     "build": "npm run build:cloud && npm run build:local",
