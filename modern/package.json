@@ -1,6 +1,6 @@
 {
   "name": "console-lite-modern",
-  "version": "0.1.0",
+  "version": "2.0.0-rc.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,8 +12,9 @@
     "db:migrate": "node --env-file-if-exists=.env --import tsx server/migrate.ts",
     "db:cleanup": "node --env-file-if-exists=.env --import tsx server/cleanup.ts",
     "import:legacy": "node common/legacy-import/cli.mjs",
+    "verify:version": "node scripts/verify-version.mjs",
     "check": "vue-tsc --noEmit",
-    "test:common": "node --test common/helpers.test.mjs common/legacy-import/legacy-import.test.mjs",
+    "test:common": "node --test common/helpers.test.mjs common/release-meta.test.mjs scripts/release-scripts.test.mjs common/legacy-import/legacy-import.test.mjs",
     "test": "node --env-file-if-exists=.env --import tsx --test server/*.test.ts",
     "test:cloud": "node --test cloud-desktop/helpers.test.mjs && node --env-file-if-exists=.env --import tsx web/smoke.mjs",
     "test:local": "node --test local/model.test.js && node local/smoke.mjs",

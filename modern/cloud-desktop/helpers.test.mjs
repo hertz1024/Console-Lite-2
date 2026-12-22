@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isAllowedNavigation, isLauncherFrameUrl, MAX_RECORD_BYTES, validateRecordContents } from './helpers.mjs';
+import {
+  isAllowedNavigation, isLauncherFrameUrl, MAX_RECORD_BYTES, normalizeDefaultOrigin, validateRecordContents,
+} from './helpers.mjs';
 
 test('validateRecordContents accepts Uint8Array slices and preserves exact byteOffset/byteLength', () => {
   const backing = new Uint8Array([0xaa, 0x01, 0x02, 0x03, 0xbb]).buffer;
@@ -66,4 +68,23 @@ test('isLauncherFrameUrl matches launcher file URL across Windows drive-letter c
     isLauncherFrameUrl('file:///Applications/console%20lite%20cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
     false,
   );
+});
+
+test('normalizeDefaultOrigin accepts root HTTPS and loopback HTTP origins and rejects invalid endpoints', () => {
+  assert.equal(normalizeDefaultOrigin(undefined), '');
+  assert.equal(normalizeDefaultOrigin(''), '');
+  assert.equal(normalizeDefaultOrigin('   '), '');
+  assert.equal(normalizeDefaultOrigin('https://console.example.org'), 'https://console.example.org/');
+  assert.equal(normalizeDefaultOrigin('  https://console.example.org/  '), 'https://console.example.org/');
+  assert.equal(normalizeDefaultOrigin('https://console.example.org:8443'), 'https://console.example.org:8443/');
+  assert.equal(normalizeDefaultOrigin('http://127.0.0.1:3000'), 'http://127.0.0.1:3000/');
+  assert.equal(normalizeDefaultOrigin('http://localhost:8787/'), 'http://localhost:8787/');
+
+  assert.throws(() => normalizeDefaultOrigin('http://console.example.org'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+  assert.throws(() => normalizeDefaultOrigin('https://console.example.org/subpath'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+  assert.throws(() => normalizeDefaultOrigin('https://console.example.org/?foo=1'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+  assert.throws(() => normalizeDefaultOrigin('https://console.example.org/#invite=abc'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+  assert.throws(() => normalizeDefaultOrigin('https://user:pass@console.example.org/'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+  assert.throws(() => normalizeDefaultOrigin('not-a-url'), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
+  assert.throws(() => normalizeDefaultOrigin(12345), /CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN/);
 });

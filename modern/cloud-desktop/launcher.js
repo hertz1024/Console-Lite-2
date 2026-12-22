@@ -4,7 +4,7 @@ const status = document.getElementById('status');
 const submit = document.getElementById('submit');
 
 window.cloudConnection.current().then((info) => {
-  address.value = info?.endpoint ?? '';
+  address.value = info?.endpoint ?? info?.defaultOrigin ?? '';
   status.textContent = info?.problem ?? '';
 }).catch(() => {
   status.textContent = '无法读取连接设置，请手动输入服务器地址。';

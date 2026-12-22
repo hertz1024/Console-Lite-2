@@ -59,3 +59,32 @@ export function isLauncherFrameUrl(frameUrl, launcherPath, platform = process.pl
     return false;
   }
 }
+
+/**
+ * 校验并规范化打包期注入的默认云端服务地址（仅允许根路径 HTTPS 或本机回环 HTTP）。
+ * 未配置或空白时返回空字符串；配置了非法 URL 时抛出明确错误以阻断坏包构建。
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeDefaultOrigin(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') {
+    throw new Error('CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN must be a valid https:// origin.');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN: "${trimmed}"`);
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (
+    url.username || url.password || url.pathname !== '/' || url.search || url.hash
+    || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
+  ) {
+    throw new Error(`CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN must be a root https:// origin (or loopback http://): "${trimmed}"`);
+  }
+  return `${url.origin}/`;
+}
