@@ -142,7 +142,7 @@ export class Documents {
       try {
         content = JSON.parse(await decode(data, { maxOutputLength: maxDocumentBytes }));
       } catch (error) {
-        if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error('会议文件过大，无法打开。');
+        if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error('会议文件过大，无法打开。', { cause: error });
         throw error;
       }
     } else {
