@@ -29,7 +29,7 @@ rules:
   - id: console-lite-no-unsafe-electron-prefs
     languages: [javascript, typescript]
     severity: ERROR
-    message: Electron BrowserWindow 必须显式启用 sandbox: true、contextIsolation: true 并保持 nodeIntegration: false。
+    message: "Electron BrowserWindow 必须显式启用 sandbox: true、contextIsolation: true 并保持 nodeIntegration: false。"
     pattern-either:
       - pattern: "{ ..., nodeIntegration: true, ... }"
       - pattern: "{ ..., contextIsolation: false, ... }"
@@ -61,10 +61,10 @@ rules:
                   ...
               - metavariable-regex:
                   metavariable: $MOD
-                  regex: ^(?:node:)?child_process$
+                  regex: "^(?:node:)?child_process$"
               - metavariable-regex:
                   metavariable: $FN
-                  regex: ^exec(?:Sync)?$
+                  regex: "^exec(?:Sync)?$"
     paths:
       include:
         - /modern/
