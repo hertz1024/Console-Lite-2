@@ -71,10 +71,12 @@ jobs:
               echo "GitHub Release $canonical_tag already exists." >&2
               exit 1
             fi
-            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha 2>/dev/null || true)"
-            if [ -n "$tag_sha" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
-              echo "Existing remote tag $canonical_tag points to $tag_sha, not current commit $GITHUB_SHA." >&2
-              exit 1
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
+              tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha)"
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "Existing remote tag $canonical_tag points to $tag_sha, not current commit $GITHUB_SHA." >&2
+                exit 1
+              fi
             fi
           fi
       - run: npm run check
@@ -298,8 +300,8 @@ jobs:
             args+=(--prerelease)
           fi
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha 2>/dev/null || true)"
-            if [ -n "$tag_sha" ]; then
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${canonical_tag}" >/dev/null 2>&1; then
+              tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${canonical_tag}" --jq .sha)"
               if [ "$tag_sha" != "$GITHUB_SHA" ]; then
                 echo "Existing remote tag $canonical_tag points to $tag_sha, not $GITHUB_SHA." >&2
                 exit 1

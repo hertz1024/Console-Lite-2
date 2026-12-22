@@ -187,7 +187,7 @@ async function writeNsisUninstallManifest(appDir, outPath) {
     }
   }
   await walk(appDir);
-  const escapeNsis = (value) => value.replaceAll('$', '$$').replaceAll('"', '$\\"');
+  const escapeNsis = (value) => value.replaceAll('$', () => '$$').replaceAll('"', () => '$\\"');
   files.sort();
   dirs.sort((a, b) => b.split('\\').length - a.split('\\').length || b.localeCompare(a));
   const lines = [
