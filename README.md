@@ -43,6 +43,7 @@ npm run build
 
 - [新版工程与运行说明](modern/README.md)
 - [产品延续基线](docs/PRODUCT-CONTINUITY.md)
+- [生产发布与边缘云端部署方案](docs/RELEASE-AND-EDGE-DEPLOYMENT.md)
 - [云端无账户架构](docs/CLOUD-ACCOUNTLESS.md)
 - [本地会议桌面版](docs/LOCAL-PRESENTATION.md)
 - [现代化梳理记录](docs/MODERNIZATION.md)
