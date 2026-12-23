@@ -281,7 +281,8 @@ try {
     await Promise.all([
       copyFile(join(here, '../local/model.js'), join(stage, 'local', 'model.js')),
       copyFile(join(here, '../local/votes.js'), join(stage, 'local', 'votes.js')),
-      copyFile(join(here, '../common/markdown-bytes.js'), join(stage, 'common', 'markdown-bytes.js')),
+      ...['format.js', 'i18n.js', 'markdown-bytes.js', 'voting.js'].map((file) =>
+        copyFile(join(here, '../common', file), join(stage, 'common', file))),
       ...['archive-core.js', 'index.js', 'leveldb.js', 'snappy.js', 'tar-core.js', 'tar.js'].map((file) =>
         copyFile(join(here, '../common/legacy-import', file), join(stage, 'common', 'legacy-import', file))),
       cp(join(dist, 'desktop-renderer'), join(stage, 'dist', 'desktop-renderer'), { recursive: true }),

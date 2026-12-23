@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { expectedReleaseFiles } from '../common/release-meta.mjs';
@@ -118,5 +118,34 @@ test('desktop/package.mjs rejects unknown flags and accepts --no-archive and CON
     });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Build on Windows or macOS/);
+  }
+});
+
+test('desktop/package.mjs copies all transitive runtime modules imported by desktop/main.mjs', async () => {
+  const modernRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
+  const packageSource = await readFile(join(modernRoot, 'desktop/package.mjs'), 'utf8');
+  const queue = [join(modernRoot, 'desktop/main.mjs')];
+  const visited = new Set();
+  const importPattern = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.{1,2}\/[^'"]+)['"]/g;
+
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (visited.has(file)) continue;
+    visited.add(file);
+    const content = await readFile(file, 'utf8');
+    for (const match of content.matchAll(importPattern)) {
+      const target = resolve(dirname(file), match[1]);
+      if (!visited.has(target)) queue.push(target);
+    }
+  }
+
+  for (const file of visited) {
+    const rel = file.slice(modernRoot.length + 1).replaceAll('\\', '/');
+    if (rel.startsWith('desktop/')) continue;
+    const base = rel.split('/').pop();
+    assert.ok(
+      packageSource.includes(`'${base}'`),
+      `desktop/package.mjs is missing runtime dependency ${rel} required by desktop/main.mjs`,
+    );
   }
 });

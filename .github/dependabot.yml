@@ -15,6 +15,9 @@ updates:
       # 运行时与 CI 锁定 Node.js 24，避免 @types/node 跨主版本引入不兼容 API
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # vue-tsc 3.4.3 依赖 typescript/lib/tsc，TypeScript 7.x 不再在 exports 中暴露该子路径；待 vue-tsc 适配后移除
+      - dependency-name: "typescript"
+        versions: [">= 7"]
 
   - package-ecosystem: "npm"
     directory: "/modern/desktop"
