@@ -23,12 +23,27 @@ const fresh = join(testRoot, 'fresh');
 const evidence = process.env.CONSOLE_LITE_QA_DIR;
 const messages = [];
 const requests = [];
+let currentStep = 'init';
 let application;
+
+function step(label) {
+  currentStep = label;
+  console.log(`[desktop-smoke] ${label}`);
+}
 
 async function launch(userData) {
   await mkdir(userData, { recursive: true });
   application = await _electron.launch({
     executablePath, args: [...(packaged ? [] : [here]), `--user-data-dir=${userData}`], timeout: 40_000,
+  });
+  await application.evaluate(({ dialog }) => {
+    const dialogs = [];
+    globalThis.__smokeNativeDialogs = dialogs;
+    dialog.showErrorBox = (title, content) => {
+      const entry = { kind: 'errorBox', message: String(title ?? ''), detail: String(content ?? '') };
+      dialogs.push(entry);
+      console.error(`[desktop-smoke] unexpected native errorBox: ${JSON.stringify(entry)}`);
+    };
   });
   const context = application.context();
   context.on('request', (request) => {
@@ -67,9 +82,50 @@ async function chooseFile(action, path) {
   await menu(action);
 }
 
-async function shutdown() {
-  await application.close();
+async function shutdown({ expectNoDialogs = true } = {}) {
+  const app = application;
   application = null;
+  if (!app) return;
+  let dialogs = [];
+  try {
+    dialogs = await Promise.race([
+      app.evaluate(({ dialog }) => {
+        const list = globalThis.__smokeNativeDialogs ?? [];
+        // 仅在退出阶段拦截 showMessageBox，避免干扰业务流程中 window.confirm() 的 Playwright dialog 事件。
+        dialog.showMessageBox = async (_winOrOpts, maybeOpts) => {
+          const opts = maybeOpts ?? _winOrOpts ?? {};
+          const entry = { kind: 'messageBox', message: String(opts.message ?? ''), detail: String(opts.detail ?? '') };
+          list.push(entry);
+          console.error(`[desktop-smoke] unexpected shutdown dialog: ${JSON.stringify(entry)}`);
+          return { response: typeof opts.cancelId === 'number' ? opts.cancelId : 0, checkboxChecked: false };
+        };
+        return list;
+      }),
+      new Promise((resolve) => setTimeout(() => resolve([]), 3_000)),
+    ]);
+  } catch {
+    // 忽略窗口已退出导致的读取失败。
+  }
+  const proc = app.process();
+  let timer;
+  try {
+    await Promise.race([
+      app.close(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Electron shutdown timed out after 25s at step "${currentStep}" (dialogs=${JSON.stringify(dialogs)})`));
+        }, 25_000);
+      }),
+    ]);
+  } catch (error) {
+    try { proc?.kill('SIGKILL'); } catch {}
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (expectNoDialogs && dialogs.length > 0) {
+    throw new Error(`Unexpected native dialog(s) at step "${currentStep}": ${JSON.stringify(dialogs)}`);
+  }
 }
 
 async function capture(page, name) {
@@ -119,6 +175,7 @@ async function publish(page) {
 try {
   await writeFile(badFile, '{}');
   if (evidence) await mkdir(evidence, { recursive: true });
+  step('launch profile');
   let page = await launch(profile);
   await menu('new');
   await page.getByLabel('会议名称').fill('示例委员会');
@@ -128,6 +185,7 @@ try {
   await checkNativeResize(application, page, '#editor-label');
   await capture(page, 'desktop-home.png');
 
+  step('seats and speakers');
   await mode(page, '席位');
   for (const name of ['法国', '巴西', '墨西哥']) {
     await page.getByLabel('添加席位', { exact: true }).fill(name);
@@ -145,6 +203,7 @@ try {
   assert.equal(await page.locator('#speaker-list .bold strong').textContent(), '法国');
   await capture(page, 'desktop-speakers.png');
 
+  step('vote and seal');
   await mode(page, '投票');
   await page.getByRole('button', { name: '新建表决', exact: true }).click();
   await page.getByRole('textbox', { name: '表决议题' }).fill('议程表决');
@@ -169,6 +228,7 @@ try {
   await page.getByRole('button', { name: '创建表决', exact: true }).click();
   await page.getByRole('list', { name: '表决议题' }).getByRole('button', { name: '议程表决', exact: true }).click();
 
+  step('timer projection and fullscreen');
   await mode(page, '计时器');
   const stage = await publish(page);
   await stage.locator('#projection .stage-time').getByText('01:30', { exact: true }).waitFor();
@@ -179,6 +239,7 @@ try {
   await stage.keyboard.press('F11');
   await stage.locator('#projector-controls').waitFor();
 
+  step('64 MiB files and save');
   await mode(page, '文件');
   await page.locator('#stage-files').setInputFiles(await presentationFiles());
   await page.getByText('第 1 / 2 页', { exact: true }).waitFor({ timeout: 20_000 });
@@ -203,13 +264,17 @@ try {
   await page.getByText('已保存 示例委员会.clmeeting。还有更改待保存。', { exact: true }).waitFor({ timeout: 30_000 });
   await capture(page, 'desktop-save-later-edits.png');
   assert.ok((await stat(archive)).size >= 64 * 1024 * 1024);
+  step('shutdown after save');
   await shutdown();
+  step('relaunch profile and verify recovery');
   page = await launch(profile);
   await page.getByRole('button', { name: '编辑', exact: true }).click();
   assert.equal(await page.getByLabel('副标题').inputValue(), '保存期间的现场笔记');
   await page.getByRole('button', { name: '完成' }).click();
+  step('shutdown profile before fresh open');
   await shutdown();
 
+  step('launch fresh and open archive');
   page = await launch(fresh);
   await chooseFile('open', archive);
   await page.getByText('已打开 示例委员会.clmeeting', { exact: true }).waitFor({ timeout: 30_000 });
@@ -222,6 +287,7 @@ try {
   await page.getByRole('button', { name: '编辑', exact: true }).click();
   assert.equal(await page.getByLabel('副标题').inputValue(), '第一次会议');
   await page.getByRole('button', { name: '完成' }).click();
+  step('verify reopened vote history');
   await mode(page, '投票');
   assert.equal(await page.getByLabel('法国 的投票').inputValue(), 'no');
   await page.getByLabel('轮次', { exact: true }).selectOption('1');
@@ -236,6 +302,7 @@ try {
   await page.getByText('请选择由 Console Lite 本地版导出的会议文件', { exact: true }).waitFor();
   assert.equal(await page.locator('#vote-name').textContent(), '议程表决');
 
+  step('export html/csv records');
   // 验证桌面端新增「导出会议记录 (HTML)」「导出表决记录 (CSV)」菜单、取消对话与「导出本轮 CSV」IPC 闭环
   const canceledHtmlPath = join(testRoot, '已取消的会议记录.html');
   const recordHtmlPath = join(testRoot, '桌面会议记录.html');
@@ -304,6 +371,7 @@ try {
   assert.ok(roundCsv.startsWith('\uFEFF'), '桌面端单轮 CSV 须包含 UTF-8 BOM');
   assert.match(roundCsv, /"墨西哥","弃权"/);
 
+  step('import legacy tar and export markdown');
   // 验证通过桌面「文件 -> 导入旧版归档 (.tar)」导入真实 LevelDB + Markdown 附件
   const enc = new TextEncoder();
   const varint32 = (n) => {
@@ -367,6 +435,7 @@ try {
   await chooseFile('import-legacy-tar', legacyTarPath);
   await page.getByRole('heading', { name: '旧版安理会' }).waitFor();
   assert.equal(await page.locator('#quorum .counter').textContent(), '2/2');
+  step('verify legacy markdown preview and export');
   await mode(page, '文件');
   await page.locator('#file-md-preview h1').getByText('旧版草案', { exact: true }).waitFor();
   // 验证原文件另存到磁盘
@@ -381,7 +450,9 @@ try {
   assert.deepEqual(requests, []);
   assert.deepEqual(messages, []);
   if (packaged) {
+    step('shutdown before fuse probe');
     await shutdown();
+    step('fuse probe');
     const fuseProfile = join(testRoot, 'fuse-probe');
     await mkdir(fuseProfile, { recursive: true });
     await new Promise((resolveProbe, rejectProbe) => {
@@ -422,6 +493,6 @@ try {
   }
   console.log('Desktop smoke passed (64 MiB save, live PDF, recovery of edits during save, fullscreen and ballots).');
 } finally {
-  if (application) await shutdown();
+  if (application) await shutdown({ expectNoDialogs: false });
   await rm(testRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
 }
