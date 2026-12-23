@@ -7,11 +7,11 @@ import {
 } from './model.js';
 import {
   assertCanUpload, changeInvite, createBatchInvites, createInvite, createMeeting, deleteMeeting, executeCommand,
-  importLegacyMeeting, inspectLegacyTar, listDevices, listInvites, readMeetingBackup, readMeetingFileContent,
+  importLegacyMeeting, inspectLegacyTar, listDevices, listInvites, openMeetingFileContent, readMeetingBackup,
   readMeetingRecord, readRoundRecord, readSnapshot, readVoteRound, recoverMeeting, redeemInvite,
-  replaceMeetingFile, revokeDevice, uploadMeetingFile,
+  replaceMeetingFileStream, revokeDevice, uploadMeetingFileStream,
 } from './meetings.js';
-import { maxFileBytes, maxMeetingFileBytes } from './files.js';
+import { maxMeetingFileBytes } from './files.js';
 import { createRateLimiter } from './ratelimit.js';
 import { ballotCsv, meetingRecordHtml } from './records.js';
 import { formatSnapshotFrame, MeetingUpdates } from './updates.js';
@@ -82,7 +82,8 @@ function sameActiveBallot(a: VoterSnapshot['activeBallot'], b: VoterSnapshot['ac
     && a.title === b.title
     && a.round === b.round
     && a.ballot === b.ballot
-    && a.version === b.version;
+    && a.version === b.version
+    && a.canAbstain === b.canAbstain;
 }
 
 function sameVoterView(prev: VoterView | undefined, next: VoterSnapshot): boolean {
@@ -483,66 +484,52 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     response.attachment(`console-lite-${meetingId.slice(0, 8)}-backup.json`).json(backup);
   });
 
-  app.post(
-    '/api/meetings/:id/files',
-    async (request, _response, next) => {
-      const meetingId = id.parse(request.params.id);
-      const token = requireToken(request);
-      await assertCanUpload(pool, meetingId, token);
-      uploadFileQuery.parse(request.query);
-      next();
-    },
-    express.raw({ type: '*/*', limit: maxFileBytes }),
-    async (request, response) => {
-      const meetingId = id.parse(request.params.id);
-      const query = uploadFileQuery.parse(request.query);
-      if (!Buffer.isBuffer(request.body)) {
-        throw new AppError(400, 'INVALID_FILE_TYPE', '请上传有效的 PDF、Markdown 或图片文件。');
-      }
-      const contentType = request.get('content-type') ?? '';
-      const uploaded = await uploadMeetingFile(pool, meetingId, requireToken(request), {
-        name: query.name,
-        pageCount: query.pageCount,
-        contentType,
-        content: request.body,
-      });
-      response.status(201).json(uploaded);
-    },
-  );
+  const parseDeclaredLength = (request: Request): number | undefined => {
+    const raw = request.get('content-length')?.trim();
+    if (!raw || !/^\d+$/.test(raw)) return undefined;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) ? value : undefined;
+  };
 
-  app.put(
-    '/api/meetings/:id/files/:fileId',
-    async (request, _response, next) => {
-      const meetingId = id.parse(request.params.id);
-      id.parse(request.params.fileId);
-      const token = requireToken(request);
-      await assertCanUpload(pool, meetingId, token);
-      replaceFileQuery.parse(request.query);
-      next();
-    },
-    express.raw({ type: '*/*', limit: maxFileBytes }),
-    async (request, response) => {
-      const meetingId = id.parse(request.params.id);
-      const fileId = id.parse(request.params.fileId);
-      const query = replaceFileQuery.parse(request.query);
-      if (!Buffer.isBuffer(request.body)) {
-        throw new AppError(400, 'INVALID_FILE_TYPE', '请上传有效的 PDF、Markdown 或图片文件。');
-      }
-      const contentType = request.get('content-type') ?? '';
-      const replaced = await replaceMeetingFile(pool, meetingId, requireToken(request), fileId, {
-        pageCount: query.pageCount,
-        contentType,
-        content: request.body,
-      });
-      response.json(replaced);
-    },
-  );
+  app.post('/api/meetings/:id/files', async (request, response) => {
+    const meetingId = id.parse(request.params.id);
+    const token = requireToken(request);
+    const contentType = request.get('content-type') ?? '';
+    const declaredSizeBytes = parseDeclaredLength(request);
+    await assertCanUpload(pool, meetingId, token, { contentType, declaredSizeBytes });
+    const query = uploadFileQuery.parse(request.query);
+    const uploaded = await uploadMeetingFileStream(pool, meetingId, token, {
+      name: query.name,
+      pageCount: query.pageCount,
+      contentType,
+      declaredSizeBytes,
+      stream: request,
+    });
+    response.status(201).json(uploaded);
+  });
+
+  app.put('/api/meetings/:id/files/:fileId', async (request, response) => {
+    const meetingId = id.parse(request.params.id);
+    const fileId = id.parse(request.params.fileId);
+    const token = requireToken(request);
+    const contentType = request.get('content-type') ?? '';
+    const declaredSizeBytes = parseDeclaredLength(request);
+    await assertCanUpload(pool, meetingId, token, { fileId, contentType, declaredSizeBytes });
+    const query = replaceFileQuery.parse(request.query);
+    const replaced = await replaceMeetingFileStream(pool, meetingId, token, fileId, {
+      pageCount: query.pageCount,
+      contentType,
+      declaredSizeBytes,
+      stream: request,
+    });
+    response.json(replaced);
+  });
 
   app.get('/api/meetings/:id/files/:fileId/content', async (request, response) => {
     const meetingId = id.parse(request.params.id);
     const fileId = id.parse(request.params.fileId);
     const download = request.query.download === '1';
-    const file = await readMeetingFileContent(pool, meetingId, requireToken(request), fileId, request.get('if-none-match'), download);
+    const file = await openMeetingFileContent(pool, meetingId, requireToken(request), fileId, request.get('if-none-match'), download);
     response.set({
       'ETag': file.etag,
       'Cache-Control': download ? 'private, no-store' : 'private, no-cache',
@@ -562,7 +549,36 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
         .replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
       response.set('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`);
     }
-    response.set('Content-Type', file.mimeType).send(file.content);
+    response.set({
+      'Content-Type': file.mimeType,
+      'Content-Length': String(file.sizeBytes),
+    });
+    if ('content' in file) {
+      response.send(file.content);
+      return;
+    }
+    const { stream } = file;
+    const onClose = () => {
+      if (!response.writableEnded) stream.destroy();
+    };
+    response.once('close', onClose);
+    stream.once('error', () => {
+      response.off('close', onClose);
+      if (!response.headersSent) {
+        // 清除预先设置的文件响应头，避免 JSON 错误体触发 Content-Length 不匹配或 MIME 错误。
+        response.removeHeader('Content-Length');
+        response.removeHeader('Content-Disposition');
+        response.removeHeader('ETag');
+        response.setHeader('Cache-Control', 'no-store');
+        response.status(500).json(errorPayload('INTERNAL_ERROR', '读取资料文件失败。'));
+      } else if (!response.destroyed) {
+        response.destroy();
+      }
+    });
+    stream.once('end', () => {
+      response.off('close', onClose);
+    });
+    stream.pipe(response);
   });
 
   app.post('/api/meetings/:id/commands', async (request, response) => {

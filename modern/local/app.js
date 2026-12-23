@@ -9,6 +9,8 @@ import { clearPdfPageCache, openPdf, renderPdfPage } from './pdf.js';
 import { startVoteRound, summarizeVoteRound, VOTES, VOTE_RULES } from './votes.js';
 import { createPinyinTrie, resolvePinyinAC, sortSeatNamesByPinyin } from '../common/pinyin.js';
 import { decodeMarkdownBytes, isValidMarkdownBytes, renderSafeMarkdown } from '../common/markdown.js';
+import { parseDurationInput } from '../common/format.js';
+import { ballotCsv, buildLocalMeetingRecord, buildLocalRecordedRound, meetingRecordHtml } from '../common/records.js';
 
 const byId = (id) => document.getElementById(id);
 const desktop = window.consoleLite;
@@ -87,6 +89,7 @@ function renderQuorum(target, counts) {
   target.classList.add('counter-group');
   const counter = element('div', '', 'counter');
   counter.append(element('div', counts.present, 'present'), element('div', '/', 'separator'), element('div', counts.total, 'all'));
+  if (counts.voting > 0) counter.title = `含出席并投票 ${counts.voting} 席`;
   target.replaceChildren(icon('person'), counter);
   for (const [label, count] of [
     ['简单多数', counts.half], ['三分之二多数', counts.twoThirds], ['20%数', counts.twentyPercent],
@@ -305,8 +308,13 @@ function updateStageTime(stage, scene) {
   const ms = remainingMs(scene.timer);
   const formatted = formatTime(ms);
   if (digits.textContent !== formatted) {
-    const [minutes, seconds] = formatted.split(':');
-    digits.replaceChildren(minutes, element('span', ':', 'stage-time-separator'), seconds);
+    const parts = formatted.split(':');
+    const nodes = [];
+    parts.forEach((part, idx) => {
+      if (idx > 0) nodes.push(element('span', ':', 'stage-time-separator'));
+      nodes.push(part);
+    });
+    digits.replaceChildren(...nodes);
   }
   const progress = stage.querySelector('.stage-progress');
   progress.dataset.active = String(scene.timer.deadline !== null && ms > 0);
@@ -1466,8 +1474,7 @@ async function consoleApp() {
     const activeList = activeSpeakerList(meeting);
     const name = byId('speech-list-name').value.trim();
     const each = Number(byId('speech-each').value);
-    const [minutes, seconds] = byId('speech-total').value.split(':').map(Number);
-    const total = minutes * 60 + seconds;
+    const total = parseDurationInput(byId('speech-total').value);
     if (!name) {
       report('请输入发言名单名称。', true);
       return;
@@ -1476,9 +1483,8 @@ async function consoleApp() {
       report('每位发言时长须为 1 秒至 23 小时 59 分 59 秒的整数。', true);
       return;
     }
-    if (!Number.isInteger(minutes) || !Number.isInteger(seconds) || minutes < 0 || seconds < 0 || seconds > 59
-        || !Number.isInteger(total) || total < 0 || total > MAX_TIMER_SECONDS) {
-      report('全组时长不能超过 23 小时 59 分 59 秒。', true);
+    if (!Number.isInteger(total) || total < 0 || total > MAX_TIMER_SECONDS) {
+      report('全组时长格式应为 分:秒 或 时:分:秒，且不超过 23 小时 59 分 59 秒。', true);
       return;
     }
     activeList.name = name;
@@ -1626,7 +1632,16 @@ async function consoleApp() {
   function showVoter(seat) {
     rollCallSeat = seat;
     rollCall.hidden = false;
+    const abstainBtn = rollCall.querySelector('[data-ballot="abstain"]');
+    const abstainBlocked = seat.canAbstain === false;
+    if (abstainBtn) {
+      abstainBtn.disabled = abstainBlocked;
+      abstainBtn.title = abstainBlocked ? '出席并投票的席位不得弃权' : '';
+    }
     byId('roll-call-seat').textContent = seat.name;
+    const note = byId('roll-call-note');
+    note.hidden = !abstainBlocked;
+    note.textContent = abstainBlocked ? '（出席并投票 · 不得弃权）' : '';
     rollCallStart.disabled = true;
     rollCall.focus();
   }
@@ -1634,7 +1649,15 @@ async function consoleApp() {
   function stopRollCall() {
     rollCallSeat = null;
     rollCall.hidden = true;
+    const abstainBtn = rollCall.querySelector('[data-ballot="abstain"]');
+    if (abstainBtn) {
+      abstainBtn.disabled = false;
+      abstainBtn.title = '';
+    }
     byId('roll-call-seat').textContent = '';
+    const note = byId('roll-call-note');
+    note.hidden = true;
+    note.textContent = '';
     rollCallStart.disabled = !pendingVoter();
   }
 
@@ -1652,6 +1675,10 @@ async function consoleApp() {
   function recordBallot(ballot) {
     const seat = rollCallSeat;
     if (!seat) return;
+    if (ballot === 'abstain' && seat.canAbstain === false) {
+      report('出席并投票的席位不得弃权。', true);
+      return;
+    }
     if (ballot !== 'skip') {
       seat.status = ballot;
       meetingChanged('vote');
@@ -1731,6 +1758,7 @@ async function consoleApp() {
     byId('vote-need-attendance').hidden = !canStart || hasAttendance;
     byId('vote-round-panel').hidden = !round;
     byId('vote-round-state').hidden = !round;
+    byId('export-round-csv').hidden = !round || !round.closed;
     byId('close-vote-round').hidden = !round || round.closed;
     rollCallStart.hidden = !round || round.closed;
     if (!round) return;
@@ -1745,14 +1773,32 @@ async function consoleApp() {
     for (const seat of displayRecords) {
       const actions = element('div', '', 'record-actions');
       const row = recordRow(seat.name, actions, seat.status);
-      actions.append(round.closed ? element('span', VOTES[seat.status]) : selectField(VOTES, seat.status, `${seat.name} 的投票`, (value) => {
-        seat.status = value;
-        row.dataset.status = value;
-        meetingChanged('vote');
-        if (seat === rollCallSeat && value !== 'pending') advanceRollCall(seat);
-        updateVoteTotal();
-        if (voteGroupByBallot) renderVotes();
-      }));
+      if (round.closed) {
+        actions.append(element('span', VOTES[seat.status]));
+      } else {
+        const picker = selectField(VOTES, seat.status, `${seat.name} 的投票`, (value) => {
+          if (value === 'abstain' && seat.canAbstain === false) {
+            picker.value = seat.status;
+            report('出席并投票的席位不得弃权。', true);
+            return;
+          }
+          seat.status = value;
+          row.dataset.status = value;
+          meetingChanged('vote');
+          if (seat === rollCallSeat && value !== 'pending') advanceRollCall(seat);
+          updateVoteTotal();
+          if (voteGroupByBallot) renderVotes();
+        });
+        if (seat.canAbstain === false) {
+          const abstainOpt = picker.querySelector('option[value="abstain"]');
+          if (abstainOpt) {
+            abstainOpt.disabled = true;
+            abstainOpt.textContent = '弃权（不得弃权）';
+          }
+          picker.title = '出席并投票的席位不得弃权';
+        }
+        actions.append(picker);
+      }
       list.append(row);
     }
   }
@@ -1816,7 +1862,7 @@ async function consoleApp() {
   });
 
   function beginRound(kind) {
-    if (!startVoteRound(selectedVote(), meeting.seats.filter(canVote).map(({ name }) => name), kind)) return;
+    if (!startVoteRound(selectedVote(), meeting.seats.filter(canVote).map(({ name, status }) => ({ name, status })), kind)) return;
     changeVoteView(undefined, true);
     rollCallStart.focus();
   }
@@ -2293,6 +2339,68 @@ async function consoleApp() {
       importInput.value = '';
     }
   });
+  function safeExportBaseName(fallback = 'Console-Lite-Meeting') {
+    const raw = typeof meeting.title === 'string' ? meeting.title : '';
+    const wellFormed = typeof raw.toWellFormed === 'function' ? raw.toWellFormed() : raw;
+    const cleaned = wellFormed
+      .replace(/[<>:"/\\|?*\u0000-\u001f\u007f\uFFFD]/g, '_')
+      .trim()
+      .replace(/^\.+/, '')
+      .replace(/[. ]+$/, '')
+      .trim();
+    return Array.from(cleaned).slice(0, 60).join('').replace(/[. ]+$/, '').trim() || fallback;
+  }
+
+  async function saveExportedText(defaultName, contents, mimeType, kind, successMessage) {
+    try {
+      if (desktop) {
+        const saved = await desktop.exportText(defaultName, contents, kind);
+        if (saved) report(successMessage);
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([contents], { type: mimeType }));
+      const link = element('a');
+      link.href = url;
+      link.download = defaultName;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      report(successMessage);
+    } catch (error) {
+      reportDocumentError(error);
+    }
+  }
+
+  function exportRecordHtml() {
+    const record = buildLocalMeetingRecord(exportMeeting(meeting), files);
+    const html = meetingRecordHtml(record);
+    return saveExportedText(`${safeExportBaseName()}-会议记录.html`, html, 'text/html;charset=utf-8', 'html', '已导出会议记录 (HTML)');
+  }
+
+  function exportAllBallotsCsv() {
+    const record = buildLocalMeetingRecord(exportMeeting(meeting), files);
+    if (!record.rounds.length) {
+      report('暂无已封票的表决记录可导出。', true);
+      return Promise.resolve();
+    }
+    const csv = ballotCsv(record.title, record.rounds);
+    return saveExportedText(`${safeExportBaseName()}-表决记录.csv`, csv, 'text/csv;charset=utf-8', 'csv', '已导出表决记录 (CSV)');
+  }
+
+  function exportSelectedRoundCsv() {
+    const vote = selectedVote();
+    const round = selectedRound(vote);
+    if (!vote || !round || !round.closed) {
+      report('请先封票后再导出本轮表决记录。', true);
+      return Promise.resolve();
+    }
+    const roundNumber = vote.rounds.indexOf(round) + 1;
+    const title = meeting.title.trim() || '未命名会议';
+    const csv = ballotCsv(title, [buildLocalRecordedRound(vote, round, roundNumber)]);
+    return saveExportedText(`${safeExportBaseName()}-第${roundNumber}轮.csv`, csv, 'text/csv;charset=utf-8', 'csv', `已导出第 ${roundNumber} 轮表决记录 (CSV)`);
+  }
+
   byId('export').addEventListener('click', () => {
     byId('browser-files').open = false;
     const serialized = JSON.stringify(exportMeeting(meeting), null, 2);
@@ -2305,6 +2413,17 @@ async function consoleApp() {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     report('已发起会议文件下载');
+  });
+  byId('export-record-html').addEventListener('click', () => {
+    byId('browser-files').open = false;
+    void exportRecordHtml();
+  });
+  byId('export-ballots-csv').addEventListener('click', () => {
+    byId('browser-files').open = false;
+    void exportAllBallotsCsv();
+  });
+  byId('export-round-csv').addEventListener('click', () => {
+    void exportSelectedRoundCsv();
   });
 
   function useDraft(value) {
@@ -2368,6 +2487,14 @@ async function consoleApp() {
       }
       if (command === 'save' || command === 'save-as') {
         await saveDocument(command === 'save-as');
+        return;
+      }
+      if (command === 'export-record-html') {
+        await exportRecordHtml();
+        return;
+      }
+      if (command === 'export-ballots-csv') {
+        await exportAllBallotsCsv();
         return;
       }
       if (dirty) {

@@ -266,7 +266,10 @@ input.secret { padding: 0.2rem 0.4rem; background: #f6f6f6; }
 .seat-row-actions .button { min-height: 32px; padding-inline: 0.35rem; font-size: 0.8rem; opacity: 0.45; }
 .seat-row:hover .seat-row-actions .button,
 .seat-row:focus-within .seat-row-actions .button { opacity: 1; }
+.seat-row[data-status='voting'] .attendance-status { color: #2e7d32; }
 .seat-row-actions .button[aria-pressed='true'] { color: #c62828; opacity: 1; }
+.seat-row-actions .button.seat-voting-toggle[aria-pressed='true'] { color: #2e7d32; opacity: 1; font-weight: 500; }
+.seat-row-actions .button.seat-voting-toggle[aria-pressed='true']:hover { color: #1b5e20; }
 .seat-rename-row { padding-block: 0.4rem; background: #f7f7f7; }
 .seat-rename-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.5rem; width: 100%; }
 .seat-rename-form input { flex: 1 1 10rem; min-height: 34px; }
@@ -572,11 +575,20 @@ input.secret { padding: 0.2rem 0.4rem; background: #f6f6f6; }
   padding: .6rem .8rem;
   background: #f7f7f7;
 }
+.invite-qr-wrap {
+  flex: 0 0 auto;
+  padding: 0.25rem;
+  background: #fff;
+  border: 1px solid #e0e0e0;
+}
+.invite-details { display: flex; flex: 1 1 15rem; flex-wrap: wrap; align-items: end; gap: 0.55rem 0.75rem; min-width: 0; }
 .invite-link { flex: 1 1 15rem; min-width: 0; }
 .invitation input.secret { background: #fff; }
 .invitation .button--primary { background: #ebebeb; }
 .invitation .button--primary:hover { background: #e3e3e3; }
-.invitation .hint { flex-basis: 100%; }
+.invitation .hint { flex-basis: 100%; margin: 0; }
+.qr-code { display: block; max-width: 100%; height: auto; }
+.batch-invite-qr { flex-basis: 100%; display: flex; align-items: center; gap: 0.75rem; padding: 0.45rem 0 0.2rem; }
 .batch-invitations {
   display: grid;
   gap: 0.45rem;

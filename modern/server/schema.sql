@@ -252,7 +252,7 @@ begin
           'id', new_id,
           'name', elem->>'name',
           'status', new_status,
-          'present', new_status = 'present'
+          'present', new_status in ('present', 'voting')
         )
       );
     end loop;
@@ -374,12 +374,16 @@ create table if not exists meeting_files (
   size_bytes integer not null check (size_bytes > 0),
   page_count integer not null default 1 check (page_count >= 1),
   version integer not null default 1 check (version >= 1),
-  content bytea not null,
-  created_at timestamptz not null default clock_timestamp()
+  content bytea,
+  content_oid oid,
+  created_at timestamptz not null default clock_timestamp(),
+  constraint meeting_files_storage_check check (content_oid is not null or content is not null)
 );
 do $$
 declare
   constraint_def text;
+  content_not_null boolean;
+  lo_trigger_def text;
 begin
   if not exists (
     select 1
@@ -390,6 +394,38 @@ begin
   ) then
     alter table meeting_files
       add column if not exists version integer not null default 1 check (version >= 1);
+  end if;
+
+  if not exists (
+    select 1
+    from pg_attribute
+    where attrelid = 'meeting_files'::regclass
+      and not attisdropped
+      and attname = 'content_oid'
+  ) then
+    alter table meeting_files
+      add column if not exists content_oid oid;
+  end if;
+
+  select attnotnull into content_not_null
+  from pg_attribute
+  where attrelid = 'meeting_files'::regclass
+    and not attisdropped
+    and attname = 'content';
+  if coalesce(content_not_null, false) then
+    alter table meeting_files alter column content drop not null;
+  end if;
+
+  select lower(pg_get_constraintdef(oid)) into constraint_def
+  from pg_constraint
+  where conrelid = 'meeting_files'::regclass
+    and conname = 'meeting_files_storage_check'
+    and contype = 'c'
+    and convalidated;
+  if constraint_def is null or position('content_oid' in constraint_def) = 0 then
+    alter table meeting_files drop constraint if exists meeting_files_storage_check;
+    alter table meeting_files
+      add constraint meeting_files_storage_check check (content_oid is not null or content is not null);
   end if;
 
   select lower(pg_get_constraintdef(oid)) into constraint_def
@@ -407,8 +443,66 @@ begin
     alter table meeting_files
       add constraint meeting_files_kind_check check (kind in ('pdf', 'image', 'markdown'));
   end if;
+
+  select lower(pg_get_triggerdef(t.oid)) into lo_trigger_def
+  from pg_trigger t
+  where t.tgrelid = 'meeting_files'::regclass
+    and t.tgname = 'meeting_files_lo_cleanup'
+    and not t.tgisinternal;
+  if lo_trigger_def is not null
+    and ((position('after delete or update of content_oid' in lo_trigger_def) = 0
+          and position('after update of content_oid or delete' in lo_trigger_def) = 0)
+         or position('console_lite_cleanup_file_lo' in lo_trigger_def) = 0)
+  then
+    drop trigger if exists meeting_files_lo_cleanup on meeting_files;
+  end if;
 end $$;
+
+create or replace function console_lite_cleanup_file_lo() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'DELETE' then
+    if old.content_oid is not null
+       and not exists (select 1 from meeting_files where content_oid = old.content_oid) then
+      begin
+        perform lo_unlink(old.content_oid);
+      exception when undefined_object then
+        null;
+      end;
+    end if;
+    return old;
+  end if;
+  if tg_op = 'UPDATE' then
+    if old.content_oid is not null
+       and old.content_oid is distinct from new.content_oid
+       and not exists (select 1 from meeting_files where content_oid = old.content_oid) then
+      begin
+        perform lo_unlink(old.content_oid);
+      exception when undefined_object then
+        null;
+      end;
+    end if;
+    return new;
+  end if;
+  return null;
+end;
+$$;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_trigger t
+    where t.tgrelid = 'meeting_files'::regclass
+      and t.tgname = 'meeting_files_lo_cleanup'
+      and not t.tgisinternal
+  ) then
+    create trigger meeting_files_lo_cleanup
+      after delete or update of content_oid on meeting_files
+      for each row execute function console_lite_cleanup_file_lo();
+  end if;
+end $$;
+
 create index if not exists meeting_files_meeting_id_idx on meeting_files (meeting_id);
+create index if not exists meeting_files_content_oid_idx on meeting_files (content_oid) where content_oid is not null;
 
 create index if not exists invitations_cleanup_revoked_idx on invitations (revoked_at) where revoked_at is not null;
 create index if not exists invitations_cleanup_used_idx on invitations (used_at) where used_at is not null;

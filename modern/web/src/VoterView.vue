@@ -33,10 +33,12 @@ const choices = [
           <div class="voter-choices" role="group" aria-label="席位选票">
             <button v-for="choice in choices" :key="choice.value" class="button voter-button"
               :data-ballot="choice.value" :aria-pressed="state.activeBallot.ballot === choice.value"
-              :disabled="!enabled" @click="emit('vote', choice.value)">
+              :disabled="!enabled || (choice.value === 'abstain' && state.activeBallot.canAbstain === false)"
+              @click="emit('vote', choice.value)">
               {{ choice.label }}
             </button>
           </div>
+          <p v-if="state.activeBallot.canAbstain === false" class="hint">本席位为「出席并投票」，不得弃权。</p>
           <p class="hint" role="status">{{ state.activeBallot.ballot ? '选票已确认，可在本轮结束前改投。' : '请选择一项。' }}</p>
         </div>
         <p v-else class="hint">{{ state.archivedAt ? '会议已封存。' : '等待主席开启电子表决。' }}</p>

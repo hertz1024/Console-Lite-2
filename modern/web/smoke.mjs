@@ -854,6 +854,7 @@ try {
   await browser?.close();
   await stopServer();
   await pool.end();
+  await admin.query('delete from ' + schema + '.meetings').catch(() => {});
   await admin.query('drop schema if exists ' + schema + ' cascade');
   await admin.end();
   if (profiles) await rm(profiles, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });

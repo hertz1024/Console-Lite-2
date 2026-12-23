@@ -226,7 +226,85 @@ export async function runCloudApiContractTests(baseUrl, options = {}) {
   assert.equal(res.status, 200);
   rev = res.payload.snapshot.revision;
 
-  // 10. 恢复密钥轮换与 5 分钟重试窗 + 永久删除整场会议
+  // 10. 4 态出席（含出席并投票禁弃权）、6 种计票口径（按出席席位过半数/三分之二）与导出文案契约
+  const fourStateSetup = await jsonPost('/api/meetings', { title: '四态与六口径契约验证' });
+  assert.equal(fourStateSetup.status, 201);
+  const fsOwnerCookie = extractGrantCookie(fourStateSetup);
+  const { meetingId: fsId, snapshot: fsInit } = await fourStateSetup.json();
+  const fsCmd = async (cookie, expectedRevision, command, extra = {}) => {
+    const commandId = extra.commandId ?? randomUUID();
+    const r = await jsonPost(`/api/meetings/${fsId}/commands`, {
+      commandId,
+      expectedRevision,
+      ...(extra.expectedBallotVersion !== undefined ? { expectedBallotVersion: extra.expectedBallotVersion } : {}),
+      command,
+    }, cookie);
+    return { status: r.status, payload: await r.json() };
+  };
+  let fsRev = fsInit.revision;
+  let fsRes = await fsCmd(fsOwnerCookie, fsRev, { type: 'seats.replace', rosterRevision: fsInit.rosterRevision, names: ['甲国', '乙国', '丙国', '丁国'] });
+  assert.equal(fsRes.status, 200);
+  fsRev = fsRes.payload.snapshot.revision;
+  const [seatA, seatB, seatC, seatD] = fsRes.payload.snapshot.seats;
+  fsRev = (await fsCmd(fsOwnerCookie, fsRev, { type: 'seats.set', seatId: seatA.id, status: 'voting' })).payload.snapshot.revision;
+  fsRev = (await fsCmd(fsOwnerCookie, fsRev, { type: 'seats.set', seatId: seatB.id, status: 'present' })).payload.snapshot.revision;
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, { type: 'seats.set', seatId: seatC.id, status: 'absent' });
+  fsRev = fsRes.payload.snapshot.revision;
+  assert.equal(fsRes.payload.snapshot.attendance.presentCount, 2, `[${label}] voting must count toward presentCount`);
+  assert.equal(fsRes.payload.snapshot.attendance.votingCount, 1, `[${label}] votingCount must track present-and-voting seats`);
+  assert.equal(seatD.status, 'unmarked');
+
+  // 批量邀请 scope: 'present' 必须同时包含 voting 与 present 席位
+  const fsBatchRes = await jsonPost(`/api/meetings/${fsId}/invites/batch`, { scope: 'present', skipJoined: true }, fsOwnerCookie);
+  assert.equal(fsBatchRes.status, 201);
+  const fsBatch = await fsBatchRes.json();
+  assert.deepEqual(fsBatch.invitations.map((item) => item.seat).sort(), ['甲国', '乙国'].sort());
+  const seatAInv = fsBatch.invitations.find((item) => item.seat === '甲国');
+  const seatACookie = extractGrantCookie(await jsonPost('/api/invites/redeem', { token: seatAInv.token }));
+
+  // 电子表决：voting 席位禁弃权，且 present-simple 按出席总席位（2 席）计算门槛
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, {
+    type: 'votes.create', title: '按出席过半数电子表决', roundLimit: 1, target: 0, method: 'electronic', majority: 'present-simple',
+  });
+  fsRev = fsRes.payload.snapshot.revision;
+  const fsElVoteId = fsRes.payload.snapshot.votes[0].id;
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.start', voteId: fsElVoteId });
+  fsRev = fsRes.payload.snapshot.revision;
+  const fsVoterSnap = await (await fetch(`${baseUrl}/api/meetings/${fsId}`, { headers: { Cookie: seatACookie } })).json();
+  assert.equal(fsVoterSnap.activeBallot.canAbstain, false, `[${label}] voting voter activeBallot must mark canAbstain=false`);
+  const forbidAbstainEl = await fsCmd(seatACookie, fsRev, { type: 'votes.cast', voteId: fsElVoteId, round: 1, ballot: 'abstain' }, { expectedBallotVersion: 0 });
+  assert.equal(forbidAbstainEl.status, 409);
+  assert.equal(forbidAbstainEl.payload.error.code, 'ABSTAIN_NOT_ALLOWED');
+  fsRes = await fsCmd(seatACookie, fsRev, { type: 'votes.cast', voteId: fsElVoteId, round: 1, ballot: 'yes' }, { expectedBallotVersion: 0 });
+  assert.equal(fsRes.status, 200);
+  fsRev = fsRes.payload.snapshot.revision;
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.close', voteId: fsElVoteId, round: 1 });
+  assert.equal(fsRes.status, 200);
+  fsRev = fsRes.payload.snapshot.revision;
+  assert.equal(fsRes.payload.snapshot.votes[0].rounds[0].target, 2, `[${label}] present-simple target must be floor(2/2)+1=2`);
+
+  // 逐席唱票：voting 席位禁弃权、present 席位允许弃权，present-two-thirds 按出席总席位（2 席）计算门槛
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, {
+    type: 'votes.create', title: '按出席三分之二唱票', roundLimit: 1, target: 0, method: 'roll-call', majority: 'present-two-thirds',
+  });
+  fsRev = fsRes.payload.snapshot.revision;
+  const fsRcVoteId = fsRes.payload.snapshot.votes[1].id;
+  fsRev = (await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.start', voteId: fsRcVoteId })).payload.snapshot.revision;
+  const forbidAbstainRc = await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.record', voteId: fsRcVoteId, round: 1, seat: '甲国', ballot: 'abstain' });
+  assert.equal(forbidAbstainRc.status, 409);
+  assert.equal(forbidAbstainRc.payload.error.code, 'ABSTAIN_NOT_ALLOWED');
+  fsRev = (await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.record', voteId: fsRcVoteId, round: 1, seat: '乙国', ballot: 'abstain' })).payload.snapshot.revision;
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.close', voteId: fsRcVoteId, round: 1 });
+  assert.equal(fsRes.status, 200);
+  assert.equal(fsRes.payload.snapshot.votes[1].rounds[0].target, 2, `[${label}] present-two-thirds target must be ceil(2*2/3)=2`);
+
+  const fsHtml = await (await fetch(`${baseUrl}/api/meetings/${fsId}/record/meeting.html`, { headers: { Cookie: fsOwnerCookie } })).text();
+  assert.match(fsHtml, /出席并投票/);
+  assert.match(fsHtml, /按出席席位过半数/);
+  assert.match(fsHtml, /按出席席位三分之二/);
+  assert.equal((await fetch(`${baseUrl}/api/meetings/${fsId}`, { method: 'DELETE', headers: { Origin: origin, Cookie: fsOwnerCookie } })).status, 204);
+
+  // 11. 恢复密钥轮换与 5 分钟重试窗 + 永久删除整场会议
   const recoverAttempt = 'R'.repeat(43);
   const recoverRes = await jsonPost(`/api/meetings/${meetingId}/recover`, { recoveryKey, attempt: recoverAttempt });
   assert.equal(recoverRes.status, 200);
@@ -244,7 +322,7 @@ export async function runCloudApiContractTests(baseUrl, options = {}) {
   assert.equal(delRes.status, 204);
   assert.equal((await fetch(`${baseUrl}/api/meetings/${meetingId}`, { headers: { Cookie: newOwnerCookie } })).status, 401);
 
-  console.log(`PASS Shared API Contract [${label}] (10/10 contract groups verified).`);
+  console.log(`PASS Shared API Contract [${label}] (11/11 contract groups verified).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

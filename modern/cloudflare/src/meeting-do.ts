@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isPresentStatus } from '../../common/voting.js';
 import { maxMeetingFileBytes, maxMeetingFileCount, type MeetingFile, type MeetingFileKind, type PublishedFile } from '../../server/files.js';
 import {
   accessRequired, AppError, applyCommand, defaultTimer, formatScopedInviteToken, getAttendance, normalizeSeats, normalizeTimers,
@@ -666,6 +667,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
                 round: openVote.rounds.length,
                 ballot: openRound.ballots[index] ?? null,
                 version: openRound.versions?.[index] ?? 0,
+                ...(openRound.participantStatuses?.[index] === 'voting' ? { canAbstain: false as const } : {}),
               };
             }
           }
@@ -965,7 +967,7 @@ export class MeetingDurableObject extends DurableObject<Env> {
       if (meeting.archived_at) throw archivedMeeting();
       const seats = normalizeSeats(meeting.seats);
       let targets: Seat[];
-      if (input.scope === 'present') targets = seats.filter((seat) => seat.status === 'present');
+      if (input.scope === 'present') targets = seats.filter((seat) => isPresentStatus(seat.status));
       else if (input.scope === 'all') targets = seats;
       else {
         const selected = new Set(input.seatIds ?? []);
@@ -1277,7 +1279,8 @@ export class MeetingDurableObject extends DurableObject<Env> {
           : undefined;
         const { votes, ...next } = applyCommand({ ...current, votes: meeting.votes }, request, now);
         const attendanceChanged = current.attendance?.seatCount !== next.attendance?.seatCount
-          || current.attendance?.presentCount !== next.attendance?.presentCount;
+          || current.attendance?.presentCount !== next.attendance?.presentCount
+          || current.attendance?.votingCount !== next.attendance?.votingCount;
         const publishes = attendanceChanged || current.published !== next.published
           || current.publishedSpeakerList !== next.publishedSpeakerList || current.publishedVote !== next.publishedVote
           || current.publishedFile !== next.publishedFile

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import { meetingPath, request, type Ballot, type Command, type ControlSnapshot, type VoteFrame, type VoteMethod, type VoteSummary } from './api'
+import { BALLOT_LABELS, VOTE_METHOD_LABELS } from '../../common/i18n.js'
+import { getVoteRuleLabel, resolveVoteRuleFromCloud } from '../../common/voting.js'
+import { meetingPath, request, type Ballot, type Command, type ControlSnapshot, type VoteFrame, type VoteMethod, type VoteSummary, type VotingMajority } from './api'
 import VoteTally from './VoteTally.vue'
 import RecordDownload from './RecordDownload.vue'
 
@@ -53,7 +55,13 @@ const pending = computed(() => {
   return editable.value.records.findIndex(({ ballot }, index) => index >= cursor.value! && ballot === null)
 })
 const candidate = computed(() => pending.value >= 0 ? editable.value?.records[pending.value] : undefined)
-const labels: Record<Ballot, string> = { yes: '赞成', no: '反对', abstain: '弃权' }
+const labels: Record<Ballot, string> = BALLOT_LABELS
+const voteRuleText = computed(() => {
+  if (!vote.value) return ''
+  const rule = resolveVoteRuleFromCloud(vote.value.majority, vote.value.target)
+  const label = getVoteRuleLabel(rule)
+  return rule === 'fixed' ? `${label} · ${vote.value.target} 票` : label
+})
 const keys = [
   { key: '1', ballot: 'yes' },
   { key: '2', ballot: 'no' },
@@ -123,7 +131,12 @@ async function createVote() {
   const name = title.value.trim()
   if (!name || !props.enabled) return
   const target = threshold.value === 'substantive' ? -1 : threshold.value === 'fixed' ? fixedTarget.value : 0
-  const majority = threshold.value === 'simple' || threshold.value === 'two-thirds' ? threshold.value : undefined
+  const majority: VotingMajority | undefined = (
+    threshold.value === 'simple'
+    || threshold.value === 'two-thirds'
+    || threshold.value === 'present-simple'
+    || threshold.value === 'present-two-thirds'
+  ) ? threshold.value : undefined
   const id = crypto.randomUUID()
   const accepted = await props.submit({ type: 'votes.create', title: name, roundLimit: roundLimit.value, target, method: method.value, majority }, id)
   if (!accepted) return
@@ -172,6 +185,7 @@ async function beginRollCall() {
 
 function rollCallChoice(ballot: Ballot | 'skip') {
   if (!candidate.value || !props.enabled) return
+  if (ballot === 'abstain' && candidate.value.canAbstain === false) return
   if (ballot === 'skip') cursor.value = pending.value + 1
   else record(candidate.value.name, ballot)
   rollCall.value?.focus()
@@ -215,11 +229,13 @@ function rollCallKey(event: KeyboardEvent) {
         </label>
         <label>通过门槛
           <select v-model="threshold" :disabled="!enabled">
-            <option value="none">不设门槛</option>
-            <option value="fixed">指定赞成票数</option>
+            <option value="none">仅计票（不设门槛）</option>
             <option value="simple">出席并投票者过半数</option>
             <option value="two-thirds">出席并投票者三分之二</option>
-            <option v-if="method === 'roll-call'" value="substantive">不计弃权三分之二</option>
+            <option value="present-simple">按出席席位过半数</option>
+            <option value="present-two-thirds">按出席席位三分之二</option>
+            <option value="fixed">指定赞成票数</option>
+            <option v-if="method === 'roll-call'" value="substantive">旧规则：不计弃权三分之二</option>
           </select>
         </label>
         <label v-if="threshold === 'fixed'">赞成票数
@@ -251,7 +267,7 @@ function rollCallKey(event: KeyboardEvent) {
         </button>
         <div class="vote-title-cluster">
           <h1 id="vote-title" class="view-title">{{ vote.title }}</h1>
-          <span class="hint vote-method-note">{{ vote.method === 'electronic' ? '电子记名表决' : '逐席唱票' }}</span>
+          <span class="hint vote-method-note">{{ VOTE_METHOD_LABELS[vote.method] }} · {{ voteRuleText }}</span>
         </div>
       </div>
       <div v-if="!round" class="actions">
@@ -295,13 +311,18 @@ function rollCallKey(event: KeyboardEvent) {
       <div v-if="canRecord && editable && cursor !== null" ref="rollCall" tabindex="0" class="vote-roll-call legacy-row legacy-row--active"
         role="group" aria-label="逐席计票" @keydown="rollCallKey">
         <div>
-          <span v-if="candidate">请唱票 <strong class="roll-call-name" aria-live="polite">{{ candidate.name }}</strong></span>
+          <span v-if="candidate">
+            请唱票 <strong class="roll-call-name" aria-live="polite">{{ candidate.name }}</strong>
+            <span v-if="candidate.canAbstain === false" class="hint">（出席并投票 · 不得弃权）</span>
+          </span>
           <span v-else-if="editable.tally.pending">已到名单末尾，剩余 {{ editable.tally.pending }} 席未投。</span>
           <span v-else>已完成逐席计票</span>
         </div>
         <div class="actions">
           <template v-if="candidate">
-            <button v-for="choice in keys" :key="choice.key" class="button button--quiet" :disabled="!enabled"
+            <button v-for="choice in keys" :key="choice.key" class="button button--quiet"
+              :disabled="!enabled || (choice.ballot === 'abstain' && candidate.canAbstain === false)"
+              :title="choice.ballot === 'abstain' && candidate.canAbstain === false ? '出席并投票的席位不得弃权' : undefined"
               @click="rollCallChoice(choice.ballot)">{{ choice.ballot === 'skip' ? '暂过' : labels[choice.ballot] }} <kbd>{{ choice.key }}</kbd></button>
           </template>
           <button v-else-if="editable.tally.pending" class="button button--quiet" :disabled="!enabled" @click="beginRollCall">补录未投席位</button>
@@ -316,7 +337,10 @@ function rollCallKey(event: KeyboardEvent) {
           <select v-if="canRecord" class="quiet-select" :aria-label="`${entry.name} 的投票`" :value="entry.ballot ?? ''" :disabled="!enabled"
             @change="changeBallot(entry, $event)">
             <option value="">未投</option>
-            <option v-for="(label, value) in labels" :key="value" :value="value">{{ label }}</option>
+            <option v-for="(label, value) in labels" :key="value" :value="value"
+              :disabled="value === 'abstain' && entry.canAbstain === false">
+              {{ value === 'abstain' && entry.canAbstain === false ? `${label}（不得弃权）` : label }}
+            </option>
           </select>
           <span v-else class="hint">{{ entry.ballot ? labels[entry.ballot] : '未投' }}</span>
         </li>

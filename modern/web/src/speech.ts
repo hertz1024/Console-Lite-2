@@ -1,11 +1,8 @@
+import { formatClock as sharedFormatClock } from '../../common/format.js'
 import type { SpeechTimers } from './api'
 
 export function formatClock(milliseconds: number): string {
-  const seconds = Math.ceil(Math.max(0, milliseconds) / 1000)
-  const components = [Math.floor(seconds / 60) % 60, seconds % 60]
-  const hours = Math.floor(seconds / 3600)
-  if (hours > 0) components.unshift(hours)
-  return components.map(value => String(value).padStart(2, '0')).join(':')
+  return sharedFormatClock(milliseconds, 'ceil')
 }
 
 export function speechState(speech: SpeechTimers, now: number) {

@@ -101,8 +101,8 @@ jobs:
                 # cloudflare/src 直接 import ../../server/*.js 与 ../../common 契约，前端产物（dist/cloud）也由其托管。
                 modern/server/* | modern/web/* | modern/common/*)
                   verify=true; backend=true; cloudflare=true; semgrep=true ;;
-                # server 测试与 web/smoke 共用 local/test-pdf.mjs。
-                modern/local/test-pdf.mjs)
+                # server 测试与 web/smoke 共用 local/test-pdf.mjs，build-server.mjs 决定纯 JS 服务端产物完整性。
+                modern/local/test-pdf.mjs | modern/scripts/build-server.mjs)
                   verify=true; backend=true; semgrep=true ;;
                 # cloud-desktop/helpers.test.mjs 属于 test:cloud。
                 modern/cloud-desktop/*)
@@ -136,7 +136,7 @@ jobs:
             echo ""
             echo "- reason: ${reason}"
             echo "- verify (lint/deadcode/audit/gitleaks/check/unit tests): ${verify}"
-            echo "- backend (PostgreSQL tests + build:cloud + test:cloud): ${backend}"
+            echo "- backend (PostgreSQL tests + build:cloud + build:server + test:cloud): ${backend}"
             echo "- cloudflare: ${cloudflare}"
             echo "- semgrep: ${semgrep}"
             if [ -n "$files" ]; then
@@ -238,9 +238,14 @@ jobs:
       - name: Run PostgreSQL server tests (npm test)
         if: env.RUN_BACKEND == 'true'
         run: npm test
-      - name: Build cloud bundle
+      - name: Build cloud and server bundles
         if: env.RUN_BACKEND == 'true'
-        run: npm run build:cloud
+        run: npm run build:cloud && npm run build:server
+      - name: Verify compiled server JS entrypoints
+        if: env.RUN_BACKEND == 'true'
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+        run: node --input-type=module -e "await import('./dist/server/server/app.js')" && npm run db:migrate && npm run db:cleanup -- --dry-run
       - name: Restore Playwright browser cache
         id: playwright-cache
         if: env.RUN_BACKEND == 'true'

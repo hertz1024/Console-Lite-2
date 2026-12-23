@@ -5,7 +5,7 @@ export type {
   MeetingFile, MeetingFileKind, PublishedFile, Role, Seat, Snapshot,
   SpeakerList, SpeechClock, SpeechTimers, StandaloneTimer, Timer, VoterSnapshot,
 } from '../../server/model.js'
-export type { Ballot, SeatBallot, VoteFrame, VoteMethod, VoteRoundSummary, VoteSummary } from '../../server/votes.js'
+export type { Ballot, SeatBallot, VoteFrame, VoteMethod, VoteRoundSummary, VoteSummary, VotingMajority } from '../../server/votes.js'
 
 export type Command =
   | Exclude<ServerCommandRequest['command'], { type: 'votes.start' }>

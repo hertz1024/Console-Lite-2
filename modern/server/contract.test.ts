@@ -36,6 +36,7 @@ test('shared cloud API contract passes on Node.js + PostgreSQL backend', { skip:
       await new Promise<void>((done) => closing.close(() => done()));
     }
     await pool.end().catch(() => {});
+    await admin.query(`DELETE FROM ${schema}.meetings`).catch(() => {});
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
     await admin.end().catch(() => {});
   }

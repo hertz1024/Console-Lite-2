@@ -85,7 +85,7 @@ try {
   await selectMode('发言名单');
   await operator.locator('#speech-settings summary').click();
   await operator.getByLabel('每位发言（秒）').fill('3');
-  await operator.getByLabel('全组时长（分:秒）').fill('00:06');
+  await operator.getByLabel('全组时长（分:秒 或 时:分:秒）').fill('00:06');
   await operator.getByRole('button', { name: '应用并重置计时' }).click();
   for (const name of ['第一代表团', '第二代表团']) {
     await operator.getByLabel('添加发言席位').fill(name);
@@ -280,10 +280,55 @@ try {
   assert.equal(meeting.votes[0].rounds[1].closed, true);
   assert.equal(meeting.votes[0].rule, 'voting-two-thirds');
 
+  // 验证本地版单轮 CSV、整场逐席 CSV 与严格 CSP 离线 HTML 会议记录导出
+  const [roundCsvDownload] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '导出本轮 CSV' }).click(),
+  ]);
+  const roundCsvText = await readFile(await roundCsvDownload.path(), 'utf8');
+  assert.ok(roundCsvText.startsWith('\uFEFF'), '单轮 CSV 须包含 UTF-8 BOM');
+  assert.match(roundCsvText, /"审议动议"/);
+
+  await operator.locator('#browser-files summary').click();
+  const [allCsvDownload] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '导出表决 (CSV)' }).click(),
+  ]);
+  const allCsvText = await readFile(await allCsvDownload.path(), 'utf8');
+  assert.ok(allCsvText.startsWith('\uFEFF'), '整场 CSV 须包含 UTF-8 BOM');
+  assert.match(allCsvText, /"联合大会"/);
+
+  await operator.locator('#browser-files summary').click();
+  const [recordHtmlDownload] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '导出记录 (HTML)' }).click(),
+  ]);
+  const recordHtmlText = await readFile(await recordHtmlDownload.path(), 'utf8');
+  assert.match(recordHtmlText, /Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"/);
+  assert.match(recordHtmlText, /联合大会/);
+  assert.match(recordHtmlText, /审议动议/);
+
   const fileInput = operator.locator('#import-file');
   await fileInput.setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{}') });
   await operator.getByText('无法导入会议，请选择本地版导出的 JSON 文件。').waitFor();
   assert.equal(await operator.locator('#vote-name').textContent(), '审议动议');
+  // 验证第 60 个 UTF-16 码元处为 emoji 代理对时按码点安全截断，不产生孤立代理下载名
+  const emojiTitle = 'A'.repeat(59) + '🎉';
+  operator.once('dialog', (dialog) => dialog.accept());
+  await fileInput.setInputFiles({
+    name: 'emoji-meeting.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ ...meeting, title: emojiTitle })),
+  });
+  await operator.getByText('已导入会议').waitFor();
+  await operator.locator('#browser-files summary').click();
+  const [emojiHtmlDownload] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '导出记录 (HTML)' }).click(),
+  ]);
+  const emojiFilename = emojiHtmlDownload.suggestedFilename();
+  assert.equal(emojiFilename, `${emojiTitle}-会议记录.html`);
+  assert.equal(emojiFilename.isWellFormed(), true, '导出文件名不应包含孤立 UTF-16 代理码元');
   operator.once('dialog', (dialog) => dialog.accept());
   await fileInput.setInputFiles({
     name: 'meeting.json',

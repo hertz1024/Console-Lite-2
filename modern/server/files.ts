@@ -39,7 +39,18 @@ export type PublishedFile = {
   scrollRatio?: number;
 };
 
-function matchesMagic(buffer: Buffer, mimeType: string): boolean {
+export function normalizeUploadMimeType(contentType: string): { kind: MeetingFileKind; mimeType: string; maxBytes: number } {
+  const rawMime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  const mimeType = rawMime === 'text/x-markdown' ? 'text/markdown' : rawMime;
+  if (!allowedFileMimeTypes.includes(mimeType as typeof allowedFileMimeTypes[number])) {
+    throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
+  }
+  const kind: MeetingFileKind = mimeType === 'application/pdf' ? 'pdf'
+    : mimeType === 'text/markdown' ? 'markdown' : 'image';
+  return { kind, mimeType, maxBytes: kind === 'markdown' ? maxMarkdownBytes : maxFileBytes };
+}
+
+export function matchesFileMagic(buffer: Buffer, mimeType: string): boolean {
   switch (mimeType) {
     case 'application/pdf':
       return buffer.length >= 8 && /^%PDF-[12]\.\d/.test(buffer.subarray(0, 8).toString('ascii'));
@@ -69,17 +80,13 @@ export function validateUpload(buffer: Buffer, contentType: string): { kind: Mee
   if (buffer.length > maxFileBytes) {
     throw new AppError(413, 'FILE_TOO_LARGE', '单个资料文件不能超过 20 MB。');
   }
-  const rawMime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
-  const mimeType = rawMime === 'text/x-markdown' ? 'text/markdown' : rawMime;
-  if (mimeType === 'text/markdown' && buffer.length > maxMarkdownBytes) {
-    throw new AppError(413, 'FILE_TOO_LARGE', 'Markdown 文档不能超过 2 MB。');
+  const { kind, mimeType, maxBytes } = normalizeUploadMimeType(contentType);
+  if (buffer.length > maxBytes) {
+    throw new AppError(413, 'FILE_TOO_LARGE', kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。');
   }
-  if (buffer.length === 0 || !allowedFileMimeTypes.includes(mimeType as typeof allowedFileMimeTypes[number])
-      || !matchesMagic(buffer, mimeType)) {
+  if (buffer.length === 0 || !matchesFileMagic(buffer, mimeType)) {
     throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
   }
-  const kind: MeetingFileKind = mimeType === 'application/pdf' ? 'pdf'
-    : mimeType === 'text/markdown' ? 'markdown' : 'image';
   return { kind, mimeType };
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomFillSync } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -235,6 +235,74 @@ try {
   await chooseFile('open', badFile);
   await page.getByText('请选择由 Console Lite 本地版导出的会议文件', { exact: true }).waitFor();
   assert.equal(await page.locator('#vote-name').textContent(), '议程表决');
+
+  // 验证桌面端新增「导出会议记录 (HTML)」「导出表决记录 (CSV)」菜单、取消对话与「导出本轮 CSV」IPC 闭环
+  const canceledHtmlPath = join(testRoot, '已取消的会议记录.html');
+  const recordHtmlPath = join(testRoot, '桌面会议记录.html');
+  const ballotsCsvBase = join(testRoot, '整场表决');
+  const ballotsCsvPath = `${ballotsCsvBase}.csv`;
+  const roundCsvPath = join(testRoot, '单轮表决.csv');
+  // 通过单次递增 mock 严格验证：第 1 次取消不落盘，第 2 次确认才写入（避免覆盖 mock 引发竞态）
+  await application.evaluate(({ dialog }, { canceledPath, targetPath }) => {
+    const state = { calls: 0, defaultPaths: [] };
+    globalThis.__smokeSaveDialogState = state;
+    dialog.showSaveDialog = async (_win, options) => {
+      state.calls += 1;
+      state.defaultPaths.push(options?.defaultPath ?? '');
+      if (state.calls === 1) return { canceled: true, filePath: canceledPath };
+      return { canceled: false, filePath: targetPath };
+    };
+  }, { canceledPath: canceledHtmlPath, targetPath: recordHtmlPath });
+  await menu('export-record-html');
+  await menu('export-record-html');
+  await page.getByText('已导出会议记录 (HTML)', { exact: true }).waitFor();
+  const htmlDialogState = await application.evaluate(() => {
+    const state = globalThis.__smokeSaveDialogState;
+    delete globalThis.__smokeSaveDialogState;
+    return state;
+  });
+  assert.equal(htmlDialogState.calls, 2, '取消后再导出应恰好触发 2 次保存对话框');
+  assert.deepEqual(htmlDialogState.defaultPaths, ['示例委员会-会议记录.html', '示例委员会-会议记录.html']);
+  await assert.rejects(() => stat(canceledHtmlPath), { code: 'ENOENT' });
+  const recordHtml = await readFile(recordHtmlPath, 'utf8');
+  assert.match(recordHtml, /Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"/);
+  assert.match(recordHtml, /示例委员会/);
+  assert.match(recordHtml, /议程表决/);
+  assert.match(recordHtml, /<td>会议议程\.pdf<\/td><td>PDF<\/td><td>2 页<\/td>/);
+
+  // 故意不传 .csv 后缀，验证主进程 document:export-text 自动补全后缀与默认文件名
+  await application.evaluate(({ dialog }, target) => {
+    const defaultPaths = [];
+    globalThis.__smokeSaveDefaultPaths = defaultPaths;
+    dialog.showSaveDialog = async (_win, options) => {
+      defaultPaths.push(options?.defaultPath ?? '');
+      return { canceled: false, filePath: target };
+    };
+  }, ballotsCsvBase);
+  await menu('export-ballots-csv');
+  await page.getByText('已导出表决记录 (CSV)', { exact: true }).waitFor();
+  const ballotsCsv = await readFile(ballotsCsvPath, 'utf8');
+  assert.ok(ballotsCsv.startsWith('\uFEFF'), '桌面端整场 CSV 须包含 UTF-8 BOM');
+  assert.match(ballotsCsv, /"示例委员会","议程表决","1"/);
+  assert.match(ballotsCsv, /"法国","赞成"/);
+
+  await application.evaluate(({ dialog }, target) => {
+    dialog.showSaveDialog = async (_win, options) => {
+      globalThis.__smokeSaveDefaultPaths.push(options?.defaultPath ?? '');
+      return { canceled: false, filePath: target };
+    };
+  }, roundCsvPath);
+  await page.getByRole('button', { name: '导出本轮 CSV' }).click();
+  await page.getByText('已导出第 1 轮表决记录 (CSV)', { exact: true }).waitFor();
+  const csvDefaultPaths = await application.evaluate(() => {
+    const paths = globalThis.__smokeSaveDefaultPaths;
+    delete globalThis.__smokeSaveDefaultPaths;
+    return paths;
+  });
+  assert.deepEqual(csvDefaultPaths, ['示例委员会-表决记录.csv', '示例委员会-第1轮.csv']);
+  const roundCsv = await readFile(roundCsvPath, 'utf8');
+  assert.ok(roundCsv.startsWith('\uFEFF'), '桌面端单轮 CSV 须包含 UTF-8 BOM');
+  assert.match(roundCsv, /"墨西哥","弃权"/);
 
   // 验证通过桌面「文件 -> 导入旧版归档 (.tar)」导入真实 LevelDB + Markdown 附件
   const enc = new TextEncoder();

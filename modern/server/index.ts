@@ -48,11 +48,15 @@ if (WEB_ORIGIN !== undefined && WEB_ORIGIN.trim() !== '') {
 const secureCookies = SECURE_COOKIES === 'true'
   || (SECURE_COOKIES !== 'false' && Boolean(webOrigin?.startsWith('https://')));
 
-const bundle = new URL('../dist/cloud/', import.meta.url);
+const bundleCandidates = [
+  new URL('../../cloud/', import.meta.url),
+  new URL('../dist/cloud/', import.meta.url),
+];
 const trimmedStaticDir = STATIC_DIR?.trim();
+const detectedBundle = bundleCandidates.find((candidate) => existsSync(new URL('index.html', candidate)));
 const staticDir = trimmedStaticDir
   ? trimmedStaticDir
-  : (existsSync(new URL('index.html', bundle)) ? fileURLToPath(bundle) : undefined);
+  : (detectedBundle ? fileURLToPath(detectedBundle) : undefined);
 const pool = openDatabase(DATABASE_URL);
 const app = createApp(pool, {
   secureCookies,

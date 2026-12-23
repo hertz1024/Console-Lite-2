@@ -75,7 +75,7 @@ flowchart TD
 | 应用服务 | TypeScript + 受支持的 Node LTS，模块化单体；普通 API 与实时连接同源 |
 | 持久化 | PostgreSQL，会议状态、设备授权、命令去重和操作日志同库事务 |
 | 实时通信 | HTTP 提交命令，SSE 推送最新授权快照；重连重新获取完整状态 |
-| 附件 | 私有 S3 兼容对象存储（当前首版已用 PostgreSQL `meeting_files` 表同库事务落地，单会议上限 100 MB），文件元数据与所属会议保存在数据库 |
+| 附件 | 私有对象存储（Cloudflare 边缘主部署使用私有 R2 `console-lite-files`；Node/PG 私有化后端使用 PostgreSQL Large Object `content_oid` 分块流式存储，迁移与读取兼容旧 `bytea` 记录，单会议上限 100 MB），文件元数据与所属会议保存在数据库 |
 | 部署 | 首轮为支持 SSE 长连接的应用实例与持久化数据库，公开入口使用 HTTPS；对象存储随附件模块引入 |
 
 不采用仅依赖短生命周期请求的托管方式来承载实时服务。服务商与具体版本在落地时确定，并核对长连接、重启、备份、区域和费用。

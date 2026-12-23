@@ -6,7 +6,7 @@ defineProps<{ attendance?: Attendance }>()
 
 <template>
   <div class="attendance-strip" aria-label="席位与多数">
-    <div class="attendance-count">
+    <div class="attendance-count" :title="attendance?.votingCount ? `含出席并投票 ${attendance.votingCount} 席` : undefined">
       <span class="material-icons" aria-hidden="true">person</span>
       <span class="sr-only">出席席位</span>
       <strong>{{ attendance?.presentCount ?? 0 }}</strong>

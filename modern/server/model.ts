@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { computeAttendanceCounts, isPresentStatus, type UnifiedAttendanceStatus } from '../common/voting.js';
 import { AppError } from './errors.js';
 import { applyVoteCommand, ballots, getVote, getVoteFrame, renameVoteParticipant, voteMethods, votingMajorities, type SeatBallot, type Vote, type VoteFrame, type VoteSummary } from './votes.js';
 import {
@@ -19,8 +20,10 @@ export { accessRequired, AppError } from './errors.js';
 export { defaultTimer, normalizeTimers, pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer };
 
 const label = z.string().trim().min(1).max(120).refine((value) => !/[\u0000-\u001F\u007F\uD800-\uDFFF]/u.test(value));
-export const attendanceStatuses = ['unmarked', 'present', 'absent'] as const;
+export const attendanceStatuses = ['unmarked', 'present', 'voting', 'absent'] as const;
 export type AttendanceStatus = typeof attendanceStatuses[number];
+const _verifyAttendanceStatuses: readonly UnifiedAttendanceStatus[] = attendanceStatuses;
+void _verifyAttendanceStatuses;
 export const id = z.uuid().transform((value) => value.toLowerCase());
 const listLimit = 200;
 export const createMeetingBody = z.strictObject({ title: label });
@@ -205,6 +208,7 @@ export type CommandRequest = z.infer<typeof commandBody>;
 export type Seat = { id: string; name: string; present: boolean; status: AttendanceStatus };
 export type Attendance = {
   presentCount: number;
+  votingCount?: number;
   seatCount: number;
   simpleMajority: number;
   twoThirds: number;
@@ -223,20 +227,21 @@ export function normalizeSeats(seats: Partial<Seat>[]): Seat[] {
       id: seat.id ?? '',
       name: seat.name ?? '',
       status,
-      present: status === 'present',
+      present: isPresentStatus(status),
     };
   });
 }
 
 export function getAttendance(seats: Seat[]): Attendance | undefined {
   if (seats.length === 0) return undefined;
-  const presentCount = seats.filter((seat) => seat.status === 'present').length;
+  const counts = computeAttendanceCounts(seats);
   return {
-    presentCount,
-    seatCount: seats.length,
-    simpleMajority: Math.floor(presentCount / 2) + 1,
-    twoThirds: Math.ceil(2 * presentCount / 3),
-    twentyPercent: Math.ceil(presentCount / 5),
+    presentCount: counts.presentCount,
+    ...(counts.votingCount > 0 ? { votingCount: counts.votingCount } : {}),
+    seatCount: counts.seatCount,
+    simpleMajority: counts.simpleMajority,
+    twoThirds: counts.twoThirds,
+    twentyPercent: counts.twentyPercent,
   };
 }
 
@@ -337,8 +342,9 @@ function applySeatCommand(seats: Seat[], command: CommandRequest['command'], com
       if (targetIndex < 0) throw new AppError(404, 'SEAT_NOT_FOUND', '未找到此席位。');
       const status: AttendanceStatus = command.status ?? (command.present ? 'present' : 'unmarked');
       const current = seats[targetIndex]!;
-      if (current.status === status && current.present === (status === 'present')) return seats;
-      return seats.with(targetIndex, { ...current, status, present: status === 'present' });
+      const present = isPresentStatus(status);
+      if (current.status === status && current.present === present) return seats;
+      return seats.with(targetIndex, { ...current, status, present });
     }
     case 'seats.rename': {
       const targetIndex = seats.findIndex((seat) => seat.id === command.seatId);
@@ -435,7 +441,7 @@ export function applyCommand(snapshot: MeetingState, { command, commandId }: Com
   }
 
   if (command.type === 'votes.create' || command.type === 'votes.start' || command.type === 'votes.record' || command.type === 'votes.close') {
-    next.votes = applyVoteCommand(snapshot.votes, command, commandId, seats.filter((seat) => seat.status === 'present'), seats);
+    next.votes = applyVoteCommand(snapshot.votes, command, commandId, seats.filter((seat) => isPresentStatus(seat.status)), seats);
     if (next.votes !== snapshot.votes && (command.type === 'votes.record' || command.type === 'votes.close')
         && snapshot.publishedVote?.voteId === command.voteId && snapshot.publishedVote.round === command.round) {
       next.publishedVote = getVoteFrame(getVote(next.votes, command.voteId), command.round);

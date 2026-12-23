@@ -1,3 +1,6 @@
+import { formatClock } from '../common/format.js';
+import { ATTENDANCE_LABELS } from '../common/i18n.js';
+import { canVoteSeat, computeAttendanceCounts } from '../common/voting.js';
 import { readVotes, summarizeVoteRound, VOTES } from './votes.js';
 
 const MODES = {
@@ -10,7 +13,12 @@ const MODES = {
 };
 const MODE_ICONS = { cover: 'home', seats: 'event_seat', speakers: 'record_voice_over', timer: 'timer', files: 'folder', vote: 'thumbs_up_down' };
 
-const ATTENDANCE = { pending: '未点名', present: '出席', voting: '出席并投票', absent: '缺席' };
+const ATTENDANCE = {
+  pending: ATTENDANCE_LABELS.pending,
+  present: ATTENDANCE_LABELS.present,
+  voting: ATTENDANCE_LABELS.voting,
+  absent: ATTENDANCE_LABELS.absent,
+};
 const MAX_TIMER_SECONDS = 24 * 60 * 60 - 1;
 const STORAGE_KEY = 'console-lite-local-meeting-v1';
 const CHANNEL_KEY = 'console-lite-projector-session';
@@ -119,23 +127,22 @@ function settleSpeech(speech, now = Date.now()) {
 }
 
 function formatTime(ms) {
-  const seconds = Math.ceil(ms / 1000);
-  const minutes = Math.floor(seconds / 60);
-  return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+  return formatClock(ms, 'ceil');
 }
 
 function canVote(seat) {
-  return seat.status === 'present' || seat.status === 'voting';
+  return canVoteSeat(seat);
 }
 
 function attendance(seats) {
-  const present = seats.filter(canVote).length;
+  const counts = computeAttendanceCounts(seats);
   return {
-    present,
-    total: seats.length,
-    half: Math.floor(present / 2) + 1,
-    twoThirds: Math.ceil(present * 2 / 3),
-    twentyPercent: Math.ceil(present / 5),
+    present: counts.presentCount,
+    voting: counts.votingCount,
+    total: counts.seatCount,
+    half: counts.simpleMajority,
+    twoThirds: counts.twoThirds,
+    twentyPercent: counts.twentyPercent,
   };
 }
 

@@ -1,20 +1,21 @@
-export const VOTES = { pending: '未投', yes: '赞成', no: '反对', abstain: '弃权' };
-export const VOTE_RULES = {
-  none: '仅计票',
-  'voting-majority': '出席并投票者过半数',
-  'voting-two-thirds': '出席并投票者三分之二',
-  'present-majority': '按出席席位过半数',
-  'present-two-thirds': '按出席席位三分之二',
-  fixed: '指定赞成票数',
-  'legacy-two-thirds': '旧规则：出席席位减弃权后三分之二',
-};
+import { VOTE_LABELS_WITH_PENDING, VOTE_RULE_LABELS } from '../common/i18n.js';
+import { calculateVoteTarget, resolveVoteOutcome } from '../common/voting.js';
 
-export function startVoteRound(vote, names, kind) {
+export const VOTES = VOTE_LABELS_WITH_PENDING;
+export const VOTE_RULES = VOTE_RULE_LABELS;
+
+export function startVoteRound(vote, participants, kind) {
   const previous = vote.rounds.at(-1);
   if (previous && !previous.closed) return false;
   if (kind === 'carry' && !previous?.records.some(({ status }) => status === 'pending')) return false;
-  const records = kind === 'carry' ? previous.records.map((record) => ({ ...record }))
-    : names.map((name) => ({ name, status: 'pending' }));
+  const records = kind === 'carry'
+    ? previous.records.map((record) => ({ ...record }))
+    : participants.map((entry) => {
+      if (typeof entry === 'string') return { name: entry, status: 'pending' };
+      return entry.status === 'voting'
+        ? { name: entry.name, status: 'pending', canAbstain: false }
+        : { name: entry.name, status: 'pending' };
+    });
   if (!records.length) return false;
   vote.rounds.push({ kind, closed: false, records });
   return true;
@@ -23,20 +24,8 @@ export function startVoteRound(vote, names, kind) {
 export function summarizeVoteRound(vote, round) {
   const tally = { pending: 0, yes: 0, no: 0, abstain: 0 };
   for (const { status } of round.records) tally[status] += 1;
-  const voting = tally.yes + tally.no;
-  const present = round.records.length;
-  const targets = {
-    none: null,
-    'voting-majority': voting ? Math.floor(voting / 2) + 1 : null,
-    'voting-two-thirds': voting ? Math.ceil(voting * 2 / 3) : null,
-    'present-majority': Math.floor(present / 2) + 1,
-    'present-two-thirds': Math.ceil(present * 2 / 3),
-    fixed: vote.target,
-    'legacy-two-thirds': Math.ceil((present - tally.abstain) * 2 / 3) || null,
-  };
-  const target = targets[vote.rule];
-  const result = !round.closed || vote.rule === 'none' ? ''
-    : target === null ? '无有效票' : tally.yes >= target ? '通过' : '未通过';
+  const target = calculateVoteTarget(vote.rule, tally, round.records.length, vote.target);
+  const result = resolveVoteOutcome(vote.rule, target, tally.yes, round.closed, false);
   return { tally, target, result };
 }
 
@@ -58,9 +47,12 @@ export function readVotes(input, invalid) {
       const names = new Set();
       const records = round.records.map((record) => {
         if (typeof record?.name !== 'string' || !record.name.trim() || record.name.length > 100
-            || names.has(record.name) || !Object.hasOwn(VOTES, record.status)) invalid();
+            || names.has(record.name) || !Object.hasOwn(VOTES, record.status)
+            || (record.canAbstain !== undefined && typeof record.canAbstain !== 'boolean')) invalid();
         names.add(record.name);
-        return { name: record.name, status: record.status };
+        return record.canAbstain === false
+          ? { name: record.name, status: record.status, canAbstain: false }
+          : { name: record.name, status: record.status };
       });
       return { kind: round.kind, closed: round.closed, records };
     });

@@ -127,6 +127,7 @@ async function testApis(t: TestContext, options: { verifyIdempotentMigrate?: boo
       server.closeAllConnections();
     }
     await Promise.all([pool.end(), peerPool.end()]);
+    await admin.query('delete from ' + schema + '.meetings').catch(() => {});
     await admin.query('drop schema if exists ' + schema + ' cascade');
   });
   await admin.query('create schema ' + schema);
@@ -2426,4 +2427,209 @@ test('quality hardening regressions: legacy abstain target null, next round rena
   assert.equal(dry.expiredInvites, 1);
   const cleaned = await cleanupDatabase(pool, { inviteGraceDays: 7 });
   assert.equal(cleaned.expiredInvites, 1);
+});
+
+test('streams meeting files via PostgreSQL Large Objects, cleans up replaced/deleted OIds, and still reads legacy bytea rows', { timeout: 20_000 }, async (t) => {
+  const { api, pool } = await testApis(t, { verifyIdempotentMigrate: true });
+  const setup = await request(api, '/meetings', { json: { title: 'LO 流式存储验证' } });
+  const owner = cookie(setup);
+  const meeting = await json<OwnerAccess>(setup, 201);
+  const path = '/meetings/' + meeting.meetingId;
+
+  const countLo = async (oid: string) => {
+    const { rows } = await pool.query<{ c: string }>('select count(*)::text as c from pg_largeobject_metadata where oid = $1::oid', [oid]);
+    return Number(rows[0]!.c);
+  };
+
+  // 1. 构造 > 256 KiB 的 PDF 载荷以覆盖多块 64 KiB lowrite/loread 流式传输
+  const head = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n');
+  const filler = Buffer.alloc(300 * 1024, 0x41);
+  const largePdf = Buffer.concat([head, filler]);
+  const uploadRes = await fetch(`${api}/api${path}/files?name=${encodeURIComponent('大型议程.pdf')}&pageCount=3`, {
+    method: 'POST',
+    headers: { cookie: owner, 'content-type': 'application/pdf' },
+    body: new Uint8Array(largePdf),
+  });
+  const uploaded = await json<{ file: MeetingFile; snapshot: ControlSnapshot }>(uploadRes, 201);
+  const { rows: [row1] } = await pool.query<{ content_oid: string | null; has_bytea: boolean }>(
+    'select content_oid::text as content_oid, content is not null as has_bytea from meeting_files where id = $1',
+    [uploaded.file.id],
+  );
+  assert.ok(row1?.content_oid);
+  assert.equal(row1.has_bytea, false);
+  assert.equal(await countLo(row1.content_oid), 1);
+
+  const readRes = await request(api, `${path}/files/${uploaded.file.id}/content`, { cookie: owner });
+  assert.equal(readRes.status, 200);
+  assert.equal(Number(readRes.headers.get('content-length')), largePdf.length);
+  const downloaded = Buffer.from(await readRes.arrayBuffer());
+  assert.deepEqual(downloaded, largePdf);
+
+  // 2. 原地替换：新 OID 生效且触发器自动 lo_unlink 旧 OID
+  const replacedPdf = Buffer.concat([head, Buffer.alloc(180 * 1024, 0x42)]);
+  const replaceRes = await fetch(`${api}/api${path}/files/${uploaded.file.id}?pageCount=2`, {
+    method: 'PUT',
+    headers: { cookie: owner, 'content-type': 'application/pdf' },
+    body: new Uint8Array(replacedPdf),
+  });
+  const replaced = await json<{ file: MeetingFile; snapshot: ControlSnapshot }>(replaceRes, 200);
+  assert.equal(replaced.file.version, 2);
+  const { rows: [row2] } = await pool.query<{ content_oid: string | null }>(
+    'select content_oid::text as content_oid from meeting_files where id = $1',
+    [uploaded.file.id],
+  );
+  assert.ok(row2?.content_oid);
+  assert.notEqual(row2.content_oid, row1.content_oid);
+  assert.equal(await countLo(row1.content_oid), 0, '被替换的旧 LO 必须自动回收');
+  assert.equal(await countLo(row2.content_oid), 1);
+  const readReplaced = await request(api, `${path}/files/${uploaded.file.id}/content`, { cookie: owner });
+  assert.deepEqual(Buffer.from(await readReplaced.arrayBuffer()), replacedPdf);
+
+  // 3. 伪造魔数 / 空内容拒绝，不残留任何 Large Object
+  const beforeInvalid = await pool.query<{ c: string }>('select count(*)::text as c from pg_largeobject_metadata');
+  const badRes = await fetch(`${api}/api${path}/files?name=fake.png`, {
+    method: 'POST',
+    headers: { cookie: owner, 'content-type': 'image/png' },
+    body: Buffer.alloc(64, 0x58),
+  });
+  await errorCode(badRes, 400, 'INVALID_FILE_TYPE');
+  const afterInvalid = await pool.query<{ c: string }>('select count(*)::text as c from pg_largeobject_metadata');
+  assert.equal(afterInvalid.rows[0]!.c, beforeInvalid.rows[0]!.c);
+
+  // 4. 兼容读取迁移前存量 bytea 行（content_oid is null, content is not null）
+  const legacyFileId = randomUUID();
+  const legacyMd = Buffer.from('# 历史 bytea 文档');
+  await pool.query(
+    `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
+     values ($1, $2, 'legacy.md', 'markdown', 'text/markdown', $3, 1, 1, $4)`,
+    [legacyFileId, meeting.meetingId, legacyMd.length, legacyMd],
+  );
+  const legacyRead = await request(api, `${path}/files/${legacyFileId}/content`, { cookie: owner });
+  assert.equal(legacyRead.status, 200);
+  assert.equal(await legacyRead.text(), '# 历史 bytea 文档');
+
+  // 5. 永久删除会议通过级联触发器自动回收全部关联 Large Objects
+  const delRes = await request(api, path, { method: 'DELETE', cookie: owner });
+  assert.equal(delRes.status, 204);
+  assert.equal(await countLo(row2.content_oid), 0, '删会级联必须自动回收关联 LO');
+});
+
+test('handles streaming upload/download edge cases without LO leaks or connection exhaustion', { timeout: 25_000 }, async (t) => {
+  const { api, pool } = await testApis(t);
+  const setup = await request(api, '/meetings', { json: { title: 'LO 边界与断流验证' } });
+  const owner = cookie(setup);
+  const meeting = await json<OwnerAccess>(setup, 201);
+  const path = '/meetings/' + meeting.meetingId;
+  const parsedApi = new URL(api);
+
+  const loCount = async () => {
+    const { rows } = await pool.query<{ c: string }>('select count(*)::text as c from pg_largeobject_metadata');
+    return Number(rows[0]!.c);
+  };
+
+  // 1. 格式合法但无效的 cookie 上传缺参 query，必须优先返回 401 而非暴露 query 校验错误
+  const fakeToken = 'Z'.repeat(43);
+  const unauthRes = await fetch(`${api}/api${path}/files`, {
+    method: 'POST',
+    headers: { cookie: `console_grant=${fakeToken}`, 'content-type': 'application/pdf' },
+    body: Buffer.from('%PDF-1.4\n'),
+  });
+  await errorCode(unauthRes, 401, 'ACCESS_REQUIRED');
+
+  const initialLos = await loCount();
+
+  // 2. Chunked 无 Content-Length 上传超过 2 MB Markdown，必须返回 413 且零 LO 残留
+  const overMdStatus = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = httpRequest({
+      hostname: parsedApi.hostname,
+      port: Number(parsedApi.port),
+      path: `/api${path}/files?name=too-large.md`,
+      method: 'POST',
+      headers: {
+        cookie: owner,
+        'content-type': 'text/markdown',
+        'transfer-encoding': 'chunked',
+      },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    const block = Buffer.alloc(256 * 1024, 0x61);
+    for (let i = 0; i < 9; i += 1) req.write(block); // 2.25 MiB > 2 MiB
+    req.end();
+  });
+  assert.equal(overMdStatus.status, 413);
+  assert.equal(JSON.parse(overMdStatus.body).error.code, 'FILE_TOO_LARGE');
+  assert.equal(await loCount(), initialLos, '超限 chunked 上传回滚后不得残留 LO');
+
+  // 3. HTTP 上传中途断流（aborted），事务回滚且零 LO 残留
+  await new Promise<void>((resolve) => {
+    const req = httpRequest({
+      hostname: parsedApi.hostname,
+      port: Number(parsedApi.port),
+      path: `/api${path}/files?name=aborted.pdf&pageCount=1`,
+      method: 'POST',
+      headers: {
+        cookie: owner,
+        'content-type': 'application/pdf',
+        'content-length': String(512 * 1024),
+      },
+    });
+    req.on('error', () => resolve());
+    req.write(Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(128 * 1024, 0x41)]));
+    setTimeout(() => {
+      req.destroy();
+      resolve();
+    }, 30);
+  });
+  await delay(200);
+  assert.equal(await loCount(), initialLos, '中断上传后不得残留 LO');
+
+  // 4. 下载 >512 KiB 大文件并在首块到达时立刻中断连接，验证 PG 连接池正常归还无 idle in transaction 泄漏
+  const bigPdf = Buffer.concat([Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n'), Buffer.alloc(640 * 1024, 0x43)]);
+  const upRes = await fetch(`${api}/api${path}/files?name=stream.pdf&pageCount=2`, {
+    method: 'POST',
+    headers: { cookie: owner, 'content-type': 'application/pdf' },
+    body: new Uint8Array(bigPdf),
+  });
+  const uploaded = await json<{ file: MeetingFile }>(upRes, 201);
+  await new Promise<void>((resolve, reject) => {
+    const req = httpRequest({
+      hostname: parsedApi.hostname,
+      port: Number(parsedApi.port),
+      path: `/api${path}/files/${uploaded.file.id}/content?download=1`,
+      method: 'GET',
+      headers: { cookie: owner },
+    }, (res) => {
+      assert.equal(res.statusCode, 200);
+      res.once('data', () => {
+        res.destroy();
+        resolve();
+      });
+      res.on('error', () => resolve());
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  await delay(200);
+  const { rows: [poolState] } = await pool.query<{ idle_tx: string }>(
+    `select count(*)::text as idle_tx from pg_stat_activity
+     where datname = current_database() and state = 'idle in transaction'`,
+  );
+  assert.equal(Number(poolState!.idle_tx), 0, '下载提前断开后不得残留 idle in transaction 连接');
+
+  // 5. 模拟下载时已记录的 LO 不存在，返回合法错误且不残留 Content-Length 不匹配异常
+  const { rows: [oidRow] } = await pool.query<{ content_oid: string }>(
+    'select content_oid::text as content_oid from meeting_files where id = $1',
+    [uploaded.file.id],
+  );
+  await pool.query('select lo_unlink($1::oid)', [oidRow!.content_oid]);
+  const brokenRes = await request(api, `${path}/files/${uploaded.file.id}/content`, { cookie: owner });
+  assert.ok(brokenRes.status >= 500, '缺失 LO 时应返回 5xx');
+
+  // 6. 清理整场会议
+  const delRes = await request(api, path, { method: 'DELETE', cookie: owner });
+  assert.equal(delRes.status, 204);
 });

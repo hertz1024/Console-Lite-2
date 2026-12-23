@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { ROLE_LABELS } from '../../common/i18n.js'
+import { seatInvitePrintHtml } from '../../common/records.js'
+import { isPresentStatus } from '../../common/voting.js'
 import {
   ApiError, getCachedCapabilities, hasKnownRealtimeMode, loadCapabilities, meetingPath, request,
   type BatchInviteRequest, type BatchInviteResult, type Command, type CommandRequest, type ControlSnapshot, type Device, type Invitation,
@@ -12,6 +15,7 @@ import TimerFace from './TimerFace.vue'
 import AttendanceStrip from './AttendanceStrip.vue'
 import VoteTally from './VoteTally.vue'
 import VoterView from './VoterView.vue'
+import QrCode from './QrCode.vue'
 import { formatClock, speechState } from './speech'
 
 function reloadPage() {
@@ -100,7 +104,7 @@ const ProjectedContent = defineAsyncComponent({
   delay: 0,
 })
 
-const roles: Record<Role, string> = { owner: '管理员', editor: '编辑', projector: '投影', voter: '席位' }
+const roles: Record<Role, string> = ROLE_LABELS
 const venueClient = (window as Window & { consoleLiteCloud?: boolean }).consoleLiteCloud === true
 const sections = [
   { id: 'home', label: '主页', icon: 'home' },
@@ -151,6 +155,7 @@ type RecoveryAttempt = { meetingId: string; key: string; attempt: string }
 const pendingRecovery = shallowRef<RecoveryAttempt | null>(null)
 const invitation = shallowRef<Invitation | null>(null)
 const batchInvitations = shallowRef<BatchInviteResult | null>(null)
+const expandedBatchQrId = ref('')
 const invites = shallowRef<InvitationDetails[]>([])
 const inviteSeat = ref('')
 const devices = shallowRef<Device[]>([])
@@ -268,6 +273,7 @@ function report(error: unknown, fallback: string) {
     VOTE_SEAT_NOT_FOUND: '此席位不在本项表决名单内。',
     ELECTRONIC_VOTE_OPEN: '请先结束正在进行的电子表决。',
     ELECTRONIC_BALLOT_REQUIRED: '本轮由代表席位终端提交选票。',
+    ABSTAIN_NOT_ALLOWED: '出席并投票的席位不得弃权。',
     STALE_BALLOT: '此席位的选票已更新，请同步后重试。',
     SEAT_NOT_FOUND: '未找到此席位。',
     SEAT_NAME_TAKEN: '已存在同名席位。',
@@ -313,6 +319,7 @@ function applySnapshot(incoming: Snapshot) {
     recoveryKey.value = ''
     invitation.value = null
     batchInvitations.value = null
+    expandedBatchQrId.value = ''
     devices.value = []
     pendingCommand.value = null
     if (incoming.role !== 'owner' && (activeSection.value === 'devices' || activeSection.value === 'record')) {
@@ -350,6 +357,7 @@ function returnHome() {
   pendingRecovery.value = null
   invitation.value = null
   batchInvitations.value = null
+  expandedBatchQrId.value = ''
   inviteSeat.value = ''
   devices.value = []
   invites.value = []
@@ -832,7 +840,7 @@ async function createBatchInvites(input: BatchInviteRequest) {
     const joinedSeatIds = new Set(devices.value.filter(d => d.role === 'voter' && d.seatId).map(d => d.seatId!))
     const joinedSeatNames = new Set(devices.value.filter(d => d.role === 'voter' && d.seat).map(d => d.seat!))
     const targetSeats = active.seats.filter((seat) => {
-      if (input.scope === 'present' && seat.status !== 'present') return false
+      if (input.scope === 'present' && !isPresentStatus(seat.status)) return false
       if (input.scope === 'selected' && !input.seatIds?.includes(seat.id)) return false
       if (input.skipJoined !== false && (joinedSeatIds.has(seat.id) || joinedSeatNames.has(seat.name))) return false
       return true
@@ -879,6 +887,29 @@ function downloadBatchInvites(result: BatchInviteResult) {
   link.download = 'console-lite-seat-invites.txt'
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function downloadPrintablePasses(items: Invitation[], filename = 'console-lite-seat-passes.html') {
+  const activeTitle = control.value?.title || 'Console Lite'
+  const html = seatInvitePrintHtml(
+    activeTitle,
+    items.map((item) => ({
+      seat: item.role === 'voter' ? item.seat : roles[item.role],
+      url: formatInviteUrl(item.token),
+      expiresAt: item.expiresAt,
+    })),
+  )
+  const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  message.value = '已下载可打印席位入场单 (HTML)，打开后按 Ctrl+P / ⌘P 即可按 A4 裁切打印。'
+}
+
+function toggleBatchQr(id: string) {
+  expandedBatchQrId.value = expandedBatchQrId.value === id ? '' : id
 }
 
 async function updateInvite(action: 'create' | 'reissue' | 'revoke', input: InvitationRequest | InvitationDetails) {
@@ -1336,7 +1367,7 @@ onUnmounted(() => {
             <option v-for="seat in control.seats" :key="seat.id" :value="seat.id">{{ seat.name }}</option>
           </select>
           <button class="button" type="submit" :disabled="!canInvite || !control.seats.some(seat => seat.id === inviteSeat)">创建席位邀请</button>
-          <button class="button" type="button" :disabled="!canInvite || !control.seats.some(seat => seat.status === 'present')"
+          <button class="button" type="button" :disabled="!canInvite || !control.seats.some(seat => isPresentStatus(seat.status))"
             @click="createBatchInvites({ scope: 'present', skipJoined: true })">批量生成出席席位邀请</button>
           <button class="button button--quiet" type="button" :disabled="!canInvite"
             @click="createBatchInvites({ scope: 'all', skipJoined: true })">批量生成全部未入场邀请</button>
@@ -1345,9 +1376,10 @@ onUnmounted(() => {
           <div class="section-heading">
             <p class="hint">已生成 {{ batchInvitations.invitations.length }} 条逐席独立邀请<template v-if="batchInvitations.skippedJoined">（跳过 {{ batchInvitations.skippedJoined }} 个已入场席位）</template></p>
             <div class="actions">
-              <button class="button button--primary" type="button" @click="copy(batchInviteText(batchInvitations), '邀请清单')">复制全部清单</button>
-              <button class="button" type="button" @click="downloadBatchInvites(batchInvitations)">下载清单</button>
-              <button class="button button--quiet" type="button" @click="batchInvitations = null">关闭</button>
+              <button class="button button--primary" type="button" @click="downloadPrintablePasses(batchInvitations.invitations)">下载打印入场单 (HTML)</button>
+              <button class="button" type="button" @click="copy(batchInviteText(batchInvitations), '邀请清单')">复制全部清单</button>
+              <button class="button" type="button" @click="downloadBatchInvites(batchInvitations)">下载文本清单</button>
+              <button class="button button--quiet" type="button" @click="batchInvitations = null; expandedBatchQrId = ''">关闭</button>
             </div>
           </div>
           <ul class="legacy-list batch-invite-list">
@@ -1355,23 +1387,35 @@ onUnmounted(() => {
               <strong>{{ item.role === 'voter' ? item.seat : roles[item.role] }}</strong>
               <input class="secret" readonly :aria-label="`${item.role === 'voter' ? item.seat : roles[item.role]} 邀请链接`"
                 :value="formatInviteUrl(item.token)" @focus="($event.target as HTMLInputElement).select()">
+              <button class="button button--quiet" type="button" :aria-expanded="expandedBatchQrId === item.id"
+                @click="toggleBatchQr(item.id)">{{ expandedBatchQrId === item.id ? '收起码' : '二维码' }}</button>
               <button class="button button--quiet" type="button"
                 @click="copy(formatInviteUrl(item.token), (item.role === 'voter' ? item.seat : roles[item.role]) + '邀请链接')">复制</button>
+              <div v-if="expandedBatchQrId === item.id" class="batch-invite-qr">
+                <QrCode :value="formatInviteUrl(item.token)" :size="136" :label="`${item.role === 'voter' ? item.seat : roles[item.role]} 入场二维码`" />
+                <span class="hint">扫码直接加入（仅限一次）</span>
+              </div>
             </li>
           </ul>
         </div>
         <div v-if="invitation" class="invitation">
-          <div class="invite-link">
-            <label for="invite-url">{{ roles[invitation.role] }}邀请链接</label>
-            <input id="invite-url" class="secret" readonly :value="invitationUrl" @focus="($event.target as HTMLInputElement).select()">
+          <div class="invite-qr-wrap">
+            <QrCode :value="invitationUrl" :size="112" :label="`${invitation.role === 'voter' ? invitation.seat : roles[invitation.role]} 入场二维码`" />
           </div>
-          <div class="actions">
-            <button class="button button--primary" @click="copy(invitationUrl, '邀请链接')">复制链接</button>
-            <button v-if="venueClient && invitation.role === 'projector'" class="button" @click="openVenueProjector">打开会场投影</button>
-            <button class="button button--quiet" @click="invitation = null">关闭</button>
+          <div class="invite-details">
+            <div class="invite-link">
+              <label for="invite-url">{{ roles[invitation.role] }}邀请链接</label>
+              <input id="invite-url" class="secret" readonly :value="invitationUrl" @focus="($event.target as HTMLInputElement).select()">
+            </div>
+            <div class="actions">
+              <button class="button button--primary" @click="copy(invitationUrl, '邀请链接')">复制链接</button>
+              <button class="button" type="button" @click="downloadPrintablePasses([invitation], 'console-lite-invite-pass.html')">下载入场单</button>
+              <button v-if="venueClient && invitation.role === 'projector'" class="button" @click="openVenueProjector">打开会场投影</button>
+              <button class="button button--quiet" @click="invitation = null">关闭</button>
+            </div>
+            <p v-if="invitation.role === 'voter'" class="hint">授权席位：{{ invitation.seat }}</p>
+            <p class="hint">仅限一次加入，有效期至 {{ dateTime(invitation.expiresAt) }}</p>
           </div>
-          <p v-if="invitation.role === 'voter'" class="hint">授权席位：{{ invitation.seat }}</p>
-          <p class="hint">仅限一次加入，有效期至 {{ dateTime(invitation.expiresAt) }}</p>
         </div>
         <div class="access-lists">
           <section aria-labelledby="pending-invites-heading">

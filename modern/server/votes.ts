@@ -1,11 +1,19 @@
 import { AppError } from './errors.js';
+import {
+  calculateVoteTarget, canParticipantAbstain, CLOUD_VOTING_MAJORITIES, resolveVoteRuleFromCloud,
+  type CloudVotingMajority, type UnifiedAttendanceStatus,
+} from '../common/voting.js';
 
 export const ballots = ['yes', 'no', 'abstain'] as const;
 export type Ballot = typeof ballots[number];
 export const voteMethods = ['roll-call', 'electronic'] as const;
 export type VoteMethod = typeof voteMethods[number];
-export const votingMajorities = ['simple', 'two-thirds'] as const;
+export const votingMajorities = ['simple', 'two-thirds', 'present-simple', 'present-two-thirds'] as const;
 export type VotingMajority = typeof votingMajorities[number];
+// 编译期守卫：确保与 common/voting.js 的 CLOUD_VOTING_MAJORITIES 保持一致。
+const _verifyMajorities: readonly CloudVotingMajority[] = CLOUD_VOTING_MAJORITIES;
+void _verifyMajorities;
+export type ParticipantVotingStatus = 'present' | 'voting';
 export type VoteCommand =
   | { type: 'votes.create'; title: string; roundLimit: number; target: number; method?: VoteMethod; majority?: VotingMajority }
   | { type: 'votes.start'; voteId: string; allowExceed?: boolean }
@@ -19,6 +27,7 @@ export type Round = {
   versions?: number[];
   participants?: string[];
   participantIds?: string[];
+  participantStatuses?: ParticipantVotingStatus[];
 };
 
 export type Vote = {
@@ -44,7 +53,7 @@ export type VoteFrame = VoteRoundSummary & {
   voteId: string;
   title: string;
   method?: VoteMethod;
-  records: { name: string; ballot: Ballot | null }[];
+  records: { name: string; ballot: Ballot | null; canAbstain?: false }[];
 };
 
 export type VoteSummary = Pick<Vote, 'id' | 'title' | 'roundLimit' | 'target' | 'majority'> & {
@@ -59,6 +68,7 @@ export type SeatBallot = {
   round: number;
   ballot: Ballot | null;
   version: number;
+  canAbstain?: false;
 };
 
 export function getVote(votes: Vote[], id: string): Vote {
@@ -80,12 +90,8 @@ function summarize(vote: Vote, round: Round, number: number): VoteRoundSummary {
   const tally = { yes: 0, no: 0, abstain: 0, pending: 0 };
   for (const ballot of round.ballots) tally[ballot ?? 'pending'] += 1;
   const participants = roundParticipants(vote, round);
-  const effective = participants.length - tally.abstain;
-  let target = vote.target === -1 ? (effective > 0 ? Math.ceil(effective * 2 / 3) : null) : vote.target || null;
-  if (vote.majority) {
-    const counted = tally.yes + tally.no;
-    target = counted === 0 ? null : vote.majority === 'simple' ? Math.floor(counted / 2) + 1 : Math.ceil(counted * 2 / 3);
-  }
+  const rule = resolveVoteRuleFromCloud(vote.majority, vote.target);
+  const target = calculateVoteTarget(rule, tally, participants.length, vote.target > 0 ? vote.target : null);
   return { round: number, closed: round.closed, tally, target };
 }
 
@@ -98,7 +104,11 @@ export function getVoteFrame(vote: Vote, number: number): VoteFrame {
     voteId: vote.id,
     title: vote.title,
     ...(vote.method === 'electronic' ? { method: vote.method } : {}),
-    records: participants.map((name, index) => ({ name, ballot: round.ballots[index] ?? null })),
+    records: participants.map((name, index) => ({
+      name,
+      ballot: round.ballots[index] ?? null,
+      ...(round.participantStatuses?.[index] === 'voting' ? { canAbstain: false as const } : {}),
+    })),
   };
 }
 
@@ -138,6 +148,7 @@ export function getSeatBallot(votes: Vote[], seatId: string | null, seatName: st
   return {
     voteId: vote.id, title: vote.title, round: vote.rounds.length,
     ballot: round.ballots[index] ?? null, version: round.versions?.[index] ?? 0,
+    ...(round.participantStatuses?.[index] === 'voting' ? { canAbstain: false as const } : {}),
   };
 }
 
@@ -149,6 +160,9 @@ export function castVote(votes: Vote[], command: CastVote, seatId: string | null
   }
   const index = findParticipantIndex(vote, round, seatId, seatName);
   if (index < 0) throw new AppError(403, 'VOTE_SEAT_NOT_FOUND', '此席位未列入本项表决。');
+  if (command.ballot === 'abstain' && !canParticipantAbstain(round.participantStatuses?.[index])) {
+    throw new AppError(409, 'ABSTAIN_NOT_ALLOWED', '出席并投票的席位不得弃权。');
+  }
   const versions = round.versions ?? roundParticipants(vote, round).map(() => 0);
   if (versions[index] !== expectedVersion) throw new AppError(409, 'STALE_BALLOT', '此席位的选票已更新，请同步后重试。');
   if (round.ballots[index] === command.ballot) return votes;
@@ -199,7 +213,7 @@ export function applyVoteCommand(
   votes: Vote[],
   command: VoteCommand,
   commandId: string,
-  presentSeats: { id: string; name: string }[],
+  presentSeats: { id: string; name: string; status?: UnifiedAttendanceStatus }[],
   allSeats?: { id: string; name: string }[],
 ): Vote[] {
   if (command.type === 'votes.create') {
@@ -240,11 +254,17 @@ export function applyVoteCommand(
         ...(vote.participantIds ? { participantIds: vote.participantIds.slice() } : {}),
       },
     );
+    const participantStatuses: ParticipantVotingStatus[] | undefined = latest
+      ? latest.participantStatuses?.slice()
+      : (presentSeats.some((seat) => seat.status === 'voting')
+        ? presentSeats.map((seat) => (seat.status === 'voting' ? 'voting' : 'present'))
+        : undefined);
     const round: Round = {
       closed: false,
       ballots: electronic || !latest ? participants.map(() => null) : latest.ballots.slice(),
       participants,
       ...(participantIds ? { participantIds } : {}),
+      ...(participantStatuses ? { participantStatuses } : {}),
     };
     updated = {
       ...vote,
@@ -262,6 +282,9 @@ export function applyVoteCommand(
       if (vote.method === 'electronic') throw new AppError(403, 'ELECTRONIC_BALLOT_REQUIRED', '本轮由代表席位终端提交选票。');
       const index = roundParticipants(vote, latest).indexOf(command.seat);
       if (index === -1) throw new AppError(404, 'VOTE_SEAT_NOT_FOUND', '此席位不在本项表决名单内。');
+      if (command.ballot === 'abstain' && !canParticipantAbstain(latest.participantStatuses?.[index])) {
+        throw new AppError(409, 'ABSTAIN_NOT_ALLOWED', '出席并投票的席位不得弃权。');
+      }
       if (latest.ballots[index] === command.ballot) return votes;
       const recorded = latest.ballots.map((ballot, slot) => slot === index ? command.ballot : ballot);
       updated = { ...vote, rounds: [...vote.rounds.slice(0, -1), { ...latest, ballots: recorded }] };

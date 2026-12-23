@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker, screen } from 'electron';
-import { access, copyFile } from 'node:fs/promises';
+import { access, copyFile, writeFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Documents } from './documents.mjs';
@@ -219,6 +219,9 @@ function makeMenu() {
       file('save', '保存', 'CmdOrCtrl+S'),
       file('save-as', '另存为…', 'CmdOrCtrl+Shift+S'),
       { type: 'separator' },
+      file('export-record-html', '导出会议记录 (HTML)…'),
+      file('export-ballots-csv', '导出表决记录 (CSV)…'),
+      { type: 'separator' },
       { label: '关闭窗口', role: 'close' },
     ] },
     { label: '编辑', submenu: [
@@ -305,6 +308,27 @@ controllerHandle('document:export-attachment', async (id, name) => {
   });
   if (canceled || !filePath) return false;
   await copyFile(sourcePath, filePath);
+  return true;
+});
+controllerHandle('document:export-text', async (name, contents, kind) => {
+  if (typeof contents !== 'string' || (kind !== 'html' && kind !== 'csv')) {
+    throw new Error('不支持的导出文件类型。');
+  }
+  const ext = kind;
+  const fallback = kind === 'html' ? '会议记录.html' : '表决记录.csv';
+  const safeName = sanitizeFilename(typeof name === 'string' ? name : fallback, fallback);
+  const defaultPath = safeName.toLowerCase().endsWith(`.${ext}`) ? safeName : `${safeName}.${ext}`;
+  const filter = kind === 'html'
+    ? { name: 'HTML 会议记录', extensions: ['html'] }
+    : { name: 'CSV 表决记录', extensions: ['csv'] };
+  const { canceled, filePath } = await dialog.showSaveDialog(controller, {
+    title: kind === 'html' ? '导出会议记录' : '导出表决记录',
+    defaultPath,
+    filters: [filter],
+  });
+  if (canceled || !filePath) return false;
+  const finalPath = filePath.toLowerCase().endsWith(`.${ext}`) ? filePath : `${filePath}.${ext}`;
+  await writeFile(finalPath, contents, 'utf8');
   return true;
 });
 controllerHandle('document:import-legacy', async (kind) => {

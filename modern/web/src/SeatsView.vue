@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { ATTENDANCE_LABELS } from '../../common/i18n.js'
 import { sortSeatNamesByPinyin } from '../../common/pinyin.js'
+import { computeAttendanceCounts, isPresentStatus } from '../../common/voting.js'
 import type { Command, ControlSnapshot, Seat } from './api'
 
 const props = defineProps<{
@@ -17,16 +19,8 @@ const renameInput = ref('')
 const renameError = ref('')
 
 const currentNames = computed(() => props.seats.map(seat => seat.name))
-const counts = computed(() => {
-  let present = 0
-  let absent = 0
-  for (const seat of props.seats) {
-    if (seat.status === 'present') present += 1
-    else if (seat.status === 'absent') absent += 1
-  }
-  return { present, absent, unmarked: props.seats.length - present - absent }
-})
-const statusLabels = { present: '出席', absent: '缺席', unmarked: '未点名' } as const
+const counts = computed(() => computeAttendanceCounts(props.seats))
+const statusLabels = ATTENDANCE_LABELS
 const roster = computed({
   get: () => draft.value?.text ?? currentNames.value.join('\n'),
   set: text => {
@@ -77,7 +71,15 @@ function togglePresent(seat: Seat) {
   void props.submit({
     type: 'seats.set',
     seatId: seat.id,
-    status: seat.status === 'present' ? 'unmarked' : 'present',
+    status: isPresentStatus(seat.status) ? 'unmarked' : 'present',
+  })
+}
+
+function toggleVoting(seat: Seat) {
+  void props.submit({
+    type: 'seats.set',
+    seatId: seat.id,
+    status: seat.status === 'voting' ? 'present' : 'voting',
   })
 }
 
@@ -131,7 +133,9 @@ async function confirmRename(seat: Seat) {
           编辑名单 <span class="material-icons" aria-hidden="true">edit</span>
         </button>
       </div>
-      <p v-if="seats.length" class="hint seats-summary">出席 {{ counts.present }} · 缺席 {{ counts.absent }} · 未点名 {{ counts.unmarked }}</p>
+      <p v-if="seats.length" class="hint seats-summary">
+        出席 {{ counts.presentCount }}<template v-if="counts.votingCount > 0">（含出席并投票 {{ counts.votingCount }}）</template> · 缺席 {{ counts.absentCount }} · 未点名 {{ counts.unmarkedCount }}
+      </p>
     </div>
     <form v-show="editing" id="roster-editor" class="roster-form" @submit.prevent="saveSeats">
       <label>编辑席位名单
@@ -166,14 +170,16 @@ async function confirmRename(seat: Seat) {
             <p v-else class="hint seat-rename-note">改名不会影响已加入终端。</p>
           </form>
         </div>
-        <div v-else class="legacy-row seat-row" :class="{ 'legacy-row--active': seat.status === 'present' }" :data-status="seat.status">
+        <div v-else class="legacy-row seat-row" :class="{ 'legacy-row--active': isPresentStatus(seat.status) }" :data-status="seat.status">
           <label class="attendance-main">
-            <input class="attendance-checkbox" type="checkbox" :checked="seat.status === 'present'" :disabled="!enabled" :aria-label="`${seat.name} 出席`"
+            <input class="attendance-checkbox" type="checkbox" :checked="isPresentStatus(seat.status)" :disabled="!enabled" :aria-label="`${seat.name} 出席`"
               @click.prevent="togglePresent(seat)">
             <span>{{ seat.name }}</span>
-            <span class="attendance-status" :class="{ 'sr-only': seat.status !== 'absent' }">{{ statusLabels[seat.status] }}</span>
+            <span class="attendance-status" :class="{ 'sr-only': seat.status !== 'absent' && seat.status !== 'voting' }">{{ statusLabels[seat.status] }}</span>
           </label>
           <div class="seat-row-actions">
+            <button class="button button--quiet seat-voting-toggle" type="button" :aria-pressed="seat.status === 'voting'"
+              :aria-label="`${seat.name} 出席并投票`" title="标记为出席并投票（不得弃权）" :disabled="!enabled" @click="toggleVoting(seat)">并投票</button>
             <button class="button button--quiet" type="button" :aria-pressed="seat.status === 'absent'"
               :aria-label="`${seat.name} 缺席`" :disabled="!enabled" @click="toggleAbsent(seat)">缺席</button>
             <button class="button button--quiet" type="button" :aria-label="`修改 ${seat.name} 名称`"

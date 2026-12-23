@@ -3,6 +3,9 @@
   "workspaces": {
     ".": {
       "entry": [
+        "server/index.ts",
+        "server/migrate.ts",
+        "server/cleanup.ts",
         "local/app.js",
         "local/*.test.js",
         "common/legacy-import/browser.js",

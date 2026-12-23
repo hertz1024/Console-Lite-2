@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildScene, canStartSpeech, createClock, createSpeech, exportMeeting, freezeScene, initialMeeting, readMeeting, settleSpeech, startSpeech } from './model.js';
+import { buildScene, canStartSpeech, createClock, createSpeech, exportMeeting, formatTime, freezeScene, initialMeeting, readMeeting, settleSpeech, startSpeech } from './model.js';
 import { startVoteRound, summarizeVoteRound } from './votes.js';
 
 test('each speaker uses only their actual speaking time from the group budget', () => {
@@ -105,4 +105,33 @@ test('v4 meeting preserves multiple timers and multiple speaker lists across exp
   assert.deepEqual(roundtrip.speakers, ['法国']);
   assert.equal(buildScene(roundtrip, 'timer', null, { timerId: 't2' }).timer.label, '自由磋商');
   assert.equal(buildScene(roundtrip, 'speakers', null, { speakerListId: 'sp2' }).listName, '有主持核心磋商');
+});
+
+test('formatTime matches unified HH:MM:SS rule and voting seats disable abstain across roundtrip', () => {
+  assert.equal(formatTime(90_000), '01:30');
+  assert.equal(formatTime(7_200_000), '02:00:00');
+  assert.equal(formatTime(-100), '00:00');
+
+  const meeting = initialMeeting();
+  meeting.seats = [
+    { name: '中国', status: 'voting' },
+    { name: '法国', status: 'present' },
+  ];
+  const vote = { id: 'v-rule', title: '实质性草案', rule: 'present-two-thirds', target: null, rounds: [] };
+  meeting.votes.push(vote);
+  meeting.selectedVoteId = vote.id;
+  assert.equal(startVoteRound(vote, meeting.seats.map(({ name, status }) => ({ name, status })), 'fresh'), true);
+  assert.equal(vote.rounds[0].records[0].canAbstain, false);
+  assert.equal(vote.rounds[0].records[1].canAbstain, undefined);
+  vote.rounds[0].records[0].status = 'yes';
+  vote.rounds[0].records[1].status = 'abstain';
+  vote.rounds[0].closed = true;
+  assert.deepEqual(summarizeVoteRound(vote, vote.rounds[0]), {
+    tally: { pending: 0, yes: 1, no: 0, abstain: 1 },
+    target: 2,
+    result: '未通过',
+  });
+  const roundtrip = readMeeting(exportMeeting(meeting));
+  assert.equal(roundtrip.votes[0].rounds[0].records[0].canAbstain, false);
+  assert.equal(roundtrip.votes[0].rounds[0].records[1].canAbstain, undefined);
 });

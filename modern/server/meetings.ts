@@ -1,8 +1,11 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { Readable } from 'node:stream';
 import type { Pool, PoolClient } from 'pg';
 import { estimatePdfPageCount, readLegacyTarBytesAsync } from '../common/legacy-import/index.js';
+import { isPresentStatus } from '../common/voting.js';
 import { transaction } from './database.js';
-import { maxMeetingFileBytes, maxMeetingFileCount, maxPdfPages, validateUpload } from './files.js';
+import { maxMeetingFileBytes, maxMeetingFileCount, maxPdfPages, normalizeUploadMimeType, validateUpload } from './files.js';
+import { createLargeObjectReadStream, streamUploadToLargeObject, unlinkLargeObjectBestEffort, writeLargeObjectFromBuffer } from './large-objects.js';
 import {
   accessRequired, AppError, applyCommand, defaultTimer, formatScopedInviteToken, getAttendance, normalizeSeats, normalizeTimers,
   pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
@@ -387,6 +390,7 @@ export async function readSnapshots(pool: Pool, meetingId: string, tokens: strin
             round: openVote.roundNumber,
             ballot: openRound.ballots[index] ?? null,
             version: openRound.versions?.[index] ?? 0,
+            ...(openRound.participantStatuses?.[index] === 'voting' ? { canAbstain: false as const } : {}),
           };
         }
       }
@@ -528,7 +532,7 @@ export async function createBatchInvites(pool: Pool, meetingId: string, grantTok
     const seats = normalizeSeats(meeting.seats);
     let targets: Seat[];
     if (input.scope === 'present') {
-      targets = seats.filter((seat) => seat.status === 'present');
+      targets = seats.filter((seat) => isPresentStatus(seat.status));
     } else if (input.scope === 'all') {
       targets = seats;
     } else {
@@ -895,6 +899,7 @@ async function recordControlCommand(client: PoolClient, meeting: MeetingRow, gra
   const attendanceChanged = !seatsUnchanged && (
     current.attendance?.seatCount !== next.attendance?.seatCount
     || current.attendance?.presentCount !== next.attendance?.presentCount
+    || current.attendance?.votingCount !== next.attendance?.votingCount
   );
   const publishedChanged = current.published !== next.published;
   const publishedSpeakerListChanged = current.publishedSpeakerList !== next.publishedSpeakerList;
@@ -986,9 +991,19 @@ async function recordControlCommand(client: PoolClient, meeting: MeetingRow, gra
   return { ...next, votes: votes === meeting.votes ? current.votes : summarizeVotes(votes) };
 }
 
-export async function assertCanUpload(pool: Pool, meetingId: string, token: string): Promise<void> {
-  const { rows: [row] } = await pool.query<{ role: Role; archived_at: Date | null }>(
-    `select g.role, m.archived_at
+export async function assertCanUpload(
+  pool: Pool,
+  meetingId: string,
+  token: string,
+  options?: { fileId?: string; contentType?: string; declaredSizeBytes?: number },
+): Promise<void> {
+  const { rows: [row] } = await pool.query<{
+    role: Role;
+    archived_at: Date | null;
+    files: MeetingFile[] | null;
+  }>(
+    `select g.role, m.archived_at,
+       case when g.role in ('owner', 'editor') then m.files end as files
      from meetings m
      join grants g on g.meeting_id = m.id
      where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
@@ -999,6 +1014,164 @@ export async function assertCanUpload(pool: Pool, meetingId: string, token: stri
     throw new AppError(403, 'FORBIDDEN', '此设备没有上传资料的权限。');
   }
   if (row.archived_at) throw archivedMeeting();
+  if (!options) return;
+  const check = options.contentType !== undefined ? normalizeUploadMimeType(options.contentType) : null;
+  const existing = row.files ?? [];
+  const added = typeof options.declaredSizeBytes === 'number' && Number.isFinite(options.declaredSizeBytes) && options.declaredSizeBytes > 0
+    ? options.declaredSizeBytes
+    : 0;
+  if (check && options.declaredSizeBytes !== undefined && options.declaredSizeBytes > check.maxBytes) {
+    throw new AppError(
+      413,
+      'FILE_TOO_LARGE',
+      check.kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。',
+    );
+  }
+  if (options.fileId) {
+    const target = existing.find((item) => item.id === options.fileId);
+    if (!target) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
+    if (check && target.kind !== check.kind) {
+      throw new AppError(400, 'FILE_KIND_MISMATCH', '原地替换资料时必须上传相同类型的文件。');
+    }
+    const otherBytes = existing.reduce((sum, item) => sum + (item.id === options.fileId ? 0 : item.sizeBytes), 0);
+    if (otherBytes + added > maxMeetingFileBytes) {
+      throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
+    }
+  } else {
+    const usedBytes = existing.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (existing.length >= maxMeetingFileCount || usedBytes + added > maxMeetingFileBytes) {
+      throw new AppError(409, 'FILE_LIMIT', '会议资料数量或总容量已达到上限。');
+    }
+  }
+}
+
+export async function uploadMeetingFileStream(
+  pool: Pool,
+  meetingId: string,
+  token: string,
+  input: { name: string; contentType: string; pageCount?: number; declaredSizeBytes?: number; stream: AsyncIterable<Buffer | Uint8Array> },
+) {
+  // 先在不持有会议行锁的独立短事务内完成流式上传与校验，避免慢速客户端阻塞同场会议操作。
+  const uploaded = await streamUploadToLargeObject(pool, input.stream, input.contentType, input.declaredSizeBytes);
+  try {
+    return await transaction(pool, async (client) => {
+      const locked = await lockMeetingWithGrant(client, meetingId, token);
+      if (!locked) throw accessRequired();
+      const { meeting, grant, serverNow: now } = locked;
+      if (grant.role !== 'owner' && grant.role !== 'editor') {
+        throw new AppError(403, 'FORBIDDEN', '此设备没有上传资料的权限。');
+      }
+      if (meeting.archived_at) throw archivedMeeting();
+      const existing = meeting.files ?? [];
+      const usedBytes = existing.reduce((sum, item) => sum + item.sizeBytes, 0);
+      if (existing.length >= maxMeetingFileCount || usedBytes + uploaded.sizeBytes > maxMeetingFileBytes) {
+        throw new AppError(409, 'FILE_LIMIT', '会议资料数量或总容量已达到上限。');
+      }
+      const file: MeetingFile = {
+        id: randomUUID(),
+        name: input.name,
+        kind: uploaded.kind,
+        mimeType: uploaded.mimeType,
+        sizeBytes: uploaded.sizeBytes,
+        pageCount: uploaded.kind === 'pdf' ? (input.pageCount ?? 1) : 1,
+        version: 1,
+        createdAt: now,
+      };
+      await client.query(
+        `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content_oid)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9::oid)`,
+        [file.id, meetingId, file.name, file.kind, file.mimeType, file.sizeBytes, file.pageCount, file.version, uploaded.oid],
+      );
+      const files = [...existing, file];
+      const nextRevision = meeting.revision + 1;
+      await client.query(
+        'update meetings set files = $2, revision = $3, updated_at = clock_timestamp() where id = $1',
+        [meetingId, JSON.stringify(files), nextRevision],
+      );
+      const snapshot = state({ ...meeting, files, revision: nextRevision }, grant, now);
+      return { file, snapshot };
+    });
+  } catch (error) {
+    await unlinkLargeObjectBestEffort(pool, uploaded.oid);
+    throw error;
+  }
+}
+
+export async function replaceMeetingFileStream(
+  pool: Pool,
+  meetingId: string,
+  token: string,
+  fileId: string,
+  input: { contentType: string; pageCount?: number; declaredSizeBytes?: number; stream: AsyncIterable<Buffer | Uint8Array> },
+) {
+  const uploaded = await streamUploadToLargeObject(pool, input.stream, input.contentType, input.declaredSizeBytes);
+  try {
+    return await transaction(pool, async (client) => {
+      const locked = await lockMeetingWithGrant(client, meetingId, token);
+      if (!locked) throw accessRequired();
+      const { meeting, grant, serverNow: now } = locked;
+      if (grant.role !== 'owner' && grant.role !== 'editor') {
+        throw new AppError(403, 'FORBIDDEN', '此设备没有更新资料的权限。');
+      }
+      if (meeting.archived_at) throw archivedMeeting();
+      const existing = meeting.files ?? [];
+      const targetIndex = existing.findIndex((item) => item.id === fileId);
+      if (targetIndex < 0) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
+      const target = existing[targetIndex]!;
+      if (uploaded.kind !== target.kind) {
+        throw new AppError(400, 'FILE_KIND_MISMATCH', '原地替换资料时必须上传相同类型的文件。');
+      }
+      const otherBytes = existing.reduce((sum, item) => sum + (item.id === fileId ? 0 : item.sizeBytes), 0);
+      if (otherBytes + uploaded.sizeBytes > maxMeetingFileBytes) {
+        throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
+      }
+      const nextVersion = (target.version ?? 1) + 1;
+      const nextPageCount = uploaded.kind === 'pdf' ? (input.pageCount ?? 1) : 1;
+      const updatedFile: MeetingFile = {
+        ...target,
+        mimeType: uploaded.mimeType,
+        sizeBytes: uploaded.sizeBytes,
+        pageCount: nextPageCount,
+        version: nextVersion,
+      };
+      // 更新 content_oid 并清空旧 bytea content；旧 content_oid 由数据库触发器自动 lo_unlink。
+      await client.query(
+        `update meeting_files set mime_type = $3, size_bytes = $4, page_count = $5, version = $6, content = null, content_oid = $7::oid
+         where meeting_id = $1 and id = $2`,
+        [meetingId, fileId, updatedFile.mimeType, updatedFile.sizeBytes, updatedFile.pageCount, nextVersion, uploaded.oid],
+      );
+      const files = existing.with(targetIndex, updatedFile);
+      const nextRevision = meeting.revision + 1;
+      let publishedFile = meeting.published_file;
+      let publicationChanged = false;
+      if (publishedFile?.fileId === fileId) {
+        publishedFile = {
+          ...publishedFile,
+          mimeType: updatedFile.mimeType,
+          pageCount: nextPageCount,
+          page: uploaded.kind === 'pdf' ? Math.min(publishedFile.page, nextPageCount) : 1,
+          version: nextVersion,
+          ...(uploaded.kind === 'markdown' ? { scrollRatio: 0 } : {}),
+        };
+        publicationChanged = true;
+      }
+      const nextPubRevision = meeting.publication_revision + Number(publicationChanged);
+      await client.query(
+        `update meetings set files = $2, published_file = $3, revision = $4, publication_revision = $5,
+         updated_at = clock_timestamp() where id = $1`,
+        [meetingId, JSON.stringify(files), publishedFile, nextRevision, nextPubRevision],
+      );
+      const snapshot = state(
+        { ...meeting, files, published_file: publishedFile, revision: nextRevision, publication_revision: nextPubRevision },
+        grant,
+        now,
+      );
+      return { file: updatedFile, snapshot };
+    });
+  } catch (error) {
+    await unlinkLargeObjectBestEffort(pool, uploaded.oid);
+    throw error;
+  }
 }
 
 export async function uploadMeetingFile(
@@ -1007,43 +1180,12 @@ export async function uploadMeetingFile(
   token: string,
   input: { name: string; contentType: string; pageCount?: number; content: Buffer },
 ) {
-  return transaction(pool, async (client) => {
-    const locked = await lockMeetingWithGrant(client, meetingId, token);
-    if (!locked) throw accessRequired();
-    const { meeting, grant, serverNow: now } = locked;
-    if (grant.role !== 'owner' && grant.role !== 'editor') {
-      throw new AppError(403, 'FORBIDDEN', '此设备没有上传资料的权限。');
-    }
-    if (meeting.archived_at) throw archivedMeeting();
-    const { kind, mimeType } = validateUpload(input.content, input.contentType);
-    const existing = meeting.files ?? [];
-    const usedBytes = existing.reduce((sum, item) => sum + item.sizeBytes, 0);
-    if (existing.length >= maxMeetingFileCount || usedBytes + input.content.length > maxMeetingFileBytes) {
-      throw new AppError(409, 'FILE_LIMIT', '会议资料数量或总容量已达到上限。');
-    }
-    const file: MeetingFile = {
-      id: randomUUID(),
-      name: input.name,
-      kind,
-      mimeType,
-      sizeBytes: input.content.length,
-      pageCount: kind === 'pdf' ? (input.pageCount ?? 1) : 1,
-      version: 1,
-      createdAt: now,
-    };
-    await client.query(
-      `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [file.id, meetingId, file.name, file.kind, file.mimeType, file.sizeBytes, file.pageCount, file.version, input.content],
-    );
-    const files = [...existing, file];
-    const nextRevision = meeting.revision + 1;
-    await client.query(
-      'update meetings set files = $2, revision = $3, updated_at = clock_timestamp() where id = $1',
-      [meetingId, JSON.stringify(files), nextRevision],
-    );
-    const snapshot = state({ ...meeting, files, revision: nextRevision }, grant, now);
-    return { file, snapshot };
+  return uploadMeetingFileStream(pool, meetingId, token, {
+    name: input.name,
+    contentType: input.contentType,
+    pageCount: input.pageCount,
+    declaredSizeBytes: input.content.length,
+    stream: (async function* () { yield input.content; })(),
   });
 }
 
@@ -1054,67 +1196,11 @@ export async function replaceMeetingFile(
   fileId: string,
   input: { contentType: string; pageCount?: number; content: Buffer },
 ) {
-  return transaction(pool, async (client) => {
-    const locked = await lockMeetingWithGrant(client, meetingId, token);
-    if (!locked) throw accessRequired();
-    const { meeting, grant, serverNow: now } = locked;
-    if (grant.role !== 'owner' && grant.role !== 'editor') {
-      throw new AppError(403, 'FORBIDDEN', '此设备没有更新资料的权限。');
-    }
-    if (meeting.archived_at) throw archivedMeeting();
-    const existing = meeting.files ?? [];
-    const targetIndex = existing.findIndex((item) => item.id === fileId);
-    if (targetIndex < 0) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
-    const target = existing[targetIndex]!;
-    const { kind, mimeType } = validateUpload(input.content, input.contentType);
-    if (kind !== target.kind) {
-      throw new AppError(400, 'FILE_KIND_MISMATCH', '原地替换资料时必须上传相同类型的文件。');
-    }
-    const otherBytes = existing.reduce((sum, item) => sum + (item.id === fileId ? 0 : item.sizeBytes), 0);
-    if (otherBytes + input.content.length > maxMeetingFileBytes) {
-      throw new AppError(409, 'FILE_LIMIT', '会议资料总容量已达到上限。');
-    }
-    const nextVersion = (target.version ?? 1) + 1;
-    const nextPageCount = kind === 'pdf' ? (input.pageCount ?? 1) : 1;
-    const updatedFile: MeetingFile = {
-      ...target,
-      mimeType,
-      sizeBytes: input.content.length,
-      pageCount: nextPageCount,
-      version: nextVersion,
-    };
-    await client.query(
-      `update meeting_files set mime_type = $3, size_bytes = $4, page_count = $5, version = $6, content = $7
-       where meeting_id = $1 and id = $2`,
-      [meetingId, fileId, updatedFile.mimeType, updatedFile.sizeBytes, updatedFile.pageCount, nextVersion, input.content],
-    );
-    const files = existing.with(targetIndex, updatedFile);
-    const nextRevision = meeting.revision + 1;
-    let publishedFile = meeting.published_file;
-    let publicationChanged = false;
-    if (publishedFile?.fileId === fileId) {
-      publishedFile = {
-        ...publishedFile,
-        mimeType: updatedFile.mimeType,
-        pageCount: nextPageCount,
-        page: kind === 'pdf' ? Math.min(publishedFile.page, nextPageCount) : 1,
-        version: nextVersion,
-        ...(kind === 'markdown' ? { scrollRatio: 0 } : {}),
-      };
-      publicationChanged = true;
-    }
-    const nextPubRevision = meeting.publication_revision + Number(publicationChanged);
-    await client.query(
-      `update meetings set files = $2, published_file = $3, revision = $4, publication_revision = $5,
-       updated_at = clock_timestamp() where id = $1`,
-      [meetingId, JSON.stringify(files), publishedFile, nextRevision, nextPubRevision],
-    );
-    const snapshot = state(
-      { ...meeting, files, published_file: publishedFile, revision: nextRevision, publication_revision: nextPubRevision },
-      grant,
-      now,
-    );
-    return { file: updatedFile, snapshot };
+  return replaceMeetingFileStream(pool, meetingId, token, fileId, {
+    contentType: input.contentType,
+    pageCount: input.pageCount,
+    declaredSizeBytes: input.content.length,
+    stream: (async function* () { yield input.content; })(),
   });
 }
 
@@ -1128,28 +1214,37 @@ function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
   });
 }
 
-export async function readMeetingFileContent(
+export async function openMeetingFileContent(
   pool: Pool,
   meetingId: string,
   token: string,
   fileId: string,
   ifNoneMatch?: string,
   download = false,
-) {
-  const checkEtagOnly = !download && Boolean(ifNoneMatch?.trim());
-  if (!checkEtagOnly) {
-    // 无 If-None-Match 或强制下载时单条 SQL 合并鉴权与正文读取；未授权角色不解压 content。
-    const { rows: [row] } = await pool.query<{
+): Promise<
+  | { notModified: true; etag: string; name: string; mimeType: string }
+  | { notModified: false; etag: string; name: string; mimeType: string; sizeBytes: number; stream: Readable }
+  | { notModified: false; etag: string; name: string; mimeType: string; sizeBytes: number; content: Buffer }
+> {
+  const client = await pool.connect();
+  let handedOffToStream = false;
+  let releaseError: Error | undefined;
+  try {
+    await client.query('begin read only');
+    const { rows: [row] } = await client.query<{
       role: Role;
       published_file: PublishedFile | null;
       name: string | null;
       mime_type: string | null;
+      size_bytes: number | null;
       version: number | null;
+      content_oid: string | null;
       content: Buffer | null;
     }>(
-      `select g.role, m.published_file, f.name, f.mime_type, f.version,
-         case when g.role in ('owner', 'editor')
-                or (g.role = 'projector' and not $4::boolean and m.published_file->>'fileId' = $5::text)
+      `select g.role, m.published_file, f.name, f.mime_type, f.size_bytes, f.version, f.content_oid::text as content_oid,
+         case when f.content_oid is null
+                and (g.role in ('owner', 'editor')
+                  or (g.role = 'projector' and not $4::boolean and m.published_file->>'fileId' = $5::text))
               then f.content end as content
        from meetings m
        join grants g on g.meeting_id = m.id
@@ -1162,51 +1257,30 @@ export async function readMeetingFileContent(
     if (row.role === 'projector' && (download || row.published_file?.fileId !== fileId)) {
       throw new AppError(403, 'FORBIDDEN', '投影设备只能读取当前已发布的资料。');
     }
-    if (!row.mime_type || !row.name || row.content === null) {
+    if (!row.mime_type || !row.name || !row.size_bytes || (row.content_oid === null && row.content === null)) {
       throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
     }
     const version = row.version ?? 1;
     const etag = version > 1 ? `"${fileId}-v${version}"` : `"${fileId}"`;
-    return { notModified: false as const, etag, name: row.name, mimeType: row.mime_type, content: row.content };
-  }
-
-  const { rows: [meta] } = await pool.query<{
-    role: Role;
-    published_file: PublishedFile | null;
-    name: string | null;
-    mime_type: string | null;
-    version: number | null;
-  }>(
-    `select g.role, m.published_file, f.name, f.mime_type, f.version
-     from meetings m
-     join grants g on g.meeting_id = m.id
-     left join meeting_files f on f.meeting_id = m.id and f.id = $3
-     where m.id = $1 and g.token_hash = $2 and g.revoked_at is null`,
-    [meetingId, digest(token), fileId],
-  );
-  if (!meta) throw accessRequired();
-  if (meta.role === 'voter') throw new AppError(403, 'FORBIDDEN', '席位终端无权访问会议资料。');
-  if (meta.role === 'projector') {
-    if (download || meta.published_file?.fileId !== fileId) {
-      throw new AppError(403, 'FORBIDDEN', '投影设备只能读取当前已发布的资料。');
+    if (!download && matchesIfNoneMatch(ifNoneMatch, etag)) {
+      return { notModified: true, etag, name: row.name, mimeType: row.mime_type };
+    }
+    if (row.content_oid !== null) {
+      const stream = await createLargeObjectReadStream(client, row.content_oid);
+      handedOffToStream = true;
+      return { notModified: false, etag, name: row.name, mimeType: row.mime_type, sizeBytes: row.size_bytes, stream };
+    }
+    return { notModified: false, etag, name: row.name, mimeType: row.mime_type, sizeBytes: row.size_bytes, content: row.content! };
+  } finally {
+    if (!handedOffToStream) {
+      try {
+        await client.query('rollback');
+      } catch {
+        releaseError = new Error('PostgreSQL read transaction could not be rolled back.');
+      }
+      client.release(releaseError);
     }
   }
-  if (!meta.mime_type || !meta.name) {
-    throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
-  }
-  const version = meta.version ?? 1;
-  const etag = version > 1 ? `"${fileId}-v${version}"` : `"${fileId}"`;
-  if (!download && matchesIfNoneMatch(ifNoneMatch, etag)) {
-    return { notModified: true as const, etag, name: meta.name, mimeType: meta.mime_type };
-  }
-  const { rows: [body] } = await pool.query<{ content: Buffer; mime_type: string; version: number | null; name: string }>(
-    'select content, mime_type, version, name from meeting_files where meeting_id = $1 and id = $2',
-    [meetingId, fileId],
-  );
-  if (!body?.content) throw new AppError(404, 'FILE_NOT_FOUND', '未找到此资料文件。');
-  const bodyVersion = body.version ?? 1;
-  const bodyEtag = bodyVersion > 1 ? `"${fileId}-v${bodyVersion}"` : `"${fileId}"`;
-  return { notModified: false as const, etag: bodyEtag, name: body.name, mimeType: body.mime_type, content: body.content };
 }
 
 export async function readMeetingBackup(pool: Pool, meetingId: string, token: string) {
@@ -1473,38 +1547,14 @@ export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferen
         JSON.stringify(files),
       ],
     );
-    if (preparedFiles.length > 0) {
-      // pg 会将 bytea[] 编码为 2× 十六进制文本；按累计原始字节 ≤ 16 MiB 分批（每批至少 1 个文件）控制瞬态序列化内存。
-      const maxBatchBytes = 16 * 1024 * 1024;
-      let start = 0;
-      while (start < preparedFiles.length) {
-        let end = start;
-        let batchBytes = 0;
-        while (end < preparedFiles.length) {
-          const nextBytes = preparedFiles[end]!.buffer.length;
-          if (end > start && batchBytes + nextBytes > maxBatchBytes) break;
-          batchBytes += nextBytes;
-          end += 1;
-        }
-        const batch = preparedFiles.slice(start, end);
-        await client.query(
-          `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content)
-           select item.id, $1, item.name, item.kind, item.mime_type, item.size_bytes, item.page_count, 1, item.content
-           from unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::int4[], $7::int4[], $8::bytea[])
-             as item(id, name, kind, mime_type, size_bytes, page_count, content)`,
-          [
-            meetingId,
-            batch.map((item) => item.id),
-            batch.map((item) => item.name),
-            batch.map((item) => item.kind),
-            batch.map((item) => item.mimeType),
-            batch.map((item) => item.sizeBytes),
-            batch.map((item) => item.pageCount),
-            batch.map((item) => item.buffer),
-          ],
-        );
-        start = end;
-      }
+    // 逐文件分 64 KiB 块写入 PostgreSQL Large Object，避免 bytea[] 十六进制编码引发双倍瞬态内存。
+    for (const item of preparedFiles) {
+      const oid = await writeLargeObjectFromBuffer(client, item.buffer);
+      await client.query(
+        `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content_oid)
+         values ($1, $2, $3, $4, $5, $6, $7, 1, $8::oid)`,
+        [item.id, meetingId, item.name, item.kind, item.mimeType, item.sizeBytes, item.pageCount, oid],
+      );
     }
     const { grant, token } = await newGrant(client, meetingId, 'owner');
     return {

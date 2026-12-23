@@ -31,6 +31,8 @@
             <div class="tool-items">
               <button id="import" type="button">导入会议</button>
               <button id="export" type="button">导出会议</button>
+              <button id="export-record-html" type="button">导出记录 (HTML)</button>
+              <button id="export-ballots-csv" type="button">导出表决 (CSV)</button>
               <span id="save-status" class="status" role="status">保存在此浏览器</span>
               <input id="import-file" type="file" accept=".json,application/json" hidden>
             </div>
@@ -113,7 +115,7 @@
             <form id="speech-form" class="timer-fields">
               <label>名单名称<input id="speech-list-name" maxlength="100" required></label>
               <label>每位发言（秒）<input id="speech-each" type="number" inputmode="numeric" min="1" max="86399" required></label>
-              <label>全组时长（分:秒）<input id="speech-total" inputmode="text" placeholder="00:00 表示不限" required pattern="[0-9]{1,4}:[0-5][0-9]"></label>
+              <label>全组时长（分:秒 或 时:分:秒）<input id="speech-total" inputmode="text" placeholder="00:00 表示不限，如 02:00:00" title="支持 分:秒 或 时:分:秒" required pattern="([0-9]{1,3}:[0-5][0-9]:[0-5][0-9]|[0-9]{1,4}:[0-5][0-9])"></label>
               <button type="submit">应用并重置计时</button>
             </form>
           </details>
@@ -202,6 +204,7 @@
               <label id="vote-round-label" hidden>轮次<select id="vote-round-picker" aria-label="轮次"></select></label>
               <span id="vote-round-state" class="vote-round-state" hidden></span>
               <div class="vote-actions">
+                <button class="vote-action" id="export-round-csv" type="button" hidden>导出本轮 CSV</button>
                 <button class="vote-action" id="roll-call-start" type="button" hidden>逐席计票</button>
                 <button class="vote-action" id="carry-vote-round" type="button" hidden>补录上一轮</button>
                 <button class="vote-action vote-action-primary" id="start-vote-round" type="button">开始第 1 轮</button>
@@ -216,7 +219,7 @@
               </div>
               <div id="roll-call" class="roll-call" tabindex="0" role="group" aria-label="逐席计票" hidden>
                 <div class="row-tools">
-                  <div><span>请唱票</span> <strong id="roll-call-seat" aria-live="polite"></strong></div>
+                  <div><span>请唱票</span> <strong id="roll-call-seat" aria-live="polite"></strong> <span id="roll-call-note" class="field-hint" hidden></span></div>
                   <button id="roll-call-stop" type="button">退出逐席计票</button>
                 </div>
                 <div class="vote-choices">

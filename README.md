@@ -31,7 +31,7 @@ npm run build
 - **本地便携 HTML**：`npm run build:local`，打开 `modern/dist/local/Console-Lite-Local.html`
 - **云端服务端与客户端**：
   - **Cloudflare 边缘无服务器主部署**（推荐，按需弹性零休眠计费）：详见 [modern/cloudflare/README.md](modern/cloudflare/README.md)（Workers + SQLite Durable Objects + R2）。
-  - **Node.js + PostgreSQL 私有化部署**（高校/组委会自托管）：配置 `modern/.env` 中的 `DATABASE_URL`，依次执行 `npm run db:migrate && npm run build:cloud && npm start`；客户端运行 `npm run start:cloud-desktop`（打包：`npm run package:cloud-desktop`）。
+  - **Node.js + PostgreSQL 私有化部署**（高校/组委会自托管）：配置 `modern/.env` 中的 `DATABASE_URL`，依次执行 `npm run build:server && npm run db:migrate && npm run build:cloud && npm start`；客户端运行 `npm run start:cloud-desktop`（打包：`npm run package:cloud-desktop`）。
 - **旧版数据迁移**：支持在本地桌面版菜单、云端入口页或通过 `npm run import:legacy -- <旧版 clexport.tar 或 storage 目录> --out <输出目录>` 无损导入旧版 LevelDB／`.tar` 数据。
 
 ## 仓库目录
