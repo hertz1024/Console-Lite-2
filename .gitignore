@@ -26,3 +26,4 @@ __pycache__/
 /Console\ Lite*/
 /Console-Lite-*
 *.clmeeting
+!/docs/examples/assembly.clmeeting

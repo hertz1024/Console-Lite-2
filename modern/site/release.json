@@ -1,0 +1,32 @@
+{
+  "repo": "hertz1024/Console-Lite-2",
+  "tag": "v2.1.0",
+  "local": [
+    {
+      "name": "Console-Lite-2.1.0-win32-x64-setup.exe",
+      "size": 215303896
+    },
+    {
+      "name": "Console-Lite-2.1.0-darwin-arm64.dmg",
+      "size": 187880540
+    },
+    {
+      "name": "Console-Lite-2.1.0-darwin-x64.dmg",
+      "size": 195254892
+    }
+  ],
+  "cloud": [
+    {
+      "name": "Console-Lite-Cloud-2.1.0-win32-x64-setup.exe",
+      "size": 158176822
+    },
+    {
+      "name": "Console-Lite-Cloud-2.1.0-darwin-arm64.dmg",
+      "size": 130285097
+    },
+    {
+      "name": "Console-Lite-Cloud-2.1.0-darwin-x64.dmg",
+      "size": 137618715
+    }
+  ]
+}

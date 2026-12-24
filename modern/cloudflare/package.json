@@ -9,6 +9,8 @@
   "scripts": {
     "check": "cf workers types && tsc --noEmit",
     "dev": "cf dev --mode local",
+    "site:dev": "wrangler dev --local --config ../site/wrangler.jsonc",
+    "site:deploy": "wrangler deploy --config ../site/wrangler.jsonc",
     "build": "cf build",
     "deploy": "cf deploy",
     "test": "node test/cloudflare.e2e.mjs"

@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#ffffff">
+    <title>Console Lite 2 | 模拟联合国会议控制台</title>
+    <meta name="description" content="Console Lite 2 是面向模拟联合国主席团的桌面会议控制台，支持点名、发言计时、独立投影和表决。下载适用于 Windows 和 macOS 的本地版或 Cloud 客户端。">
+    <link rel="icon" href="./assets/console-lite-brand/console-lite.png" type="image/png">
+    <link rel="preload" href="./assets/console-lite-brand/roboto-light.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="./assets/console-lite-brand/sc-regular.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="./assets/console-lite-brand/material.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="./style.css">
+    <script type="module" src="./main.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#home">跳转到正文</a>
+    <header class="header">
+      <div class="wrap header-inner">
+        <a class="brand" href="#home"><img src="./assets/console-lite-brand/console-lite.png" alt="" width="42" height="42">Console Lite 2</a>
+        <nav id="navigation" aria-label="主导航">
+          <a href="#home" aria-current="location">首页</a>
+          <a href="#demo">功能演示</a>
+          <a href="#versions">版本选择</a>
+          <a href="#faq">常见问题</a>
+        </nav>
+        <div class="tools">
+          <button class="guide-link" data-guide aria-haspopup="dialog">使用指南</button>
+          <button class="menu" aria-label="导航菜单" aria-expanded="false" aria-controls="navigation">
+            <span class="material-icons" aria-hidden="true">menu</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" id="home" aria-labelledby="product">
+        <div class="wrap hero-inner">
+          <div class="intro">
+            <h1 id="product" lang="en">Console Lite 2</h1>
+            <p class="tagline">模拟联合国会议控制台</p>
+            <p class="summary">主席台准备下一轮发言名单，<br>会场大屏继续倒计时。</p>
+            <div class="actions">
+              <a class="button primary" href="__REPOSITORY__/releases/latest" data-client="local" aria-haspopup="dialog">下载本地版</a>
+              <a class="button" href="__REPOSITORY__/releases/latest" data-client="cloud" aria-haspopup="dialog">下载 Cloud 版</a>
+            </div>
+            <p class="systems">适用于 Windows 和 macOS</p>
+          </div>
+          <div class="views" role="group" aria-label="主席台和投影同时显示的画面">
+            <button class="chair" data-screen="主席台" aria-label="放大查看主席台" aria-haspopup="dialog">
+              <img src="./assets/console-lite-brand/chair.webp" width="866" height="692" alt="主席台正在编排六个席位的发言顺序" fetchpriority="high">
+            </button>
+            <button class="projector" data-screen="会场大屏" aria-label="放大查看会场大屏" aria-haspopup="dialog">
+              <img src="./assets/console-lite-brand/projector.webp" width="866" height="692" alt="联合国环境大会的投影仍然显示自由磋商，剩余 04:58" fetchpriority="high">
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="demo" class="wrap demo" aria-label="功能演示">
+        <div class="features" role="tablist" aria-label="会议功能">
+          <button id="tab-seats" role="tab" aria-selected="true" aria-controls="seats">
+            <span class="material-icons" aria-hidden="true">event_seat</span>席位点名
+          </button>
+          <button id="tab-speakers" role="tab" aria-selected="false" aria-controls="speakers" tabindex="-1">
+            <span class="material-icons" aria-hidden="true">record_voice_over</span>发言名单
+          </button>
+          <button id="tab-timer" role="tab" aria-selected="false" aria-controls="timer" tabindex="-1">
+            <span class="material-icons" aria-hidden="true">timer</span>会议计时
+          </button>
+          <button id="tab-files" role="tab" aria-selected="false" aria-controls="files" tabindex="-1">
+            <span class="material-icons" aria-hidden="true">folder</span>资料投影
+          </button>
+          <button id="tab-vote" role="tab" aria-selected="false" aria-controls="vote" tabindex="-1">
+            <span class="material-icons" aria-hidden="true">thumbs_up_down</span>电子表决
+          </button>
+        </div>
+
+        <div class="stage">
+          <div class="panel" role="tabpanel" id="seats" aria-labelledby="tab-seats">
+            <div>
+              <h2>点名时同步计算表决门槛</h2>
+              <p>将肯尼亚改为「出席」，看看门槛如何变化。</p>
+              <dl class="numbers" aria-live="polite">
+                <div><dt>出席席位</dt><dd id="present"></dd></div>
+                <div><dt>简单多数</dt><dd id="majority"></dd></div>
+                <div><dt>三分之二多数</dt><dd id="two-thirds"></dd></div>
+              </dl>
+            </div>
+            <div class="example">
+              <div class="example-title">席位名单 <span>点名示例</span></div>
+              <div id="roster"></div>
+            </div>
+          </div>
+
+          <div class="panel" role="tabpanel" id="speakers" aria-labelledby="tab-speakers" hidden>
+            <div>
+              <h2>下一位代表，请发言</h2>
+              <p>主席台可以同时准备多份发言名单。投影当前名单后，点击「下一位」就能切换发言人。</p>
+              <div class="actions">
+                <button id="next" class="button primary">下一位</button>
+                <button id="first" class="button">重新开始</button>
+              </div>
+            </div>
+            <div class="example">
+              <div class="example-title">主发言名单 <span>投影预览</span></div>
+              <ol id="queue" aria-live="polite"></ol>
+            </div>
+          </div>
+
+          <div class="panel" role="tabpanel" id="timer" aria-labelledby="tab-timer" hidden>
+            <div>
+              <h2>在大屏上显示剩余时间</h2>
+              <p>为发言或磋商设置倒计时。开始计时后，主席台可以切换到其他页面，投影继续计时。</p>
+              <div class="actions compact" id="durations" role="group" aria-label="发言时长">
+                <button data-seconds="30" aria-pressed="false">30 秒</button>
+                <button data-seconds="60" aria-pressed="false">1 分钟</button>
+                <button data-seconds="90" aria-pressed="true">90 秒</button>
+              </div>
+            </div>
+            <div class="example">
+              <div class="example-title">发言时间 <span id="clock-status" role="status">就绪</span></div>
+              <div id="digits" role="timer">01:30</div>
+              <progress id="remaining" value="90" max="90" aria-label="剩余发言时间"></progress>
+              <div class="actions">
+                <button id="start" class="button primary">
+                  <span class="material-icons" aria-hidden="true">play_arrow</span><span id="start-label">开始</span>
+                </button>
+                <button id="reset" class="button">
+                  <span class="material-icons" aria-hidden="true">replay</span>重置
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" role="tabpanel" id="files" aria-labelledby="tab-files" hidden>
+            <div>
+              <h2>准备好资料，再投影</h2>
+              <p>主席台可以预览 PDF、图片和 Markdown 文件。发布后，会场大屏跟随主席台翻页。</p>
+              <div class="actions">
+                <button id="prev-page" class="button" disabled>上一页</button>
+                <button id="next-page" class="button primary">下一页</button>
+              </div>
+            </div>
+            <div class="example">
+              <div class="example-title">工作文件 1.1 <span id="pages"></span></div>
+              <div class="paper" aria-live="polite">
+                <h3 id="paper-title"></h3>
+                <p id="paper-content"></p>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" role="tabpanel" id="vote" aria-labelledby="tab-vote" hidden>
+            <div>
+              <h2>试投一票，查看计票结果</h2>
+              <p>这轮表决需要三分之二的有效票赞成。弃权不计入有效票。封票前可以改投。</p>
+              <div class="actions compact" id="choices" role="group" aria-label="代表投票">
+                <button data-answer="yes" aria-pressed="false">赞成</button>
+                <button data-answer="no" aria-pressed="false">反对</button>
+                <button data-answer="abstain" aria-pressed="false">弃权</button>
+              </div>
+            </div>
+            <div class="example" aria-live="polite">
+              <div class="example-title">决议草案 1.1 <span id="ballots"></span></div>
+              <dl class="numbers">
+                <div><dt>赞成</dt><dd id="yes"></dd></div>
+                <div><dt>反对</dt><dd id="no"></dd></div>
+                <div><dt>弃权</dt><dd id="abstain"></dd></div>
+              </dl>
+              <p id="result"></p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="wrap section" id="versions" aria-labelledby="choose">
+        <h2 id="choose">选择适合会场的版本</h2>
+        <div class="editions">
+          <article>
+            <h3>本地版</h3>
+            <p>一台电脑就能点名、计时、投影和逐席唱票。会议和附件一起保存，断网也能继续开会。</p>
+            <a href="__REPOSITORY__/releases/latest" data-client="local" aria-haspopup="dialog">下载本地版<span class="material-icons" aria-hidden="true">file_download</span></a>
+          </article>
+          <article>
+            <h3>Cloud 版</h3>
+            <p>主席团用多台电脑协作主持。代表在 Cloud 客户端中通过邀请链接加入会议，提交电子选票。</p>
+            <a href="__REPOSITORY__/releases/latest" data-client="cloud" aria-haspopup="dialog">下载 Cloud 版<span class="material-icons" aria-hidden="true">file_download</span></a>
+          </article>
+        </div>
+      </section>
+
+      <section class="wrap section faq" id="faq" aria-labelledby="questions">
+        <h2 id="questions">常见问题</h2>
+        <div>
+          <details>
+            <summary>代表也需要安装客户端吗？<span aria-hidden="true"></span></summary>
+            <p>使用本地版时，只需主席台安装。要让代表自行投票，每位代表需要在电脑上安装 Cloud 版，粘贴自己的席位邀请链接并确认加入。</p>
+          </details>
+          <details>
+            <summary>怎样让会场大屏只显示已发布的内容？<span aria-hidden="true"></span></summary>
+            <p>将系统显示模式设为「扩展」。本地版在「投影」菜单中选择显示器。Cloud 版在「设备与权限」里创建投影邀请，打开会场投影并确认加入。切换主席台页面时，大屏会保留已发布的画面。</p>
+          </details>
+          <details>
+            <summary>怎样连接 Cloud 会议？<span aria-hidden="true"></span></summary>
+            <p>打开 Cloud 客户端。主持人输入会务组提供的服务器地址，连接后创建委员会。其他参会者粘贴完整的邀请链接，点击「连接」和「确认加入」。加入后核对委员会和角色，代表也要核对自己的席位。每份邀请只能使用一次。</p>
+          </details>
+          <details>
+            <summary>如何保存会议记录？<span aria-hidden="true"></span></summary>
+            <p>本地版在「文件」菜单中选择「保存」，生成包含会议与附件的 .clmeeting 文件。Cloud 版管理员可以导出 HTML 会议记录、表决 CSV 和 JSON 快照。附件原件请单独下载。</p>
+          </details>
+          <details>
+            <summary>换了电脑，怎样恢复 Cloud 管理权限？<span aria-hidden="true"></span></summary>
+            <p>创建委员会后请保存恢复凭据。在新电脑上连接原会议服务器，选择「恢复管理」，输入委员会 ID 和恢复密钥。恢复成功后密钥会更新，原有设备和未使用的邀请会失效，请保存新凭据并重新邀请。</p>
+          </details>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap footer-inner">
+        <a class="brand" href="#home"><img src="./assets/console-lite-brand/console-lite.png" alt="" width="36" height="36">Console Lite 2</a>
+        <a href="__REPOSITORY__">GitHub</a>
+        <a href="/NOTICES.txt">许可信息</a>
+        <a href="#home">返回顶部<span class="material-icons" aria-hidden="true">arrow_upward</span></a>
+      </div>
+    </footer>
+
+    <dialog id="downloads" aria-labelledby="download-title">
+      <div class="dialog-header">
+        <h2 id="download-title">下载客户端</h2>
+        <button class="close" aria-label="关闭下载窗口" autofocus><span class="material-icons" aria-hidden="true">close</span></button>
+      </div>
+      <div class="download-body">
+        <div data-installers="local">
+          <p>适合单机离线主持，会议与附件保存在电脑上。</p>
+          __LOCAL_INSTALLERS__
+        </div>
+        <div data-installers="cloud">
+          <p>__CLOUD_REQUIREMENTS__</p>
+          __CLOUD_INSTALLERS__
+        </div>
+        <p class="release">__RELEASE__ <a href="__REPOSITORY__/releases/tag/__RELEASE__">查看发布说明和 ZIP 压缩包</a></p>
+      </div>
+    </dialog>
+    <dialog id="preview" aria-labelledby="preview-title">
+      <div class="dialog-header">
+        <h2 id="preview-title" aria-live="polite">主席台</h2>
+        <button id="switch-screen">查看会场大屏</button>
+        <button class="close" aria-label="关闭预览" autofocus><span class="material-icons" aria-hidden="true">close</span></button>
+      </div>
+      <div class="preview-image"></div>
+    </dialog>
+    <dialog id="guide" aria-labelledby="guide-title">
+      <div class="dialog-header">
+        <h2 id="guide-title">使用指南</h2>
+        <button class="close" aria-label="关闭使用指南" autofocus><span class="material-icons" aria-hidden="true">close</span></button>
+      </div>
+      <div class="guide-body">
+        <h3>本地版</h3>
+        <ol>
+          <li>在「文件」中选择「新建会议」，填写会议名称。在「席位」中录入名单并点名。</li>
+          <li>将电脑设为扩展显示，在「投影」菜单中选择会场大屏。准备好计时器、名单或资料后，点击「投影当前页面」。</li>
+          <li>在「投票」中开始一轮表决，按代表举牌结果逐席计票，核对后封票。</li>
+          <li>选择「文件 → 保存」，将会议和附件存为 .clmeeting 文件。</li>
+        </ol>
+        <h3>Cloud 版</h3>
+        <ol>
+          <li>在客户端输入会务组提供的服务器地址，连接后创建委员会。下载恢复凭据并妥善保管。</li>
+          <li>录入席位，在「设备与权限」中分别创建编辑、投影和席位邀请。将邀请链接单独发给对应人员。</li>
+          <li>参会者把邀请链接粘贴到 Cloud 客户端，点击「连接」和「确认加入」。加入后核对委员会和角色，代表也要核对自己的席位。</li>
+          <li>主席开始电子记名表决，代表在各自的电脑上提交选票。会后由管理员导出记录和附件。</li>
+        </ol>
+        <div class="actions">
+          <a class="button primary" href="__REPOSITORY__/releases/latest" data-client="local" aria-haspopup="dialog">下载本地版</a>
+          <a class="button" href="__REPOSITORY__/releases/latest" data-client="cloud" aria-haspopup="dialog">下载 Cloud 版</a>
+        </div>
+      </div>
+    </dialog>
+  </body>
+</html>
