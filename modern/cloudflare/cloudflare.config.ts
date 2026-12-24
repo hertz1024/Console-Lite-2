@@ -13,7 +13,7 @@ export default defineConfig(({ mode }) => {
 			entrypoint: "src/worker.ts",
 			...(isLocalMode ? {} : {
 				domains: [
-					"console.hertzmun.xyz",
+					"consolelite.org",
 				],
 			}),
 			assets: {
@@ -43,7 +43,7 @@ export default defineConfig(({ mode }) => {
 				INACTIVE_RETENTION_DAYS: bindings.text("30"),
 				ARCHIVED_RETENTION_DAYS: bindings.text("14"),
 				...(isLocalMode ? {} : {
-					WEB_ORIGIN: bindings.text("https://console.hertzmun.xyz"),
+					WEB_ORIGIN: bindings.text("https://consolelite.org"),
 				}),
 				FILES: bindings.r2({
 					name: "console-lite-files",
