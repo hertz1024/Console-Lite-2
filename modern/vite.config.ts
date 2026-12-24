@@ -175,6 +175,8 @@ export default defineConfig({
   build: {
     outDir,
     emptyOutDir: true,
+    // 禁止将小于 4 KiB 的字体（如子集化后的 material.woff2）内联为 data: URI，满足严格 CSP font-src 'self'。
+    assetsInlineLimit: (filePath) => (filePath.endsWith('.woff2') ? false : undefined),
     rolldownOptions: {
       output: {
         codeSplitting: {
