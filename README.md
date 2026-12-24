@@ -3,7 +3,7 @@
   <h1>Console Lite</h1>
   <p><strong>面向模拟联合国会议的极简主席台、会场投影与电子表决系统</strong></p>
   <p>
-    <a href="https://github.com/hertz1024/Console-Lite/releases/tag/v2.0.0"><img alt="Release v2.0.0" src="https://img.shields.io/badge/release-v2.0.0-111827?style=flat-square" /></a>
+    <a href="https://github.com/hertz1024/Console-Lite/releases/tag/v2.1.0"><img alt="Release v2.1.0" src="https://img.shields.io/badge/release-v2.1.0-111827?style=flat-square" /></a>
     <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" /></a>
     <img alt="Node.js 24+" src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" />
     <img alt="Electron 45" src="https://img.shields.io/badge/electron-45.8-47848f?style=flat-square&logo=electron&logoColor=white" />
