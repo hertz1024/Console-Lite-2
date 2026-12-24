@@ -35,7 +35,7 @@ export function readVotes(input, invalid) {
   return input.map((vote) => {
     if (!vote || typeof vote.id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(vote.id) || ids.has(vote.id)
         || typeof vote.title !== 'string' || !vote.title.trim() || vote.title.length > 120
-        || !Object.hasOwn(VOTE_RULES, vote.rule) || !Array.isArray(vote.rounds)
+        || typeof vote.rule !== 'string' || !Object.hasOwn(VOTE_RULES, vote.rule) || !Array.isArray(vote.rounds)
         || (vote.rule === 'fixed'
           ? !Number.isSafeInteger(vote.target) || vote.target < 1 || vote.target > 500
           : vote.target !== null)) invalid();
@@ -47,12 +47,12 @@ export function readVotes(input, invalid) {
       const names = new Set();
       const records = round.records.map((record) => {
         if (typeof record?.name !== 'string' || !record.name.trim() || record.name.length > 100
-            || names.has(record.name) || !Object.hasOwn(VOTES, record.status)
+            || names.has(record.name.trim()) || typeof record.status !== 'string' || !Object.hasOwn(VOTES, record.status)
+            || (record.canAbstain === false && record.status === 'abstain')
             || (record.canAbstain !== undefined && typeof record.canAbstain !== 'boolean')) invalid();
-        names.add(record.name);
-        return record.canAbstain === false
-          ? { name: record.name, status: record.status, canAbstain: false }
-          : { name: record.name, status: record.status };
+        const name = record.name.trim();
+        names.add(name);
+        return { name, status: record.status, ...(record.canAbstain === false ? { canAbstain: false } : {}) };
       });
       return { kind: round.kind, closed: round.closed, records };
     });

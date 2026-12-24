@@ -1,3 +1,4 @@
+import { detectFileSignature } from '../common/file-signature.js';
 import { isValidMarkdownBytes } from '../common/markdown-bytes.js';
 import { AppError } from './errors.js';
 
@@ -6,6 +7,9 @@ export const maxMarkdownBytes = 2 * 1024 * 1024;
 export const maxMeetingFileCount = 40;
 export const maxMeetingFileBytes = 100 * 1024 * 1024;
 export const maxPdfPages = 2000;
+// PNG 至少包含签名、IHDR、非空 IDAT 和 IEND。流式上传只需保留这些结构所需的最小字节数。
+const minPngBytes = 8 + 25 + 13 + 12;
+export const fileProbeBytes = minPngBytes;
 export const allowedFileMimeTypes = [
   'application/pdf',
   'image/png',
@@ -39,41 +43,25 @@ export type PublishedFile = {
   scrollRatio?: number;
 };
 
+export function invalidFileType() {
+  return new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
+}
+
 export function normalizeUploadMimeType(contentType: string): { kind: MeetingFileKind; mimeType: string; maxBytes: number } {
   const rawMime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
   const mimeType = rawMime === 'text/x-markdown' ? 'text/markdown' : rawMime;
-  if (!allowedFileMimeTypes.includes(mimeType as typeof allowedFileMimeTypes[number])) {
-    throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
-  }
+  if (!allowedFileMimeTypes.includes(mimeType as typeof allowedFileMimeTypes[number])) throw invalidFileType();
   const kind: MeetingFileKind = mimeType === 'application/pdf' ? 'pdf'
     : mimeType === 'text/markdown' ? 'markdown' : 'image';
   return { kind, mimeType, maxBytes: kind === 'markdown' ? maxMarkdownBytes : maxFileBytes };
 }
 
 export function matchesFileMagic(buffer: Buffer, mimeType: string): boolean {
-  switch (mimeType) {
-    case 'application/pdf':
-      return buffer.length >= 8 && /^%PDF-[12]\.\d/.test(buffer.subarray(0, 8).toString('ascii'));
-    case 'image/png':
-      return buffer.length >= 8
-        && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
-        && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
-    case 'image/jpeg':
-      return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-    case 'image/gif': {
-      if (buffer.length < 6) return false;
-      const header = buffer.subarray(0, 6).toString('ascii');
-      return header === 'GIF87a' || header === 'GIF89a';
-    }
-    case 'image/webp':
-      return buffer.length >= 12
-        && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
-        && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
-    case 'text/markdown':
-      return isValidMarkdownBytes(buffer);
-    default:
-      return false;
-  }
+  if (mimeType === 'text/markdown') return isValidMarkdownBytes(buffer);
+  if (detectFileSignature(buffer) !== mimeType) return false;
+  if (mimeType !== 'image/png') return true;
+  return buffer.length >= minPngBytes && buffer.readUInt32BE(8) === 13 && buffer.toString('latin1', 12, 16) === 'IHDR'
+    && buffer.readUInt32BE(16) > 0 && buffer.readUInt32BE(20) > 0;
 }
 
 export function validateUpload(buffer: Buffer, contentType: string): { kind: MeetingFileKind; mimeType: string } {
@@ -84,9 +72,7 @@ export function validateUpload(buffer: Buffer, contentType: string): { kind: Mee
   if (buffer.length > maxBytes) {
     throw new AppError(413, 'FILE_TOO_LARGE', kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。');
   }
-  if (buffer.length === 0 || !matchesFileMagic(buffer, mimeType)) {
-    throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
-  }
+  if (!matchesFileMagic(buffer, mimeType)) throw invalidFileType();
   return { kind, mimeType };
 }
 

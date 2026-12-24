@@ -271,6 +271,7 @@ function report(error: unknown, fallback: string) {
     MEETING_ALREADY_OPEN: '会议已经开放。',
     MEETING_VOTE_OPEN: '请先结束进行中的表决，再封存会议。',
     VOTE_SEAT_NOT_FOUND: '此席位不在本项表决名单内。',
+    VOTE_PARTICIPANT_NAME_TAKEN: '表决名单中已有同名席位，请更换席位名称。',
     ELECTRONIC_VOTE_OPEN: '请先结束正在进行的电子表决。',
     ELECTRONIC_BALLOT_REQUIRED: '本轮由代表席位终端提交选票。',
     ABSTAIN_NOT_ALLOWED: '出席并投票的席位不得弃权。',

@@ -1,3 +1,4 @@
+import { detectFileSignature, isValidBmpHeader } from '../file-signature.js';
 import { isValidMarkdownBytes } from '../markdown-bytes.js';
 import { createLevelDbBudget, readLevelDbJson } from './leveldb.js';
 
@@ -5,20 +6,10 @@ const MAX_TIMER_SECONDS = 24 * 60 * 60 - 1;
 const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
 const DEFAULT_MAX_CONFERENCES = 200;
 const DEFAULT_MAX_FILES_PER_CONFERENCE = 200;
-const VALID_BMP_DIB_HEADERS = new Set([12, 40, 52, 56, 108, 124]);
 const latin1Decoder = new TextDecoder('latin1');
 
 function isSafeSegment(value) {
   return typeof value === 'string' && value.length > 0 && value !== '.' && value !== '..' && SAFE_SEGMENT.test(value);
-}
-
-function isValidBmpHeader(bytes) {
-  if (bytes.length < 18 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) return false;
-  // BMP 保留字节（offset 6..9）必须为 0
-  if (bytes[6] !== 0 || bytes[7] !== 0 || bytes[8] !== 0 || bytes[9] !== 0) return false;
-  const pixelOffset = (bytes[10] | (bytes[11] << 8) | (bytes[12] << 16) | ((bytes[13] << 24) >>> 0)) >>> 0;
-  const dibSize = (bytes[14] | (bytes[15] << 8) | (bytes[16] << 16) | ((bytes[17] << 24) >>> 0)) >>> 0;
-  return pixelOffset >= 14 && pixelOffset < bytes.length && VALID_BMP_DIB_HEADERS.has(dibSize);
 }
 
 /**
@@ -55,25 +46,8 @@ export function detectLegacyFileType(bytes, name, declaredType) {
   const mime = (declaredType || '').split(';')[0].trim().toLowerCase();
   const lower = (name || '').toLowerCase();
 
-  if (bytes.length >= 8 && /^%PDF-[12]\.\d/.test(String.fromCharCode(...bytes.subarray(0, 8)))) {
-    return { kind: 'pdf', mimeType: 'application/pdf' };
-  }
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
-    return { kind: 'image', mimeType: 'image/png' };
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return { kind: 'image', mimeType: 'image/jpeg' };
-  }
-  if (bytes.length >= 6) {
-    const head = String.fromCharCode(...bytes.subarray(0, 6));
-    if (head === 'GIF87a' || head === 'GIF89a') return { kind: 'image', mimeType: 'image/gif' };
-  }
-  if (bytes.length >= 12
-      && String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF'
-      && String.fromCharCode(...bytes.subarray(8, 12)) === 'WEBP') {
-    return { kind: 'image', mimeType: 'image/webp' };
-  }
+  const signature = detectFileSignature(bytes);
+  if (signature) return { kind: signature === 'application/pdf' ? 'pdf' : 'image', mimeType: signature };
   // 先识别明确声明且合法 UTF-8 的 Markdown，避免以 "BM" 开头的 Markdown 被误判为 BMP。
   if ((mime === 'text/markdown' || mime === 'text/x-markdown' || lower.endsWith('.md') || lower.endsWith('.markdown'))
       && isValidMarkdownBytes(bytes)) {
@@ -153,9 +127,8 @@ export function estimatePdfPageCount(bytes, maxPages = 5000) {
  */
 function cleanText(value, fallback, maxLen = 120) {
   if (typeof value !== 'string') return fallback;
-  const wellFormed = typeof value.toWellFormed === 'function' ? value.toWellFormed() : value;
-  const stripped = wellFormed
-    .replace(/[\u0000-\u001F\u007F\uD800-\uDFFF\uFFFD]/g, '')
+  const stripped = value
+    .replace(/[\u0000-\u001F\u007F\uD800-\uDFFF\uFFFD]/gu, '')
     .trim();
   if (!stripped) return fallback;
   if (stripped.length <= maxLen) return stripped;

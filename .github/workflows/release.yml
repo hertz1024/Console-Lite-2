@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to verify/build (e.g. v2.0.0-rc.1)'
+        description: 'Release tag to verify/build (e.g. v2.0.0)'
         required: true
         type: string
       publish:

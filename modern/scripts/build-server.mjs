@@ -25,7 +25,7 @@ await copyFile(new URL('server/schema.sql', root), new URL('server/schema.sql', 
 
 const commonOut = new URL('common/', outDir);
 await mkdir(commonOut, { recursive: true });
-for (const name of ['format.js', 'i18n.js', 'markdown-bytes.js', 'qrcode.js', 'records.js', 'voting.js']) {
+for (const name of ['file-signature.js', 'format.js', 'i18n.js', 'markdown-bytes.js', 'qrcode.js', 'records.js', 'voting.js']) {
   await copyFile(new URL(`common/${name}`, root), new URL(name, commonOut));
 }
 await cp(new URL('common/legacy-import/', root), new URL('legacy-import/', commonOut), {

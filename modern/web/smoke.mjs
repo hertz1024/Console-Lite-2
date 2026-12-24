@@ -499,7 +499,7 @@ try {
   await navigate(owner, '文件');
   const filePicker = owner.getByLabel('选择资料文件');
   const pdfBuffer = testPdf();
-  const pngBuffer = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR42mNk+M9QzwAEjDAGNzAAARQBBf1oDdcAAAAASUVORK5CYII=', 'base64');
+  const pngBuffer = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWNk+M9QzwAETAxQAAAXGAGCYUIVywAAAABJRU5ErkJggg==', 'base64');
   await filePicker.setInputFiles({ name: '会议议程.pdf', mimeType: 'application/pdf', buffer: pdfBuffer });
   await owner.getByRole('heading', { name: '会议议程.pdf' }).waitFor();
   await owner.getByText('第 1 / 2 页').waitFor();
@@ -517,6 +517,11 @@ try {
   await projector.locator('canvas[data-rendered-page="2"]').waitFor();
   const page2Data = await projector.locator('canvas.projected-file-media').evaluate((canvas) => canvas.toDataURL());
   assert.notEqual(page2Data, page1Data, 'PDF page 2 renders different content from page 1');
+  await navigate(owner, '主页');
+  await owner.locator('.home-view').waitFor();
+  await navigate(owner, '文件');
+  await owner.locator('.file-page-indicator').waitFor();
+  assert.equal(await owner.locator('.file-page-indicator').textContent(), '第 2 / 2 页', '重新进入文件页应与现场页码一致');
   if (!controllerApplication) {
     const viewport = owner.viewportSize();
     await Promise.all([
@@ -536,6 +541,15 @@ try {
     const img = document.querySelector('img.projected-file-media');
     return Boolean(img && img.complete && img.naturalWidth > 0);
   });
+  const projectedImage = projector.locator('img.projected-file-media');
+  const originalSrc = await projectedImage.getAttribute('src');
+  await owner.getByLabel('选择替换文件').setInputFiles({
+    name: '已截断.png', mimeType: 'image/png', buffer: pngBuffer.subarray(0, 16),
+  });
+  await button(owner, '替换文件').waitFor();
+  assert.match(await owner.locator('.file-detail').getByRole('alert').innerText(), /文件.*损坏/, '图片解码失败时应拒绝替换');
+  assert.equal(await projectedImage.getAttribute('src'), originalSrc);
+  assert.equal(await projectedImage.evaluate((img) => img.naturalWidth), 2);
   await button(owner, '文件列表').click();
   // 验证 Markdown 安全放映、原地覆盖替换与原文件下载
   const mdV1 = Buffer.from('# 决议草案 1.0\n\n<script>window.__xss=1</script>\n\n' + '条款说明段落。\n\n'.repeat(40), 'utf8');
@@ -547,6 +561,10 @@ try {
   assert.equal(await projector.evaluate(() => Boolean(window.__xss)), false);
   await button(owner, '下一屏').click();
   await projector.waitForFunction(() => (document.querySelector('.file-markdown-view')?.scrollTop ?? 0) > 0);
+  await navigate(owner, '主页');
+  await owner.locator('.home-view').waitFor();
+  await navigate(owner, '文件');
+  await owner.waitForFunction(() => (document.querySelector('.file-markdown-view')?.scrollTop ?? 0) > 0);
   const mdV2 = Buffer.from('# 决议草案 2.0\n\n已修订的新版本正文。', 'utf8');
   await owner.getByLabel('选择替换文件').setInputFiles({ name: '决议草案-改.md', mimeType: 'text/markdown', buffer: mdV2 });
   await projector.locator('.markdown-body h1').getByText('决议草案 2.0', { exact: true }).waitFor();

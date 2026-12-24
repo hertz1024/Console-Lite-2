@@ -1,57 +1,36 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { mkdir, rename, rm } from 'node:fs/promises';
+import { constants, copyFile, link, mkdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { pipeline } from 'node:stream/promises';
-import { constants, createGzip } from 'node:zlib';
+import { chunkBytes, writeArchive } from '../meeting-archive.mjs';
+import { sanitizeFilename } from '../save-filename.mjs';
 import { convertLegacyToLocalDraft, readLegacySource } from './index.js';
 import { readMeeting } from '../../local/model.js';
 
-const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
-const MAX_CLMEETING_BYTES = 512 * 1024 * 1024;
-
-function sanitizeFilename(title) {
-  let cleaned = (typeof title === 'string' ? title : '')
-    .replace(/[\u0000-\u001F\u007F]/g, '')
-    .replace(/[\\/:*?"<>|]/g, '-')
-    .trim()
-    .replace(/[. ]+$/, '');
-  if (!cleaned) cleaned = '未命名会议';
-  if (WINDOWS_RESERVED_NAME.test(cleaned)) cleaned = `_${cleaned}`;
-  return cleaned;
+function* attachmentChunks({ bytes }) {
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkBytes) {
+    yield bytes.subarray(offset, offset + chunkBytes);
+  }
 }
 
-async function* streamArchiveChunks(meeting, attachments) {
-  let size = 0;
-  function count(chunk) {
-    size += Buffer.byteLength(chunk);
-    if (size > MAX_CLMEETING_BYTES) {
-      throw new Error('导出的会议文件超出 512 MiB 上限，请清理部分大型附件后再试。');
+async function publishArchive(tempPath, outDir, base, usedNames) {
+  for (let suffix = 1; ; suffix += 1) {
+    const filename = `${base}${suffix === 1 ? '' : '-' + suffix}.clmeeting`;
+    const key = filename.toLowerCase();
+    if (usedNames.has(key)) continue;
+    const path = join(outDir, filename);
+    try {
+      // 原子创建且不覆盖已有文件。移动磁盘等不支持硬链接的卷改用排他复制。
+      await link(tempPath, path).catch((error) => {
+        if (!['EPERM', 'ENOTSUP', 'ENOSYS', 'EINVAL'].includes(error.code)) throw error;
+        return copyFile(tempPath, path, constants.COPYFILE_EXCL);
+      });
+      usedNames.add(key);
+      return path;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
     }
-    return chunk;
   }
-
-  const head = JSON.stringify({
-    kind: 'console-lite-meeting',
-    version: 1,
-    meeting,
-    mode: 'cover',
-    selected: attachments[0]?.id ?? null,
-  });
-  yield count(`${head.slice(0, -1)},"files":[`);
-  for (const [index, att] of attachments.entries()) {
-    const meta = JSON.stringify({ id: att.id, name: att.name, type: att.type, page: 1 });
-    yield count(`${index ? ',' : ''}${meta.slice(0, -1)},"data":"`);
-    // 按 3 MiB 倍数分段编码 base64，防止一次性拼接超大字符串
-    const chunkBytes = 3 * 1024 * 1024;
-    for (let offset = 0; offset < att.bytes.byteLength; offset += chunkBytes) {
-      const slice = att.bytes.subarray(offset, Math.min(offset + chunkBytes, att.bytes.byteLength));
-      yield count(Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString('base64'));
-    }
-    yield count('"}');
-  }
-  yield count(']}');
 }
 
 function usage() {
@@ -152,29 +131,16 @@ async function main() {
   await mkdir(outDir, { recursive: true });
   const usedNames = new Set();
   for (const conf of conferences) {
-    const converted = convertLegacyToLocalDraft(conf);
-    const meeting = readMeeting(converted.meeting);
-    const base = sanitizeFilename(conf.name);
-    let filename = `${base}.clmeeting`;
-    let suffix = 2;
-    while (usedNames.has(filename.toLowerCase())) {
-      filename = `${base}-${suffix++}.clmeeting`;
-    }
-    usedNames.add(filename.toLowerCase());
-    const targetPath = join(outDir, filename);
-    const tempPath = join(outDir, `.${filename}.${randomUUID()}.tmp`);
+    const { meeting, attachments: files } = convertLegacyToLocalDraft(conf);
+    const draft = { meeting: readMeeting(meeting), mode: 'cover', selected: files[0]?.id ?? null, files };
+    const tempPath = join(outDir, `.${randomUUID()}.tmp`);
     try {
-      await pipeline(
-        streamArchiveChunks(meeting, converted.attachments),
-        createGzip({ level: constants.Z_BEST_SPEED }),
-        createWriteStream(tempPath, { flags: 'wx' }),
-      );
-      await rename(tempPath, targetPath);
-    } catch (error) {
-      await rm(tempPath, { force: true }).catch(() => {});
-      throw error;
+      await writeArchive(tempPath, draft, attachmentChunks);
+      const targetPath = await publishArchive(tempPath, outDir, sanitizeFilename(conf.name), usedNames);
+      console.log(`已导出：${targetPath}`);
+    } finally {
+      await rm(tempPath, { force: true });
     }
-    console.log(`已导出：${targetPath}`);
   }
 }
 

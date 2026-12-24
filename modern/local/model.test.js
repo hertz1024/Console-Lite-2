@@ -102,6 +102,9 @@ test('v4 meeting preserves multiple timers and multiple speaker lists across exp
   assert.equal(roundtrip.speakerLists.length, 2);
   assert.equal(roundtrip.selectedSpeakerListId, 'sp2');
   assert.equal(roundtrip.currentSpeaker, '中国');
+  assert.equal(roundtrip.speech.current.duration, 60);
+  assert.equal(roundtrip.speech.total.duration, 300);
+  assert.equal(buildScene(meeting, 'speakers').speech.total.duration, 300);
   assert.deepEqual(roundtrip.speakers, ['法国']);
   assert.equal(buildScene(roundtrip, 'timer', null, { timerId: 't2' }).timer.label, '自由磋商');
   assert.equal(buildScene(roundtrip, 'speakers', null, { speakerListId: 'sp2' }).listName, '有主持核心磋商');
@@ -134,4 +137,17 @@ test('formatTime matches unified HH:MM:SS rule and voting seats disable abstain 
   const roundtrip = readMeeting(exportMeeting(meeting));
   assert.equal(roundtrip.votes[0].rounds[0].records[0].canAbstain, false);
   assert.equal(roundtrip.votes[0].rounds[0].records[1].canAbstain, undefined);
+  roundtrip.votes[0].rounds[0].records[0].status = 'abstain';
+  assert.throws(() => readMeeting(roundtrip), /会议文件/);
+});
+
+test('a clock correction cannot make an exported meeting impossible to reopen', () => {
+  const meeting = initialMeeting();
+  const timer = meeting.timers[0];
+  timer.remainingMs = 35_000;
+  timer.deadline = 100_000 + timer.remainingMs;
+  startSpeech(meeting.speech, 100_000);
+  const saved = readMeeting(exportMeeting(meeting, 30_000));
+  assert.equal(saved.timer.remainingMs, 35_000);
+  assert.equal(saved.speech.current.remainingMs, 90_000);
 });

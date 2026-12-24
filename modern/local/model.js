@@ -1,4 +1,4 @@
-import { formatClock } from '../common/format.js';
+import { countdownRemaining, formatClock } from '../common/format.js';
 import { ATTENDANCE_LABELS } from '../common/i18n.js';
 import { canVoteSeat, computeAttendanceCounts } from '../common/voting.js';
 import { readVotes, summarizeVoteRound, VOTES } from './votes.js';
@@ -50,6 +50,15 @@ function activeSpeakerList(meeting) {
   return meeting.speakerLists?.find(({ id }) => id === meeting.selectedSpeakerListId) ?? meeting.speakerLists?.[0];
 }
 
+// 保留旧版 meeting.speech 的读写接口，切换名单时始终指向选中的计时器。
+function createMeeting(fields) {
+  return syncCompatFields({
+    ...fields,
+    get speech() { return activeSpeakerList(this).speech; },
+    set speech(value) { activeSpeakerList(this).speech = value; },
+  });
+}
+
 function syncCompatFields(meeting) {
   const timer = activeTimer(meeting);
   if (timer) {
@@ -62,7 +71,6 @@ function syncCompatFields(meeting) {
   }
   const list = activeSpeakerList(meeting);
   if (list) {
-    meeting.speech = list.speech;
     meeting.currentSpeaker = list.currentIndex >= 0 && list.currentIndex < list.entries.length
       ? list.entries[list.currentIndex] : '';
     meeting.speakers = list.currentIndex < 0
@@ -75,19 +83,15 @@ function syncCompatFields(meeting) {
 function initialMeeting() {
   const timer = createTimerItem('发言时间', 90, DEFAULT_TIMER_ID);
   const speakerList = createSpeakerListItem('主发言名单', 90, 0, DEFAULT_SPEAKER_LIST_ID);
-  return syncCompatFields({
+  return createMeeting({
     version: 4,
     title: '未命名会议',
     subtitle: '',
     detail: '',
     timers: [timer],
     selectedTimerId: timer.id,
-    timer: { label: timer.label, duration: timer.duration, remainingMs: timer.remainingMs, deadline: null },
     speakerLists: [speakerList],
     selectedSpeakerListId: speakerList.id,
-    speech: speakerList.speech,
-    currentSpeaker: '',
-    speakers: [],
     seats: [],
     votes: [],
     selectedVoteId: null,
@@ -95,7 +99,7 @@ function initialMeeting() {
 }
 
 function remainingMs(timer, now = Date.now()) {
-  return timer.deadline === null ? timer.remainingMs : Math.max(0, timer.deadline - now);
+  return countdownRemaining(timer.remainingMs, timer.deadline, now);
 }
 
 function speechStopTime(speech) {
@@ -193,9 +197,6 @@ function buildScene(meeting, mode, file, options = {}) {
           speech: { current: { ...meeting.speech.current }, total: { ...meeting.speech.total } },
         };
       }
-      const isSelected = target.id === meeting.selectedSpeakerListId;
-      const sourceSpeech = isSelected && meeting.speech && meeting.speech !== target.speech
-        ? meeting.speech : target.speech;
       const speaker = target.currentIndex >= 0 && target.currentIndex < target.entries.length
         ? target.entries[target.currentIndex] : '';
       const spoken = target.currentIndex > 0
@@ -211,7 +212,7 @@ function buildScene(meeting, mode, file, options = {}) {
         spoken,
         speaker,
         queue,
-        speech: { current: { ...sourceSpeech.current }, total: { ...sourceSpeech.total } },
+        speech: { current: { ...target.speech.current }, total: { ...target.speech.total } },
       };
     }
     case 'seats': {
@@ -255,13 +256,11 @@ function exportMeeting(meeting, now = Date.now()) {
       currentIndex: meeting.currentSpeaker ? 0 : -1,
       speech: meeting.speech,
     }]).map((list) => {
-    const baseSpeech = list.id === meeting.selectedSpeakerListId && meeting.speech && meeting.speech !== list.speech
-      ? meeting.speech : list.speech;
-    const speech = { current: { ...baseSpeech.current }, total: { ...baseSpeech.total } };
+    const speech = { current: { ...list.speech.current }, total: { ...list.speech.total } };
     pauseSpeech(speech, now);
     return { ...list, entries: [...list.entries], speech };
   });
-  return syncCompatFields({
+  return createMeeting({
     ...meeting,
     version: 4,
     timers,
@@ -361,7 +360,7 @@ function readMeeting(value) {
   const names = new Set();
   const seats = value.seats.map((seat) => {
     if (!isText(seat?.name, 100) || !seat.name.trim() || names.has(seat.name.trim())
-        || !Object.hasOwn(ATTENDANCE, seat.status)) invalid();
+        || typeof seat.status !== 'string' || !Object.hasOwn(ATTENDANCE, seat.status)) invalid();
     const name = seat.name.trim();
     names.add(name);
     return { name, status: seat.status };
@@ -375,10 +374,14 @@ function readMeeting(value) {
   } else {
     const target = value.voteTarget ?? 0;
     if (!isText(value.voteTitle, 120) || !isNumber(target, -1, 500)
-        || value.seats.some(({ vote }) => !Object.hasOwn(VOTES, vote))) invalid();
+        || value.seats.some(({ vote }) => typeof vote !== 'string' || !Object.hasOwn(VOTES, vote))) invalid();
     const title = value.voteTitle.trim() || '动议表决';
-    const records = seats.flatMap((seat, index) => canVote(seat)
-      ? [{ name: seat.name, status: value.seats[index].vote }] : []);
+    const records = seats.flatMap((seat, index) => {
+      if (!canVote(seat)) return [];
+      const status = value.seats[index].vote;
+      if (seat.status === 'voting' && status === 'abstain') invalid();
+      return [{ name: seat.name, status, ...(seat.status === 'voting' ? { canAbstain: false } : {}) }];
+    });
     const hasBallots = records.some(({ status }) => status !== 'pending');
     votes = hasBallots || target || title !== '动议表决' ? [{
       id: 'imported-vote', title, rule: target === -1 ? 'legacy-two-thirds' : target > 0 ? 'fixed' : 'none',
@@ -387,7 +390,7 @@ function readMeeting(value) {
     }] : [];
     selectedVoteId = votes[0]?.id ?? null;
   }
-  return syncCompatFields({
+  return createMeeting({
     version: 4,
     title: value.title,
     subtitle: value.subtitle,

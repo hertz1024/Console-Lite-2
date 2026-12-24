@@ -35,9 +35,11 @@ npm run dev
 npm test
 ```
 
-## 生产部署现状与步骤
+## 生产部署配置
 
-官方生产实例已部署于 **`https://console.hertzmun.xyz`**（Worker `console-lite-cloud`，R2 桶 `console-lite-files` / `APAC`，`WEB_ORIGIN=https://console.hertzmun.xyz`，已启用 `observability` 的 Logs、5% Traces 与 Issues，并已在 `hertzmun.xyz` 配置公开 `POST` 边缘 WAF 限流规则）。本地开发请使用 `npm run dev`（显式 `--mode local`，避免锁死生产 `WEB_ORIGIN`）。如需自行另建实例，步骤如下：
+官方公共实例运行于 **`https://console.hertzmun.xyz`**（Worker `console-lite-cloud`，私有 R2 存储桶 `console-lite-files` / `APAC`，`WEB_ORIGIN=https://console.hertzmun.xyz`，已启用 Logs、5% Traces 与 Issues 可观测性以及公开 `POST` 边缘 WAF 限流规则）。本地开发请使用 `npm run dev`（显式 `--mode local`），不会锁定生产域名与 `WEB_ORIGIN`。更多部署与发布细节见 [部署与发布指南](../../docs/DEPLOYMENT.md)。
+
+如需自行另建实例，步骤如下：
 
 1. **创建私有 R2 存储桶**（只需执行一次）：
 
@@ -51,7 +53,7 @@ npm test
    - 在 `cloudflare.config.ts` 中根据需要调整 `INACTIVE_RETENTION_DAYS`（默认 `30`）与 `ARCHIVED_RETENTION_DAYS`（默认 `14`）。
    - 如绑定自定义域名，可在 `cloudflare.config.ts` 的 `worker.triggers` 中增加 `triggers.fetch({ pattern: ..., zone: ... })` 或在 Cloudflare 控制台为 `console-lite-cloud` Worker 添加 Custom Domain，并在 `worker.env` 中设置 `WEB_ORIGIN: bindings.text("https://<你的域名>")`（HTTPS 站点会自动启用 `Secure` Cookie）。
    - 如希望发版构建的 `Console Lite Cloud` 桌面客户端默认预填此官方域名，在 GitHub 仓库 Settings → Variables 中配置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>`。
-   - 若需查看实时日志或单独写入 Secret，使用 `npx wrangler tail console-lite-cloud` 或 `npx wrangler secret put <NAME> --name console-lite-cloud`（`cf` 暂未覆盖的少数运维命令）。
+   - 若需查看实时日志或写入 Secret，可执行 `npx wrangler tail console-lite-cloud` 或 `npx wrangler secret put <NAME> --name console-lite-cloud`。
 
 3. **构建前端并一键部署**：
 

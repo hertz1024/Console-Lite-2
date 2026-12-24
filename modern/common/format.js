@@ -1,3 +1,8 @@
+// 系统时钟回拨时不能增加本次启动前的剩余时间，否则保存后可能超出已配置的时长。
+export function countdownRemaining(remainingMs, deadlineMs, now) {
+  return deadlineMs === null ? remainingMs : Math.min(remainingMs, Math.max(0, deadlineMs - now));
+}
+
 /**
  * 将毫秒时长格式化为统一的时钟文本：
  * - 小于 1 小时显示为 MM:SS（例如 01:30、59:59）

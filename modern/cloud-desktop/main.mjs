@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, scree
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sanitizeFilename } from '../common/save-filename.mjs';
 import {
   isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
 } from './helpers.mjs';
@@ -288,25 +289,10 @@ ipcMain.handle('cloud:save-record', async (event, path, name, contents) => {
       throw new Error('Invalid record file');
     }
   } else {
-    const cleaned = (typeof name.toWellFormed === 'function' ? name.toWellFormed() : name)
-      .replace(/[\u0000-\u001F\u007F\uD800-\uDFFF\\/:*?"<>|]/g, '-')
-      .trim();
-    const extMatch = cleaned.match(/(\.(?:pdf|png|jpe?g|gif|webp|md|markdown))$/i);
-    if (!extMatch) {
-      throw new Error('Invalid record file');
-    }
-    const ext = extMatch[1];
-    let stem = cleaned.slice(0, cleaned.length - ext.length)
-      .replace(/^[.\s]+/, '')
-      .replace(/[.\s]+$/, '');
-    const stemPoints = Array.from(stem);
-    const maxStem = Math.max(1, 120 - ext.length);
-    stem = (stemPoints.length > maxStem ? stemPoints.slice(0, maxStem).join('') : stem).trim().replace(/[.\s]+$/, '');
-    if (!stem) stem = 'meeting-file';
-    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(stem)) {
-      stem = `_${stem}`;
-    }
-    safeName = `${stem}${ext}`;
+    const ext = name.trim().match(/\.(?:pdf|png|jpe?g|gif|webp|md|markdown)$/i)?.[0];
+    if (!ext) throw new Error('Invalid record file');
+    safeName = sanitizeFilename(name, 'meeting-file');
+    if (!safeName.endsWith(ext)) safeName = `meeting-file${ext}`;
     const extNoDot = ext.slice(1).toLowerCase();
     filters = [{ name: `${extNoDot.toUpperCase()} 文件`, extensions: [extNoDot] }];
   }

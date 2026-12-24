@@ -1,3 +1,4 @@
+import { countdownRemaining } from '../common/format.js';
 import { AppError } from './errors.js';
 
 export type SpeechClock = {
@@ -54,7 +55,7 @@ export function speechStopTime(speech: SpeechTimers): number {
 
 function stopClock(clock: SpeechClock, at: number): SpeechClock {
   if (clock.deadlineMs === null) return clock;
-  return { ...clock, remainingMs: Math.max(0, clock.deadlineMs - at), deadlineMs: null };
+  return { ...clock, remainingMs: countdownRemaining(clock.remainingMs, clock.deadlineMs, at), deadlineMs: null };
 }
 
 export function pauseSpeech(speech: SpeechTimers, now: number): SpeechTimers {

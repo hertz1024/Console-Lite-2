@@ -1,6 +1,8 @@
-# Console Lite 新版
+# Console Lite 工程与命令参考
 
-本地 Console Lite 用于单机会议演示，Console Lite Cloud 用于云端协作与会场联动。两套应用分别打包并保存各自的数据。主席台保留原来的白底、底栏、名单和字体，文字、控件和投影根据当前窗口大小缩放。2019 原始 Electron 3 旧版源码归档在 `legacy` 分支，用于历史对照与迁移参考。
+本文档提供 Console Lite 各端（本地桌面版、便携单文件 HTML、独立云端客户端及双云端后端）的构建、配置、运行与测试说明。产品总览与快速下载请见仓库根目录 [README.md](../README.md)。
+
+2019 年原始 Electron 3 + Vue 2 源码归档于 `legacy` 分支，仅供历史参考与旧版数据迁移对照。
 
 需要 Node.js 24 LTS 或以上版本。以下命令均从 `modern/` 运行。
 
@@ -24,13 +26,13 @@ npm run start:desktop
 - **计票口径与时长格式**　支持按出席席位或出席并投票者计算过半数、三分之二，也支持指定赞成票数和仅计票。按出席并投票者计算时，分母只计赞成和反对；标记为「出席并投票」的席位不得弃权。打开本地版 v1／v2 的会议时，有票的旧议题导入为一轮可继续计票的记录，保留原门槛。计时与发言时钟已与云端统一：小于 1 小时显示 `MM:SS`，达到或超过 1 小时显示 `HH:MM:SS`（如 `02:00:00`），全组时长输入同时兼容 `120:00` 与 `02:00:00`。
 - **会后记录导出**　「文件」菜单支持导出自包含严格 CSP 的离线 HTML 会议记录（含四态出席、多份发言名单、已封票表决与资料清单）及整场逐席 CSV（带 UTF-8 BOM 与公式注入防护），投票页支持导出已封票单轮 CSV。
 
-运行 `npm run package:desktop` 将当前平台的程序打包为便携 `.zip` 到 `dist/desktop/`；运行 `npm run package:desktop:installer`（或设置 `CONSOLE_LITE_BUILD_INSTALLER=1`）时，Windows 会额外使用 NSIS 生成免管理员安装包（`*-setup.exe`，自动注册 `.clmeeting` 双击关联），macOS 会额外使用 `hdiutil` 生成带 `/Applications` 快捷方式的 `.dmg`。GitHub Actions 为 Windows x64、Apple Silicon 和 Intel Mac 配置了测试与 Tag 触发的自动化 Release 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）。当前公开构建暂未接入商业签名证书与 Apple 公证（macOS 使用临时签名，`modern/desktop/package.mjs` 已预留 `APPLE_SIGN_IDENTITY`、`APPLE_NOTARY_*` 与 `WINDOWS_SIGN_PFX` 签名与公证钩子以便日后接入）。
+运行 `npm run package:desktop` 将当前平台的程序打包为便携 `.zip` 到 `dist/desktop/`；运行 `npm run package:desktop:installer`（或设置 `CONSOLE_LITE_BUILD_INSTALLER=1`）时，Windows 会额外使用 NSIS 生成免管理员安装包（`*-setup.exe`，自动注册 `.clmeeting` 双击关联），macOS 会额外使用 `hdiutil` 生成带 `/Applications` 快捷方式的 `.dmg`。GitHub Actions 为 Windows x64、Apple Silicon 和 Intel Mac 配置了测试与 Tag 触发的自动化 Release 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）。未配置商业签名证书时 macOS 使用 ad-hoc 签名；`modern/desktop/package.mjs` 已预留 `APPLE_SIGN_IDENTITY`、`APPLE_NOTARY_*`、`WINDOWS_SIGN_PFX` 与 `WINDOWS_SIGN_PASSWORD` 签名与公证钩子。
 
 ## 便携 HTML
 
 运行 `npm run build:local` 生成 `dist/local/Console-Lite-Local.html`。用 Chrome 或 Edge 打开。底栏、名单和投影与桌面版共用同一界面。用右上角「会议文件」导入导出 JSON，并可直接导出离线 HTML 会议记录与整场逐席 CSV；投票页支持导出已封票单轮 CSV。PDF、Markdown (`.md`) 和图片单独保留。
 
-本地运行使用 Electron `45.8.2` 和 PDF.js `6.5.438`。两种本地形态均可离线使用。桌面版与 CLI（`npm run import:legacy`）支持只读导入原版 Electron 的 LevelDB／tar 数据包。上屏资料支持 PDF、Markdown (`.md`) 和图片。
+桌面版支持通过「文件」菜单与 CLI（`npm run import:legacy`）只读导入旧版 Electron 导出的 LevelDB／`.tar` 数据包；便携 HTML 与桌面版均支持离线放映 PDF、Markdown (`.md`) 与图片。
 
 ## 独立云端客户端与双云端后端
 
@@ -103,4 +105,4 @@ npm run build
 
 构建便携版后用 `npm run test:local` 验证断网双窗口流程。构建桌面版后用 `npm run test:desktop` 验证保存、恢复和独立投影。设置 `CONSOLE_LITE_DESKTOP_EXECUTABLE` 可让测试启动打包后的程序。
 
-两个新版共同遵循 [Console Lite 产品延续基线](../docs/PRODUCT-CONTINUITY.md)。
+详细架构与部署说明见 [云端无账户架构](../docs/CLOUD-ACCOUNTLESS.md)、[本地桌面版与便携版](../docs/LOCAL-PRESENTATION.md) 与 [部署与发布指南](../docs/DEPLOYMENT.md)。

@@ -250,7 +250,7 @@ const stage = await mkdtemp(join(temp, 'console-lite-package-'));
 if (dirname(await realpath(stage)) !== temp) throw new Error('Invalid packaging folder');
 
 try {
-  await Promise.all([mkdir(join(stage, edition)), mkdir(join(stage, 'images'))]);
+  await Promise.all([edition, 'images', 'common'].map((dir) => mkdir(join(stage, dir))));
   const editionFiles = cloud
     ? ['main.mjs', 'helpers.mjs', 'preload.cjs', 'launcher.html', 'launcher.css', 'launcher.js']
     : ['main.mjs', 'helpers.mjs', 'preload.cjs', 'documents.mjs'];
@@ -262,11 +262,11 @@ try {
       main: `${edition}/main.mjs`, author: 'Liu Xiaoyi', license: 'MIT',
     })),
     ...editionFiles.map((name) => copyFile(join(source, name), join(stage, edition, name))),
+    copyFile(join(here, '../common', 'save-filename.mjs'), join(stage, 'common', 'save-filename.mjs')),
     copyFile(join(root, 'images', 'icon_256x256.png'), join(stage, 'images', 'icon_256x256.png')),
     copyFile(join(root, 'LICENSE'), join(stage, 'LICENSE')),
   ]);
   if (cloud) {
-    await mkdir(join(stage, 'common'));
     await mkdir(join(stage, 'web', 'src', 'assets'), { recursive: true });
     await Promise.all([
       writeFile(join(stage, edition, 'build-config.json'), JSON.stringify({ defaultOrigin })),
@@ -281,7 +281,7 @@ try {
     await Promise.all([
       copyFile(join(here, '../local/model.js'), join(stage, 'local', 'model.js')),
       copyFile(join(here, '../local/votes.js'), join(stage, 'local', 'votes.js')),
-      ...['format.js', 'i18n.js', 'markdown-bytes.js', 'voting.js'].map((file) =>
+      ...['file-signature.js', 'format.js', 'i18n.js', 'markdown-bytes.js', 'meeting-archive.mjs', 'voting.js'].map((file) =>
         copyFile(join(here, '../common', file), join(stage, 'common', file))),
       ...['archive-core.js', 'index.js', 'leveldb.js', 'snappy.js', 'tar-core.js', 'tar.js'].map((file) =>
         copyFile(join(here, '../common/legacy-import', file), join(stage, 'common', 'legacy-import', file))),

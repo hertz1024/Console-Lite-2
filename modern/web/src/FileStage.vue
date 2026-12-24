@@ -81,6 +81,8 @@ function cancelRender() {
 }
 
 function disposeDoc() {
+  renderSequence += 1
+  lastLocalScrollAt = 0
   clearResizeTimer()
   clearScrollTimer()
   clearExternalScrollTimer()
@@ -201,7 +203,7 @@ watch([contentUrl, () => props.kind], async ([url, kind]) => {
       markdownHtml.value = renderSafeMarkdown(text)
       loading.value = false
       await nextTick()
-      applyScrollRatio(props.scrollRatio, true)
+      if (sequence === loadSequence) applyScrollRatio(props.scrollRatio, true)
     } catch {
       if (sequence === loadSequence) {
         loading.value = false
@@ -282,9 +284,7 @@ watch(container, (element, previous) => {
 })
 
 onUnmounted(() => {
-  clearResizeTimer()
-  clearScrollTimer()
-  clearExternalScrollTimer()
+  loadSequence += 1
   observer?.disconnect()
   disposeDoc()
 })

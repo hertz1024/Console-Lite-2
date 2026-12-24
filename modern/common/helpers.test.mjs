@@ -1,7 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { detectFileSignature, isValidBmpHeader } from './file-signature.js';
 import { createPinyinTrie, resolvePinyinAC, sortSeatNamesByPinyin } from './pinyin.js';
 import { decodeMarkdownBytes, isValidMarkdownBytes, renderSafeMarkdown } from './markdown.js';
+
+test('file signatures compare raw bytes and respect a sliced view', () => {
+  for (const [header, mime] of [
+    ['%PDF-1.7', 'application/pdf'], ['GIF89a', 'image/gif'], ['RIFF1234WEBP', 'image/webp'],
+    ['\x89PNG\r\n\x1a\n', 'image/png'], ['\xff\xd8\xff', 'image/jpeg'],
+  ]) {
+    const view = Buffer.from('X' + header, 'latin1').subarray(1);
+    assert.equal(detectFileSignature(view), mime);
+    assert.equal(detectFileSignature(view.subarray(0, -1)), null);
+    view[0] ^= 0x80;
+    assert.equal(detectFileSignature(view), null);
+  }
+  const bmp = Buffer.alloc(20).subarray(2);
+  bmp.write('BM');
+  bmp.writeUInt32LE(54, 10);
+  bmp.writeUInt32LE(40, 14);
+  assert.equal(isValidBmpHeader(bmp, 60), true);
+  assert.equal(isValidBmpHeader(bmp), false);
+});
 
 test('sortSeatNamesByPinyin sorts ASCII before Chinese and orders Chinese by pinyin', () => {
   const input = ['中国', '法国', 'USA', '德国', '俄罗斯', 'UK', '阿根廷'];
