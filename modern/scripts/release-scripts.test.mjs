@@ -189,18 +189,6 @@ test('scripts/build-server.mjs copies all transitive runtime common modules impo
   for (const file of visited) {
     const rel = file.slice(modernRoot.length + 1).replaceAll('\\', '/');
     if (rel.startsWith('server/')) continue;
-    if (rel.startsWith('common/legacy-import/')) {
-      assert.ok(
-        buildSource.includes("'common/legacy-import/'"),
-        'scripts/build-server.mjs must copy common/legacy-import/',
-      );
-      assert.doesNotMatch(
-        rel,
-        /\.test\.[cm]?js$|\.d\.ts$|cli\.mjs$|browser\.js$/i,
-        `server entry must not import excluded legacy-import file ${rel}`,
-      );
-      continue;
-    }
     if (rel.startsWith('common/')) {
       const base = rel.split('/').pop();
       assert.ok(

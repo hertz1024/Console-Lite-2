@@ -7,11 +7,10 @@ import {
 } from './model.js';
 import {
   assertCanUpload, changeInvite, createBatchInvites, createInvite, createMeeting, deleteMeeting, executeCommand,
-  importLegacyMeeting, inspectLegacyTar, listDevices, listInvites, openMeetingFileContent, readMeetingBackup,
+  listDevices, listInvites, openMeetingFileContent, readMeetingBackup,
   readMeetingRecord, readRoundRecord, readSnapshot, readVoteRound, recoverMeeting, redeemInvite,
   replaceMeetingFileStream, revokeDevice, uploadMeetingFileStream,
 } from './meetings.js';
-import { maxMeetingFileBytes } from './files.js';
 import { createRateLimiter } from './ratelimit.js';
 import { ballotCsv, meetingRecordHtml } from './records.js';
 import { formatSnapshotFrame, MeetingUpdates } from './updates.js';
@@ -302,7 +301,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
   app.use('/api', (request, _response, next) => {
     const method = request.method.toUpperCase();
     // 与 Cloudflare Worker 对齐：排除二进制上传及不读体的 reissue 端点，兼容 Express 默认大小写不敏感与末尾斜杠
-    const isBinaryOrBodyless = /^(?:\/meetings\/import-legacy|\/meetings\/[^/]+\/files(?:\/[^/]+)?|\/meetings\/[^/]+\/invites\/[^/]+\/reissue)\/?$/i.test(request.path);
+    const isBinaryOrBodyless = /^(?:\/meetings\/[^/]+\/files(?:\/[^/]+)?|\/meetings\/[^/]+\/invites\/[^/]+\/reissue)\/?$/i.test(request.path);
     if ((method === 'POST' || method === 'PUT') && !isBinaryOrBodyless) {
       const lengthHeader = request.get('content-length');
       const length = lengthHeader !== undefined && /^\d+$/.test(lengthHeader.trim()) ? Number(lengthHeader.trim()) : 0;
@@ -325,7 +324,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
   app.get('/api/health', async (_request, response) => {
     try {
       await pool.query('select 1');
-      response.json({ status: 'ok', realtime: 'sse', legacyImport: 'server' });
+      response.json({ status: 'ok', realtime: 'sse' });
     } catch {
       response.status(503).json({ status: 'unavailable' });
     }
@@ -337,57 +336,6 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     setGrant(response, meetingId, token);
     response.status(201).json({ meetingId, recoveryKey, snapshot });
   });
-
-  let activeLegacyImports = 0;
-  const maxConcurrentLegacyImports = 2;
-
-  app.post(
-    '/api/meetings/import-legacy',
-    (_request, response, next) => {
-      // 在限流与 express.raw() 读体之前占槽，防止多并发 100 MB 上传绕过并发上限耗尽内存，且 503 不扣减用户限流配额。
-      if (activeLegacyImports >= maxConcurrentLegacyImports) {
-        next(new AppError(503, 'IMPORT_BUSY', '当前正在处理其他旧版归档导入，请稍后重试。'));
-        return;
-      }
-      activeLegacyImports += 1;
-      let released = false;
-      const releaseSlot = () => {
-        if (released) return;
-        released = true;
-        activeLegacyImports = Math.max(0, activeLegacyImports - 1);
-      };
-      response.once('close', releaseSlot);
-      response.once('finish', releaseSlot);
-      response.locals.releaseLegacyImportSlot = releaseSlot;
-      next();
-    },
-    createLimit,
-    express.raw({ type: '*/*', limit: maxMeetingFileBytes }),
-    async (request, response) => {
-      try {
-        if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
-          throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', '请上传有效的旧版 TAR 导出归档。');
-        }
-        if (request.query.inspect === '1') {
-          response.json(await inspectLegacyTar(request.body));
-          return;
-        }
-        const conferenceId = typeof request.query.conferenceId === 'string' && request.query.conferenceId.trim()
-          ? request.query.conferenceId.trim()
-          : undefined;
-        const imported = await importLegacyMeeting(pool, request.body, conferenceId);
-        setGrant(response, imported.meetingId, imported.token);
-        response.status(201).json({
-          meetingId: imported.meetingId,
-          recoveryKey: imported.recoveryKey,
-          snapshot: imported.snapshot,
-          warnings: imported.warnings,
-        });
-      } finally {
-        (response.locals.releaseLegacyImportSlot as (() => void) | undefined)?.();
-      }
-    },
-  );
 
   app.post('/api/invites/redeem', redeemLimit, async (request, response) => {
     const { token, attempt } = redeemInviteBody.parse(request.body);
@@ -640,9 +588,7 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     }
     const errorInfo = error as { type?: string; status?: number } | null;
     if (errorInfo?.type === 'entity.too.large' || errorInfo?.status === 413) {
-      if (request.path === '/api/meetings/import-legacy') {
-        response.status(413).json(errorPayload('ARCHIVE_TOO_LARGE', '旧版归档文件不能超过 100 MB。'));
-      } else if (request.path.includes('/files')) {
+      if (request.path.includes('/files')) {
         response.status(413).json(errorPayload('FILE_TOO_LARGE', '单个资料文件不能超过 20 MB。'));
       } else {
         response.status(413).json(errorPayload('PAYLOAD_TOO_LARGE', '请求体积超出允许上限。'));

@@ -19,27 +19,12 @@ test('each speaker uses only their actual speaking time from the group budget', 
   assert.equal(canStartSpeech(speech), false);
 });
 
-test('previous meeting files upgrade without changing the roster, votes or timer', () => {
-  const { speech: _omitted, ...previous } = initialMeeting();
-  const file = {
-    ...previous, version: 1, currentSpeaker: '中国', voteTitle: '旧版议题', voteTarget: -1,
-    seats: [{ name: '中国', status: 'present', vote: 'yes' }, { name: '法国', status: 'absent', vote: 'pending' }],
-  };
-  const meeting = readMeeting(file);
-  assert.equal(meeting.version, 4);
-  assert.equal(meeting.currentSpeaker, '中国');
-  assert.deepEqual(meeting.seats, file.seats.map(({ name, status }) => ({ name, status })));
-  assert.deepEqual(meeting.timer, file.timer);
-  assert.equal(meeting.timers.length, 1);
-  assert.equal(meeting.speakerLists.length, 1);
-  assert.deepEqual(meeting.speech, createSpeech());
-  assert.equal(meeting.votes[0].rule, 'legacy-two-thirds');
-  assert.equal(meeting.votes[0].rounds[0].closed, false);
-  assert.deepEqual(buildScene(meeting, 'vote').records, [{ name: '中国', status: 'yes' }]);
-  const newer = readMeeting({ ...file, version: 2, speech: createSpeech(60, 240), voteTarget: 3 });
-  assert.equal(newer.votes[0].rule, 'fixed');
-  assert.equal(buildScene(newer, 'vote').target, 3);
-  assert.equal(newer.speech.total.duration, 240);
+test('readMeeting accepts only v4 meeting files and rejects outdated versions', () => {
+  const current = exportMeeting(initialMeeting());
+  assert.equal(readMeeting(current).version, 4);
+  for (const version of [1, 2, 3]) {
+    assert.throws(() => readMeeting({ ...current, version }), /请选择由 Console Lite 本地版导出的会议文件/);
+  }
 });
 
 test('a carry round preserves the sealed history and a fresh vote adopts the new roster', () => {

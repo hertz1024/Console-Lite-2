@@ -29,7 +29,7 @@ Console Lite Cloud 采用**无账户、按会议隔离授权**的云端协作架
 
 ## 3. 双后端架构
 
-Console Lite Cloud 的前端（`modern/web/`）、独立桌面客户端（`modern/cloud-desktop/`）与核心领域规则（`modern/common/`、`modern/server/{model,votes,files,records,errors}.ts`）在两套后端间共享，前端根据 `/api/health` 返回的能力字段与 `X-Console-Realtime` 响应头自动协商实时协议与旧版归档导入模式：
+Console Lite Cloud 的前端（`modern/web/`）、独立桌面客户端（`modern/cloud-desktop/`）与核心领域规则（`modern/common/`、`modern/server/{model,votes,files,records,errors}.ts`）在两套后端间共享，前端根据 `/api/health` 返回的能力字段与 `X-Console-Realtime` 响应头自动协商实时协议：
 
 ```mermaid
 flowchart TD
@@ -59,8 +59,7 @@ flowchart TD
 | --- | --- | --- |
 | 状态存储 | Durable Object 内置 SQLite（单会议单线程串行事务） | PostgreSQL 16 行锁事务 |
 | 实时通道 | WebSocket Hibernation（边缘自动心跳 `ping`/`pong`） | HTTP SSE + `LISTEN/NOTIFY` |
-| 附件存储 | 私有 R2 Bucket（不可变版本键） | PostgreSQL Large Object 64 KiB 分块流式存储（兼容旧 `bytea`） |
-| 旧版 `.tar` 导入 | 浏览器端懒加载纯 JS 解析后逐份上传 | 服务端直传解析导入（亦兼容前端解析） |
+| 附件存储 | 私有 R2 Bucket（不可变版本键） | PostgreSQL Large Object 64 KiB 分块流式存储 |
 | 生命周期清理 | DO Alarm 自动清理（默认未封存 30 天 / 封存 14 天） | 运维脚本 `npm run db:cleanup` 按需清理 |
 
 ## 4. 一致性与现场行为

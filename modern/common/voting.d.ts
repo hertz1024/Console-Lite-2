@@ -7,8 +7,7 @@ export type VoteRuleId =
   | 'voting-two-thirds'
   | 'present-majority'
   | 'present-two-thirds'
-  | 'fixed'
-  | 'legacy-two-thirds';
+  | 'fixed';
 
 export interface AttendanceCounts {
   seatCount: number;

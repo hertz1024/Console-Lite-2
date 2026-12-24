@@ -33,7 +33,7 @@ npm run deploy
 
 - **自定义域名与源校验**：在 `modern/cloudflare/cloudflare.config.ts` 中配置 `worker.domains` 与 `WEB_ORIGIN`（HTTPS 自动启用 `Secure` Cookie）。云端服务端必须部署在独立根路径（`/`）下。
 - **自动数据回收**：在 `cloudflare.config.ts` 的 `worker.env` 中调整 `INACTIVE_RETENTION_DAYS`（默认 `30`）与 `ARCHIVED_RETENTION_DAYS`（默认 `14`）。每次会议写入都会顺延 DO Alarm，到期后自动清空 R2 对象并销毁 DO 存储。
-- **边缘 WAF 限流**：建议为公开 `POST` 入口（`/api/meetings`、`/api/meetings/import-structured`、`/api/invites/redeem`、`*/recover`）配置 Cloudflare `http_ratelimit` 规则。Free Plan 可合并为单条规则（例如 30 次 / 10 秒）；Pro 及以上计划可按接口拆分建会、恢复与兑换限流。
+- **边缘 WAF 限流**：建议为公开 `POST` 入口（`/api/meetings`、`/api/invites/redeem`、`*/recover`）配置 Cloudflare `http_ratelimit` 规则。Free Plan 可合并为单条规则（例如 30 次 / 10 秒）；Pro 及以上计划可按接口拆分建会、恢复与兑换限流。
 - **客户端默认地址**：在 GitHub 仓库 `Settings → Variables` 中设置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>` 后，自动化发版构建的 `Console Lite Cloud` 桌面端会在首次启动时自动预填该地址（用户仍可随时切换至自建私服）。
 
 ## 二、Node.js + PostgreSQL 私有化部署
@@ -53,7 +53,7 @@ npm run db:migrate
 npm start
 ```
 
-生产入口均运行编译后的纯 JS（`dist/server/server/*.js`），不依赖 `tsx`。附件采用 PostgreSQL Large Object（`content_oid`）64 KiB 分块流式传输，并兼容旧 `bytea` 记录。
+生产入口均运行编译后的纯 JS（`dist/server/server/*.js`），不依赖 `tsx`。附件采用 PostgreSQL Large Object（`content_oid`）64 KiB 分块流式传输。
 
 ### 2.2 环境变量与运维
 

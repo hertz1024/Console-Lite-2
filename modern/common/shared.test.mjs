@@ -307,7 +307,6 @@ test('voting helpers align 4-state attendance and all 6 vote rules', () => {
   assert.equal(resolveVoteRuleFromCloud('present-two-thirds', 0), 'present-two-thirds');
   assert.equal(resolveVoteRuleFromCloud(undefined, 5), 'fixed');
   assert.equal(resolveVoteRuleFromCloud(undefined, 0), 'none');
-  assert.equal(resolveVoteRuleFromCloud(undefined, -1), 'legacy-two-thirds');
 
   const tally = { yes: 2, no: 1, abstain: 3 };
   assert.equal(calculateVoteTarget('none', tally, 6), null);
@@ -316,7 +315,6 @@ test('voting helpers align 4-state attendance and all 6 vote rules', () => {
   assert.equal(calculateVoteTarget('present-majority', tally, 6), 4);
   assert.equal(calculateVoteTarget('present-two-thirds', tally, 6), 4);
   assert.equal(calculateVoteTarget('fixed', tally, 6, 5), 5);
-  assert.equal(calculateVoteTarget('legacy-two-thirds', tally, 6), 2);
 
   assert.equal(resolveVoteOutcome('present-majority', 4, 2, true), '未通过');
   assert.equal(resolveVoteOutcome('voting-majority', 2, 2, true), '通过');

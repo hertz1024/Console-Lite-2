@@ -8,7 +8,6 @@
         "server/cleanup.ts",
         "local/app.js",
         "local/*.test.js",
-        "common/legacy-import/browser.js",
         "common/*.test.mjs",
         "common/contract/cloud-api.contract.mjs",
         "scripts/*.mjs",

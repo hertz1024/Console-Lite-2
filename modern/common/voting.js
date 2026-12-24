@@ -75,14 +75,13 @@ export function computeAttendanceCounts(seats) {
  *
  * @param {string | undefined} majority
  * @param {number} target
- * @returns {'none' | 'voting-majority' | 'voting-two-thirds' | 'present-majority' | 'present-two-thirds' | 'fixed' | 'legacy-two-thirds'}
+ * @returns {'none' | 'voting-majority' | 'voting-two-thirds' | 'present-majority' | 'present-two-thirds' | 'fixed'}
  */
 export function resolveVoteRuleFromCloud(majority, target) {
   if (majority === 'simple') return 'voting-majority';
   if (majority === 'two-thirds') return 'voting-two-thirds';
   if (majority === 'present-simple') return 'present-majority';
   if (majority === 'present-two-thirds') return 'present-two-thirds';
-  if (target === -1) return 'legacy-two-thirds';
   if (target > 0) return 'fixed';
   return 'none';
 }
@@ -111,10 +110,6 @@ export function calculateVoteTarget(rule, tally, totalCount, fixedTarget = null)
       return totalCount > 0 ? Math.ceil((totalCount * 2) / 3) : null;
     case 'fixed':
       return typeof fixedTarget === 'number' && fixedTarget > 0 ? fixedTarget : null;
-    case 'legacy-two-thirds': {
-      const effective = totalCount - tally.abstain;
-      return effective > 0 ? Math.ceil((effective * 2) / 3) : null;
-    }
     default:
       return null;
   }

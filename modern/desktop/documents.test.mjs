@@ -125,14 +125,19 @@ test('newer recovery wins and an invalid import leaves the existing document int
 
   const previous = join(root, 'old.json');
   await writeFile(previous, JSON.stringify({ ...draft.meeting, version: 1, title: '早期会议', voteTitle: '早期投票' }));
-  const imported = await resumed.open(previous);
-  assert.equal(imported.draft.meeting.title, '早期会议');
+  await assert.rejects(resumed.open(previous), /Console Lite/);
+  assert.equal(resumed.filename, 'current.clmeeting');
+
+  const portable = join(root, 'portable-v4.json');
+  await writeFile(portable, JSON.stringify({ ...draft.meeting, title: '便携会议' }));
+  const imported = await resumed.open(portable);
+  assert.equal(imported.draft.meeting.title, '便携会议');
   assert.equal(imported.draft.meeting.version, 4);
   assert.equal(resumed.filename, null);
   assert.equal(imported.dirty, true);
 });
 
-test('documents supports markdown attachments and imports legacy tar archives safely', async (t) => {
+test('documents supports markdown attachments across save and reopen', async (t) => {
   const root = await workspace(t);
   const store = new Documents(join(root, 'app'));
   await store.restore();

@@ -1,7 +1,7 @@
 import { countdownRemaining, formatClock } from '../common/format.js';
 import { ATTENDANCE_LABELS } from '../common/i18n.js';
 import { canVoteSeat, computeAttendanceCounts } from '../common/voting.js';
-import { readVotes, summarizeVoteRound, VOTES } from './votes.js';
+import { readVotes, summarizeVoteRound } from './votes.js';
 
 const MODES = {
   cover: '首页',
@@ -284,7 +284,7 @@ function readMeeting(value) {
   const isText = (item, length) => typeof item === 'string' && item.length <= length;
   const isNumber = (item, min, max) => Number.isSafeInteger(item) && item >= min && item <= max;
   const isId = (item) => typeof item === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(item);
-  if (![1, 2, 3, 4].includes(value?.version) || !isText(value.title, 100) || !isText(value.subtitle, 120)
+  if (value?.version !== 4 || !isText(value.title, 100) || !isText(value.subtitle, 120)
       || !isText(value.detail, 180)
       || !Array.isArray(value.seats) || value.seats.length > 500) invalid();
 
@@ -316,46 +316,26 @@ function readMeeting(value) {
 
   let speakerLists;
   let selectedSpeakerListId;
-  if (value.version === 4 && Array.isArray(value.speakerLists) && value.speakerLists.length > 0) {
-    if (value.speakerLists.length > 50) invalid();
-    const ids = new Set();
-    speakerLists = value.speakerLists.map((list) => {
-      if (!list || !isId(list.id) || ids.has(list.id) || !isText(list.name, 100) || !list.name.trim()
-          || !Array.isArray(list.entries) || list.entries.length > 500
-          || !list.entries.every((name) => isText(name, 100) && name.trim())
-          || !isNumber(list.currentIndex, -1, list.entries.length)) invalid();
-      ids.add(list.id);
-      const speech = { current: readClock(list.speech?.current, 1), total: readClock(list.speech?.total, 0) };
-      settleSpeech(speech);
-      return {
-        id: list.id,
-        name: list.name.trim(),
-        entries: list.entries.map((name) => name.trim()),
-        currentIndex: list.currentIndex,
-        speech,
-      };
-    });
-    selectedSpeakerListId = isId(value.selectedSpeakerListId) && ids.has(value.selectedSpeakerListId)
-      ? value.selectedSpeakerListId : speakerLists[0].id;
-  } else {
-    if (!isText(value.currentSpeaker, 100) || !Array.isArray(value.speakers) || value.speakers.length > 500
-        || !value.speakers.every((name) => isText(name, 100) && name.trim())) invalid();
-    const speech = value.version === 1
-      ? createSpeech()
-      : { current: readClock(value.speech?.current, 1), total: readClock(value.speech?.total, 0) };
+  if (!Array.isArray(value.speakerLists) || !value.speakerLists.length || value.speakerLists.length > 50) invalid();
+  const listIds = new Set();
+  speakerLists = value.speakerLists.map((list) => {
+    if (!list || !isId(list.id) || listIds.has(list.id) || !isText(list.name, 100) || !list.name.trim()
+        || !Array.isArray(list.entries) || list.entries.length > 500
+        || !list.entries.every((name) => isText(name, 100) && name.trim())
+        || !isNumber(list.currentIndex, -1, list.entries.length)) invalid();
+    listIds.add(list.id);
+    const speech = { current: readClock(list.speech?.current, 1), total: readClock(list.speech?.total, 0) };
     settleSpeech(speech);
-    const hasCurrent = Boolean(value.currentSpeaker.trim());
-    const entries = (hasCurrent ? [value.currentSpeaker.trim(), ...value.speakers.map((s) => s.trim())]
-      : value.speakers.map((s) => s.trim())).slice(0, 500);
-    speakerLists = [{
-      id: DEFAULT_SPEAKER_LIST_ID,
-      name: '主发言名单',
-      entries,
-      currentIndex: hasCurrent ? 0 : -1,
+    return {
+      id: list.id,
+      name: list.name.trim(),
+      entries: list.entries.map((name) => name.trim()),
+      currentIndex: list.currentIndex,
       speech,
-    }];
-    selectedSpeakerListId = DEFAULT_SPEAKER_LIST_ID;
-  }
+    };
+  });
+  selectedSpeakerListId = isId(value.selectedSpeakerListId) && listIds.has(value.selectedSpeakerListId)
+    ? value.selectedSpeakerListId : speakerLists[0].id;
 
   const names = new Set();
   const seats = value.seats.map((seat) => {
@@ -365,31 +345,9 @@ function readMeeting(value) {
     names.add(name);
     return { name, status: seat.status };
   });
-  let votes;
-  let selectedVoteId;
-  if (value.version >= 3) {
-    votes = readVotes(value.votes, invalid);
-    selectedVoteId = value.selectedVoteId;
-    if (selectedVoteId !== null && !votes.some(({ id }) => id === selectedVoteId)) invalid();
-  } else {
-    const target = value.voteTarget ?? 0;
-    if (!isText(value.voteTitle, 120) || !isNumber(target, -1, 500)
-        || value.seats.some(({ vote }) => typeof vote !== 'string' || !Object.hasOwn(VOTES, vote))) invalid();
-    const title = value.voteTitle.trim() || '动议表决';
-    const records = seats.flatMap((seat, index) => {
-      if (!canVote(seat)) return [];
-      const status = value.seats[index].vote;
-      if (seat.status === 'voting' && status === 'abstain') invalid();
-      return [{ name: seat.name, status, ...(seat.status === 'voting' ? { canAbstain: false } : {}) }];
-    });
-    const hasBallots = records.some(({ status }) => status !== 'pending');
-    votes = hasBallots || target || title !== '动议表决' ? [{
-      id: 'imported-vote', title, rule: target === -1 ? 'legacy-two-thirds' : target > 0 ? 'fixed' : 'none',
-      target: target > 0 ? target : null,
-      rounds: hasBallots ? [{ kind: 'fresh', closed: false, records }] : [],
-    }] : [];
-    selectedVoteId = votes[0]?.id ?? null;
-  }
+  const votes = readVotes(value.votes, invalid);
+  const selectedVoteId = value.selectedVoteId;
+  if (selectedVoteId !== null && !votes.some(({ id }) => id === selectedVoteId)) invalid();
   return createMeeting({
     version: 4,
     title: value.title,

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFile, cp, mkdir, rm } from 'node:fs/promises';
+import { copyFile, mkdir, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = new URL('../', import.meta.url);
@@ -28,9 +28,5 @@ await mkdir(commonOut, { recursive: true });
 for (const name of ['file-signature.js', 'format.js', 'i18n.js', 'markdown-bytes.js', 'qrcode.js', 'records.js', 'voting.js']) {
   await copyFile(new URL(`common/${name}`, root), new URL(name, commonOut));
 }
-await cp(new URL('common/legacy-import/', root), new URL('legacy-import/', commonOut), {
-  recursive: true,
-  filter: (src) => !/\.test\.[cm]?js$|\.d\.ts$|cli\.mjs$|browser\.js$/i.test(src),
-});
 
 console.log(`Built server runtime to ${fileURLToPath(outDir)}`);

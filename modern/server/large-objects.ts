@@ -34,16 +34,6 @@ async function writeChunked(client: PoolClient, fd: number, buffer: Buffer): Pro
 }
 
 /**
- * 将内存 Buffer 按 64 KiB 分块写入 PostgreSQL Large Object（供旧版归档批量导入使用，避免 bytea[] hex 翻倍内存）。
- */
-export async function writeLargeObjectFromBuffer(client: PoolClient, buffer: Buffer): Promise<string> {
-  const { oid, fd } = await createAndOpenWrite(client);
-  await writeChunked(client, fd, buffer);
-  await client.query('select lo_close($1::int)', [fd]);
-  return oid;
-}
-
-/**
  * 将 HTTP 上传流边校验边分块写入独立短事务的 PostgreSQL Large Object：
  * - 上传网络 I/O 期间不持有会议行锁，杜绝慢速上传阻塞同场会议操作；
  * - 任一校验失败或断流立即回滚事务，PostgreSQL 自动丢弃未提交 LO；

@@ -2,102 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as fc from 'fast-check';
 import { renderSafeMarkdown } from './markdown.js';
-import { compressSnappySimple, uncompressSnappy } from './legacy-import/snappy.js';
-import { parseTarBuffer } from './legacy-import/tar-core.js';
 import {
   canStartSpeech, createSpeech, pauseSpeech, remainingMs, settleSpeech, speechStopTime, startSpeech,
 } from '../local/model.js';
 import { readVotes, startVoteRound, summarizeVoteRound } from '../local/votes.js';
-
-const enc = new TextEncoder();
-
-function buildTarHeader(name, size) {
-  const header = new Uint8Array(512);
-  header.set(enc.encode(name).subarray(0, 100), 0);
-  header.set(enc.encode('0000644\0'), 100);
-  header.set(enc.encode('0000000\0'), 108);
-  header.set(enc.encode('0000000\0'), 116);
-  header.set(enc.encode(`${size.toString(8).padStart(11, '0')}\0`), 124);
-  header.set(enc.encode('00000000000\0'), 136);
-  header.set(enc.encode('        '), 148);
-  header[156] = '0'.charCodeAt(0);
-  header.set(enc.encode('ustar\0'), 257);
-  header.set(enc.encode('00'), 263);
-  let sum = 0;
-  for (let i = 0; i < 512; i += 1) sum += header[i];
-  header.set(enc.encode(`${sum.toString(8).padStart(6, '0')}\0 `), 148);
-  return header;
-}
-
-test('fuzz: Snappy roundtrips arbitrary payloads and rejects arbitrary junk safely', () => {
-  fc.assert(
-    fc.property(fc.uint8Array({ minLength: 0, maxLength: 4096 }), (payload) => {
-      const compressed = compressSnappySimple(payload);
-      const restored = uncompressSnappy(compressed, Math.max(payload.length, 16));
-      assert.deepEqual(restored, payload);
-    }),
-    { numRuns: 150, seed: 20261222 },
-  );
-
-  fc.assert(
-    fc.property(fc.uint8Array({ minLength: 0, maxLength: 512 }), (junk) => {
-      try {
-        const out = uncompressSnappy(junk, 8192);
-        assert.ok(out.byteLength <= 8192);
-      } catch (error) {
-        assert.ok(error instanceof Error);
-      }
-    }),
-    { numRuns: 200, seed: 20261223 },
-  );
-});
-
-test('fuzz: TAR parser handles arbitrary bytes safely and blocks traversal paths', () => {
-  fc.assert(
-    fc.property(fc.uint8Array({ minLength: 0, maxLength: 1024 }), (bytes) => {
-      try {
-        const map = parseTarBuffer(bytes, 16 * 1024, 64);
-        assert.ok(map.size <= 64);
-        for (const key of map.keys()) {
-          assert.ok(!key.startsWith('/'), `Absolute path leaked: ${key}`);
-          assert.ok(!key.split('/').includes('..'), `Parent traversal leaked: ${key}`);
-          assert.ok(!/^[A-Za-z]:/.test(key), `Drive prefix leaked: ${key}`);
-        }
-      } catch (error) {
-        assert.ok(error instanceof Error);
-      }
-    }),
-    { numRuns: 150, seed: 20261224 },
-  );
-
-  const traversalArb = fc.constantFrom(
-    '../etc/passwd',
-    'a/../../b',
-    '/absolute/secret',
-    'C:\\Windows\\win.ini',
-    'storage/..\\main.db/000001.log',
-    './../evil',
-    'dir/sub\0hidden',
-  );
-  fc.assert(
-    fc.property(traversalArb, (badPath) => {
-      const data = enc.encode('payload');
-      const pad = new Uint8Array((512 - (data.length % 512)) % 512);
-      const trailer = new Uint8Array(1024);
-      const header = buildTarHeader(badPath, data.length);
-      const buf = new Uint8Array(header.length + data.length + pad.length + trailer.length);
-      buf.set(header, 0);
-      buf.set(data, 512);
-      try {
-        const extracted = parseTarBuffer(buf, 4096, 16);
-        assert.equal(extracted.size, 0, `Traversal entry should be dropped: ${badPath}`);
-      } catch (error) {
-        assert.ok(error instanceof Error);
-      }
-    }),
-    { numRuns: 50, seed: 20261225 },
-  );
-});
 
 test('fuzz: renderSafeMarkdown neutralizes injected HTML and dangerous protocols', () => {
   const vectorArb = fc.constantFrom(

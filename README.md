@@ -55,7 +55,7 @@ Console Lite 延续经典模拟联合国主席台的极简白底设计语言、�
 ### 表决系统
 - **电子记名表决（云端）**：参照联合国大会实时表决流程，代表在各自席位终端提交赞成、反对或弃权，封票前可改投；大屏实时刷新逐席票态与汇总，封票后原子锁定结果。
 - **逐席唱票（双端）**：支持快捷键录入（本地：`1` 赞成 / `2` 反对 / `3` 弃权 / `0` 暂过）、暂过补录、直接改票与按票态分组排序（未投 → 赞成 → 反对 → 弃权）。
-- **标准计票口径**：支持「仅计票」「出席并投票者过半数 / 三分之二」「按出席席位过半数 / 三分之二」「指定赞成票数」（云端逐席唱票另提供「旧规则：不计弃权三分之二」）。按出席并投票者口径计算时，分母仅计赞成与反对；标记为「出席并投票」的席位禁止弃权。
+- **标准计票口径**：支持「仅计票」「出席并投票者过半数 / 三分之二」「按出席席位过半数 / 三分之二」「指定赞成票数」。按出席并投票者口径计算时，分母仅计赞成与反对；标记为「出席并投票」的席位禁止弃权。
 - **多轮历史**：每轮保存开票名单与封票快照，可任选历史轮次发布上屏，准备下一轮时现场画面保持不变。
 
 ### 资料放映与会场投影
@@ -63,10 +63,9 @@ Console Lite 延续经典模拟联合国主席台的极简白底设计语言、�
 - **控屏同步与原地替换**：已发布资料支持跨窗口翻页、Markdown 滚屏同步、同类型原地覆盖替换（实时刷新投影）与原文件下载／另存；上传校验魔数与 PNG IHDR 结构，损坏或截断图片不会覆盖当前画面。
 - **会场投影控制**：支持独立扩展屏全屏（`F11`）、定格、黑屏、预览与清除。云端版使用独立会话，重开窗口可恢复同一投影授权。
 
-### 会后导出、备份与旧版迁移
+### 会后导出与存档
 - **会后记录导出**：双端均支持导出自包含严格 CSP 的离线 HTML 会议记录、带 UTF-8 BOM 与公式注入防护的整场逐席 CSV，以及已封票单轮 CSV；云端另提供不含密钥的 JSON 备份快照。
 - **`.clmeeting` 单文件存档（本地桌面版）**：gzip 压缩流式写入单文件（上限 512 MiB），完整携带多轮表决与全部原始附件；后台自动恢复机制保障意外退出不丢进度。
-- **旧版 LevelDB／`.tar` 无损迁移**：内置纯 JS 只读解析引擎，支持在本地桌面版菜单、云端入口页（浏览器端懒加载解析）或 CLI 将 2019 原版 Electron 导出的 `.tar` 归档／`storage` 目录转换为现代会议数据，绝不修改源数据。
 
 ### 本地版与云端版边界对照
 
@@ -89,7 +88,7 @@ flowchart TD
     Portable["Console-Lite-Local.html\n(零安装单文件)"]
   end
 
-  Common["共享领域与工具层 (modern/common/)\n时长 · 四态出席与计票 · 拼音 Trie · 安全 Markdown\nSVG 二维码 · 导出模板 · 文件签名 · LevelDB/TAR 导入"]
+  Common["共享领域与工具层 (modern/common/)\n时长 · 四态出席与计票 · 拼音 Trie · 安全 Markdown\nSVG 二维码 · 导出模板 · 文件签名 · 流式归档"]
 
   subgraph Edge["Cloudflare 边缘后端（推荐主部署）"]
     Worker["Workers 入口与鉴权"]
@@ -170,13 +169,6 @@ npm start
 
 另开终端启动独立云端桌面客户端：`npm ci --prefix desktop && npm run start:cloud-desktop`。完整环境变量、限流与清理选项见 [部署与发布指南](docs/DEPLOYMENT.md)。
 
-### 5. 命令行导入旧版数据
-
-```sh
-cd modern
-npm run import:legacy -- <旧版 clexport.tar 或 storage 目录> --out <输出目录>
-```
-
 ## 安全与质量保障
 
 - **严格内容安全策略（CSP）**：禁止内联危险脚本与未授权外链字体（`font-src 'self'`），Markdown 渲染严格禁用原始 HTML 与危险协议，导出的 HTML 会议记录与 A4 入场单均为零脚本自包含文档。
@@ -189,7 +181,7 @@ npm run import:legacy -- <旧版 clexport.tar 或 storage 目录> --out <输出�
 ```text
 Console-Lite/
 ├── modern/
-│   ├── common/          # 跨端共享纯模块、API 契约测试与旧版 LevelDB/TAR 导入引擎
+│   ├── common/          # 跨端共享纯模块与 API 契约测试
 │   ├── web/             # 云端 Web 前端（Vue 3 + TypeScript + Vite 8）
 │   ├── cloudflare/      # Cloudflare Workers + SQLite Durable Objects + R2 边缘后端
 │   ├── server/          # Node.js 24 + Express 5 + PostgreSQL 16 私有化后端
@@ -220,7 +212,7 @@ Console-Lite/
 
 ## 历史版本
 
-2019 年原始 Electron 3 + Vue 2 版本源码归档于 [`legacy`](https://github.com/hertz1024/Console-Lite/tree/legacy) 分支，仅供历史参考与旧版数据迁移对照。
+2019 年原始 Electron 3 + Vue 2 版本源码归档于 [`legacy`](https://github.com/hertz1024/Console-Lite/tree/legacy) 分支，仅供历史参考；当前版本不再提供旧版数据兼容与归档导入。
 
 ## 许可证
 

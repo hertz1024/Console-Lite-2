@@ -33,7 +33,6 @@ export const VOTE_RULE_LABELS: {
   readonly 'present-majority': string;
   readonly 'present-two-thirds': string;
   readonly fixed: string;
-  readonly 'legacy-two-thirds': string;
 };
 
 export const ROLE_LABELS: {

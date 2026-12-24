@@ -1,11 +1,10 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import type { Pool, PoolClient } from 'pg';
-import { estimatePdfPageCount, readLegacyTarBytesAsync } from '../common/legacy-import/index.js';
 import { isPresentStatus } from '../common/voting.js';
 import { transaction } from './database.js';
-import { maxMeetingFileBytes, maxMeetingFileCount, maxPdfPages, normalizeUploadMimeType, validateUpload } from './files.js';
-import { createLargeObjectReadStream, streamUploadToLargeObject, unlinkLargeObjectBestEffort, writeLargeObjectFromBuffer } from './large-objects.js';
+import { maxMeetingFileBytes, maxMeetingFileCount, normalizeUploadMimeType } from './files.js';
+import { createLargeObjectReadStream, streamUploadToLargeObject, unlinkLargeObjectBestEffort } from './large-objects.js';
 import {
   accessRequired, AppError, applyCommand, defaultTimer, formatScopedInviteToken, getAttendance, normalizeSeats, normalizeTimers,
   pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
@@ -14,7 +13,7 @@ import {
 } from './model.js';
 import {
   castVote, getSeatBallot, getVote, getVoteFrame, summarizeVotes,
-  type Ballot, type SeatBallot, type Vote, type VoteFrame,
+  type SeatBallot, type Vote, type VoteFrame,
 } from './votes.js';
 import { recordedRound, sealedRounds, type MeetingRecord } from './records.js';
 
@@ -95,11 +94,6 @@ function findSeat(seats: Seat[], input: { seatId?: string; seat?: string }): Sea
 const newSecret = () => randomBytes(32).toString('base64url');
 const digest = (secret: string) => createHash('sha256').update(secret).digest('hex');
 const clock = 'floor(extract(epoch from clock_timestamp()) * 1000)::float8';
-
-async function databaseTime(database: Pool | PoolClient): Promise<number> {
-  const { rows: [row] } = await database.query<ClockRow>(`select ${clock} as server_now`);
-  return row!.server_now;
-}
 
 function state(meeting: StateRow, grant: Grant, now: number): Snapshot {
   const archive = meeting.archived_at ? { archivedAt: meeting.archived_at.getTime() } : {};
@@ -1342,227 +1336,5 @@ export async function deleteMeeting(pool: Pool, meetingId: string, token: string
     if (!locked) throw accessRequired();
     if (locked.grant.role !== 'owner') throw new AppError(403, 'FORBIDDEN', '只有管理设备可以执行此操作。');
     await client.query('delete from meetings where id = $1', [meetingId]);
-  });
-}
-
-const legacyParseOptions = {
-  maxBytes: maxMeetingFileBytes,
-  maxEntries: 10_000,
-  maxConferences: 100,
-  maxFilesPerConference: maxMeetingFileCount * 2,
-  maxDbDecompressedBytes: 32 * 1024 * 1024,
-};
-
-export async function inspectLegacyTar(tarBytes: Buffer) {
-  let parsed;
-  try {
-    parsed = await readLegacyTarBytesAsync(
-      new Uint8Array(tarBytes.buffer, tarBytes.byteOffset, tarBytes.byteLength),
-      legacyParseOptions,
-    );
-  } catch (error) {
-    throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', error instanceof Error ? error.message : '无法解析旧版归档文件。');
-  }
-  if (!parsed.conferences.length) {
-    throw new AppError(400, 'LEGACY_ARCHIVE_EMPTY', '归档中未找到可导入的旧版委员会数据。');
-  }
-  return {
-    conferences: parsed.conferences.map((conf) => ({
-      id: conf.id,
-      name: conf.name,
-      seatCount: conf.seats.length,
-      timerCount: conf.timers.length,
-      speakerListCount: conf.speakerLists.length,
-      voteCount: conf.votes.length,
-      fileCount: conf.files.length,
-      warnings: conf.warnings,
-    })),
-  };
-}
-
-export async function importLegacyMeeting(pool: Pool, tarBytes: Buffer, conferenceId?: string) {
-  let parsed;
-  try {
-    parsed = await readLegacyTarBytesAsync(
-      new Uint8Array(tarBytes.buffer, tarBytes.byteOffset, tarBytes.byteLength),
-      {
-        ...legacyParseOptions,
-        ...(conferenceId ? { targetConferenceId: conferenceId } : { maxConferences: 1 }),
-      },
-    );
-  } catch (error) {
-    throw new AppError(400, 'LEGACY_ARCHIVE_INVALID', error instanceof Error ? error.message : '无法解析旧版归档文件。');
-  }
-  const conf = conferenceId
-    ? parsed.conferences.find((item) => item.id === conferenceId)
-    : parsed.conferences[0];
-  if (!conf) {
-    throw new AppError(404, 'LEGACY_CONFERENCE_NOT_FOUND', '归档中未找到指定的委员会。');
-  }
-
-  const warnings = [...conf.warnings];
-  const seats: Seat[] = conf.seats.slice(0, 200).map((seat) => ({
-    id: randomUUID(),
-    name: seat.name,
-    status: seat.present ? 'present' : 'unmarked',
-    present: seat.present,
-  }));
-  if (conf.seats.length > 200) warnings.push(`旧版共有 ${conf.seats.length} 个席位，云端版已导入前 200 个。`);
-  const seatIdByName = new Map(seats.map((seat) => [seat.name, seat.id]));
-
-  const timers: StandaloneTimer[] = conf.timers.length
-    ? conf.timers.slice(0, 100).map((item) => ({
-      id: randomUUID(),
-      label: item.label,
-      durationMs: item.duration * 1000,
-      remainingMs: item.left * 1000,
-      deadlineMs: null,
-    }))
-    : [defaultTimer];
-  const draft: Timer = timers[0]!;
-
-  const speakerLists: SpeakerList[] = conf.speakerLists.slice(0, 50).map((item) => {
-    const entries = item.entries.slice(0, 200);
-    return {
-      id: randomUUID(),
-      name: item.name,
-      entries,
-      currentIndex: Math.max(0, Math.min(item.currentIndex, entries.length)),
-      speech: {
-        current: {
-          durationMs: item.eachSeconds * 1000,
-          remainingMs: item.eachLeftSeconds * 1000,
-          deadlineMs: null,
-        },
-        total: {
-          durationMs: item.totalSeconds * 1000,
-          remainingMs: item.totalLeftSeconds * 1000,
-          deadlineMs: null,
-        },
-      },
-    };
-  });
-
-  const votes: Vote[] = conf.votes.slice(0, 100).map((vote) => {
-    const participants = vote.matrix.slice(0, 200).map((row) => row.name);
-    const participantIds = participants.map((name) => seatIdByName.get(name) ?? '');
-    const hasActivity = vote.iteration > 0 || vote.matrix.some((row) => row.status !== 'pending');
-    const ballots: (Ballot | null)[] = vote.matrix.slice(0, 200).map((row) =>
-      row.status === 'pending' ? null : row.status);
-    const target = vote.target === -1 ? -1 : Math.min(Math.max(0, vote.target), 200);
-    return {
-      id: randomUUID(),
-      title: vote.title,
-      method: 'roll-call',
-      roundLimit: vote.roundLimit,
-      target,
-      participants,
-      participantIds: participantIds.every(Boolean) ? participantIds : undefined,
-      rounds: hasActivity && participants.length
-        ? [{
-          closed: !vote.running,
-          ballots,
-          participants,
-          ...(participantIds.every(Boolean) ? { participantIds } : {}),
-        }]
-        : [],
-    };
-  });
-
-  // 在获取数据库事务连接前完成全部附件魔数/UTF-8 校验与 PDF 页数估算，避免长时间占用连接池。
-  const preparedFiles: Array<{
-    id: string;
-    name: string;
-    kind: MeetingFile['kind'];
-    mimeType: string;
-    sizeBytes: number;
-    pageCount: number;
-    buffer: Buffer;
-  }> = [];
-  let totalBytes = 0;
-
-  for (const rawFile of conf.files) {
-    if (preparedFiles.length >= maxMeetingFileCount) {
-      warnings.push(`资料数量超过上限，已跳过「${rawFile.name}」。`);
-      continue;
-    }
-    const buffer = Buffer.from(rawFile.bytes.buffer, rawFile.bytes.byteOffset, rawFile.bytes.byteLength);
-    if (totalBytes + buffer.length > maxMeetingFileBytes) {
-      warnings.push(`资料总容量超过上限，已跳过「${rawFile.name}」。`);
-      continue;
-    }
-    try {
-      const { kind, mimeType } = validateUpload(buffer, rawFile.mimeType);
-      let pageCount = 1;
-      if (kind === 'pdf') {
-        const estimated = estimatePdfPageCount(rawFile.bytes, maxPdfPages + 1);
-        if (estimated !== null) {
-          if (estimated > maxPdfPages) {
-            pageCount = maxPdfPages;
-            warnings.push(`PDF 资料「${rawFile.name}」页数超过云端上限（${maxPdfPages} 页），翻页范围已限制在前 ${maxPdfPages} 页。`);
-          } else {
-            pageCount = estimated;
-          }
-        } else {
-          warnings.push(`PDF 资料「${rawFile.name}」未能自动识别总页数，暂按 1 页导入；如需多页翻页请原地替换一次文件。`);
-        }
-      }
-      preparedFiles.push({
-        id: randomUUID(),
-        name: rawFile.name,
-        kind,
-        mimeType,
-        sizeBytes: buffer.length,
-        pageCount,
-        buffer,
-      });
-      totalBytes += buffer.length;
-    } catch {
-      warnings.push(`资料「${rawFile.name}」不符合云端放映要求（例如 BMP 或超出单文件限制），已跳过。`);
-    }
-  }
-
-  const meetingId = randomUUID();
-  const recoveryKey = newSecret();
-  return transaction(pool, async (client) => {
-    const now = await databaseTime(client);
-    const files: MeetingFile[] = preparedFiles.map(({ buffer: _buffer, ...meta }) => ({
-      ...meta,
-      version: 1,
-      createdAt: now,
-    }));
-
-    const { rows: [meeting] } = await client.query<MeetingRow>(
-      `insert into meetings (id, title, recovery_hash, draft, timers, seats, speaker_lists, votes, files)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning *`,
-      [
-        meetingId,
-        conf.name,
-        digest(recoveryKey),
-        draft,
-        JSON.stringify(timers),
-        JSON.stringify(seats),
-        JSON.stringify(speakerLists),
-        JSON.stringify(votes),
-        JSON.stringify(files),
-      ],
-    );
-    // 逐文件分 64 KiB 块写入 PostgreSQL Large Object，避免 bytea[] 十六进制编码引发双倍瞬态内存。
-    for (const item of preparedFiles) {
-      const oid = await writeLargeObjectFromBuffer(client, item.buffer);
-      await client.query(
-        `insert into meeting_files (id, meeting_id, name, kind, mime_type, size_bytes, page_count, version, content_oid)
-         values ($1, $2, $3, $4, $5, $6, $7, 1, $8::oid)`,
-        [item.id, meetingId, item.name, item.kind, item.mimeType, item.sizeBytes, item.pageCount, oid],
-      );
-    }
-    const { grant, token } = await newGrant(client, meetingId, 'owner');
-    return {
-      meetingId,
-      token,
-      recoveryKey,
-      snapshot: state(meeting!, grant, now),
-      warnings,
-    };
   });
 }

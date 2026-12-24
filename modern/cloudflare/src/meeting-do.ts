@@ -6,12 +6,12 @@ import {
   accessRequired, AppError, applyCommand, defaultTimer, formatScopedInviteToken, getAttendance, normalizeSeats, normalizeTimers,
   pauseAllSpeakerLists, pauseAllTimers, pauseSpeech, pauseTimer,
   type BatchInviteRequest, type CommandRequest, type ControlSnapshot, type InvitationDetails, type InvitationRequest,
-  type Role, type Seat, type Snapshot, type SpeakerList, type StandaloneTimer, type StructuredImportRequest, type Timer,
+  type Role, type Seat, type Snapshot, type SpeakerList, type StandaloneTimer, type Timer,
 } from '../../server/model.js';
 import { ballotCsv, meetingRecordHtml, recordedRound, sealedRounds, type MeetingRecord } from '../../server/records.js';
 import {
   castVote, getSeatBallot, getVote, getVoteFrame, roundParticipantIds, roundParticipants, summarizeVotes,
-  type Ballot, type SeatBallot, type Vote, type VoteFrame,
+  type SeatBallot, type Vote, type VoteFrame,
 } from '../../server/votes.js';
 import { deleteR2Prefix, parseRetentionConfig, r2FileKey, r2MeetingPrefix, type Env, type WebSocketAttachment } from './types.js';
 
@@ -748,121 +748,6 @@ export class MeetingDurableObject extends DurableObject<Env> {
         published_file: null,
       };
       return { meeting, token, recoveryKey, snapshot: buildSnapshot(meeting, grant, now) };
-    });
-  }
-
-  private handleStructuredImport(meetingId: string, payload: StructuredImportRequest) {
-    const now = Date.now();
-    const recoveryKey = newSecret();
-
-    const seats: Seat[] = payload.seats.map((seat) => ({
-      id: randomUUID(),
-      name: seat.name,
-      status: seat.present ? 'present' : 'unmarked',
-      present: seat.present,
-    }));
-    const seatIdByName = new Map(seats.map((seat) => [seat.name, seat.id]));
-
-    const timers: StandaloneTimer[] = payload.timers.length
-      ? payload.timers.map((item) => ({
-        id: randomUUID(),
-        label: item.label,
-        durationMs: item.durationMs,
-        remainingMs: Math.min(item.remainingMs, item.durationMs),
-        deadlineMs: null,
-      }))
-      : [defaultTimer];
-    const draft: Timer = timers[0]!;
-
-    const speakerLists: SpeakerList[] = payload.speakerLists.map((item) => ({
-      id: randomUUID(),
-      name: item.name,
-      entries: item.entries,
-      currentIndex: Math.max(0, Math.min(item.currentIndex, item.entries.length)),
-      speech: {
-        current: {
-          durationMs: item.eachDurationMs,
-          remainingMs: Math.min(item.eachRemainingMs, item.eachDurationMs),
-          deadlineMs: null,
-        },
-        total: {
-          durationMs: item.totalDurationMs,
-          remainingMs: item.totalDurationMs > 0 ? Math.min(item.totalRemainingMs, item.totalDurationMs) : 0,
-          deadlineMs: null,
-        },
-      },
-    }));
-
-    const votes: Vote[] = payload.votes.map((vote) => {
-      const participants = vote.matrix.map((row) => row.name);
-      const participantIds = participants.map((name) => seatIdByName.get(name) ?? '');
-      const hasAllIds = participantIds.every(Boolean);
-      const ballots: (Ballot | null)[] = vote.matrix.map((row) => row.ballot);
-      return {
-        id: randomUUID(),
-        title: vote.title,
-        method: 'roll-call',
-        roundLimit: vote.roundLimit,
-        target: vote.target,
-        participants,
-        ...(hasAllIds ? { participantIds } : {}),
-        rounds: vote.hasActivity && participants.length
-          ? [{
-            closed: !vote.running,
-            ballots,
-            participants,
-            ...(hasAllIds ? { participantIds } : {}),
-          }]
-          : [],
-      };
-    });
-
-    const recoveryHash = digest(recoveryKey);
-    return this.ctx.storage.transactionSync(() => {
-      this.ensureSchema();
-      if (this.getRawMeeting()) throw new AppError(409, 'MEETING_EXISTS', '会议编号已存在。');
-      this.ctx.storage.sql.exec(
-        `INSERT INTO meeting (
-          pk, id, title, recovery_hash, recovery_retry_expires_at, revision, publication_revision,
-          created_at, updated_at, archived_at, deleting_at, draft, timers, published, seats, roster_revision,
-          speaker_lists, published_speaker_list, votes, published_vote, files, published_file
-        ) VALUES (1, ?, ?, ?, NULL, 0, 0, ?, ?, NULL, NULL, ?, ?, NULL, ?, 0, ?, NULL, ?, NULL, '[]', NULL)`,
-        meetingId, payload.title, recoveryHash, now, now,
-        JSON.stringify(draft), JSON.stringify(timers), JSON.stringify(seats),
-        JSON.stringify(speakerLists), JSON.stringify(votes),
-      );
-      const { grant, token } = this.insertGrant('owner', now);
-      this.hasPendingDeletes = false;
-      const meeting: MeetingRow = {
-        id: meetingId,
-        title: payload.title,
-        recovery_hash: recoveryHash,
-        recovery_retry_expires_at: null,
-        revision: 0,
-        publication_revision: 0,
-        created_at: now,
-        updated_at: now,
-        archived_at: null,
-        deleting_at: null,
-        draft,
-        timers,
-        published: null,
-        seats,
-        roster_revision: 0,
-        speaker_lists: speakerLists,
-        published_speaker_list: null,
-        votes,
-        published_vote: null,
-        files: [],
-        published_file: null,
-      };
-      return {
-        meeting,
-        token,
-        recoveryKey,
-        snapshot: buildSnapshot(meeting, grant, now),
-        warnings: payload.warnings ?? [],
-      };
     });
   }
 
@@ -1720,19 +1605,6 @@ export class MeetingDurableObject extends DurableObject<Env> {
           token: created.token,
           recoveryKey: created.recoveryKey,
           snapshot: created.snapshot,
-        }, 201);
-      }
-
-      if (request.method === 'POST' && path === '/internal/import-structured') {
-        const body = await request.json() as { meetingId: string; payload: StructuredImportRequest };
-        const created = this.handleStructuredImport(body.meetingId, body.payload);
-        await this.scheduleRetentionAlarm(created.meeting, true);
-        return jsonResponse({
-          meetingId: created.meeting.id,
-          token: created.token,
-          recoveryKey: created.recoveryKey,
-          snapshot: created.snapshot,
-          warnings: created.warnings,
         }, 201);
       }
 

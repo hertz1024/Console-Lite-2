@@ -78,41 +78,6 @@ const positiveDurationMs = z.number().int().min(1_000).max(86_400_000);
 const totalDurationMs = z.number().int().min(0).max(86_400_000).refine((value) => value === 0 || value >= 1_000);
 export const voteRoundNumber = z.number().int().positive();
 
-export const structuredImportBody = z.strictObject({
-  title: label,
-  seats: z.array(z.strictObject({
-    name: label,
-    present: z.boolean(),
-  })).max(listLimit).refine((items) => new Set(items.map((item) => item.name)).size === items.length),
-  timers: z.array(z.strictObject({
-    label,
-    durationMs: positiveDurationMs,
-    remainingMs: z.number().int().min(0).max(86_400_000),
-  })).max(100),
-  speakerLists: z.array(z.strictObject({
-    name: label,
-    entries: z.array(label).max(listLimit),
-    currentIndex: z.number().int().min(0).max(listLimit),
-    eachDurationMs: positiveDurationMs,
-    eachRemainingMs: z.number().int().min(0).max(86_400_000),
-    totalDurationMs,
-    totalRemainingMs: z.number().int().min(0).max(86_400_000),
-  })).max(50),
-  votes: z.array(z.strictObject({
-    title: label,
-    target: z.number().int().min(-1).max(listLimit),
-    roundLimit: z.number().int().min(0).max(100),
-    hasActivity: z.boolean(),
-    running: z.boolean(),
-    matrix: z.array(z.strictObject({
-      name: label,
-      ballot: z.enum(ballots).nullable(),
-    })).max(listLimit).refine((items) => new Set(items.map((item) => item.name)).size === items.length),
-  })).max(100),
-  warnings: z.array(z.string().trim().min(1).max(300)).max(200).optional(),
-});
-export type StructuredImportRequest = z.infer<typeof structuredImportBody>;
-
 export const commandBody = z.strictObject({
   commandId: id,
   expectedRevision: revision,
@@ -172,9 +137,9 @@ export const commandBody = z.strictObject({
     z.strictObject({ type: z.literal('speakers.reset'), listId: id.optional() }),
     z.strictObject({
       type: z.literal('votes.create'), title: label, roundLimit: z.number().int().min(0).max(100),
-      target: z.number().int().min(-1).max(listLimit), method: z.enum(voteMethods).optional(),
+      target: z.number().int().min(0).max(listLimit), method: z.enum(voteMethods).optional(),
       majority: z.enum(votingMajorities).optional(),
-    }).refine(({ majority, method, target }) => (!majority || target === 0) && (method !== 'electronic' || target !== -1)),
+    }).refine(({ majority, target }) => !majority || target === 0),
     z.strictObject({ type: z.literal('votes.start'), voteId: id, allowExceed: z.boolean().optional() }),
     z.strictObject({ type: z.literal('votes.record'), voteId: id, round: voteRoundNumber, seat: label, ballot: z.enum(ballots).nullable() }),
     z.strictObject({ type: z.literal('votes.close'), voteId: id, round: voteRoundNumber }),
