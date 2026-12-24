@@ -246,13 +246,18 @@ def subset_material_icons(
     before_size = font_path.stat().st_size
     try:
         subset.save_font(font, temp_path, options)
+        font.close()
         verify_font = subset.load_font(temp_path, options)
-        verify_map = extract_ligature_map(verify_font)
-        lost_on_save = sorted(used_icons - set(verify_map))
-        if lost_on_save:
-            raise RuntimeError(f"Saved WOFF2 lost GSUB liga entries: {', '.join(lost_on_save)}")
+        try:
+            verify_map = extract_ligature_map(verify_font)
+            lost_on_save = sorted(used_icons - set(verify_map))
+            if lost_on_save:
+                raise RuntimeError(f"Saved WOFF2 lost GSUB liga entries: {', '.join(lost_on_save)}")
+        finally:
+            verify_font.close()
         temp_path.replace(target_path)
     finally:
+        font.close()
         if temp_path.exists():
             temp_path.unlink()
     after_size = target_path.stat().st_size

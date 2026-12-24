@@ -1,5 +1,5 @@
 Unicode True
-SetCompressor lzma
+SetCompressor zlib
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"

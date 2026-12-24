@@ -265,7 +265,7 @@ async function deleteTimer(timer: StandaloneTimer) {
               :title="`删除 ${timer.label === 'Timer' ? '计时器' : timer.label}`"
               :disabled="!enabled || isPublishedTimer(timer)"
               :aria-label="`删除 ${timer.label === 'Timer' ? '计时器' : timer.label}`" @click="deleteTimer(timer)">
-              <span class="material-icons" aria-hidden="true">delete_outline</span>
+              <span class="material-icons" aria-hidden="true">delete</span>
             </button>
           </div>
         </div>

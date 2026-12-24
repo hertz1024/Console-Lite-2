@@ -149,3 +149,64 @@ test('desktop/package.mjs copies all transitive runtime modules imported by desk
     );
   }
 });
+
+test('scripts/build-server.mjs copies all transitive runtime common modules imported by server entries', async () => {
+  const modernRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
+  const buildSource = await readFile(join(modernRoot, 'scripts/build-server.mjs'), 'utf8');
+  const queue = [
+    join(modernRoot, 'server/index.ts'),
+    join(modernRoot, 'server/migrate.ts'),
+    join(modernRoot, 'server/cleanup.ts'),
+    join(modernRoot, 'server/app.ts'),
+  ];
+  const visited = new Set();
+  const importPattern = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.{1,2}\/[^'"]+)['"]/g;
+  const resolveImport = async (fromFile, specifier) => {
+    const raw = resolve(dirname(fromFile), specifier);
+    const candidates = raw.endsWith('.js') ? [raw, raw.slice(0, -3) + '.ts'] : [raw, `${raw}.ts`, `${raw}.js`];
+    for (const candidate of candidates) {
+      try {
+        await readFile(candidate);
+        return candidate;
+      } catch {
+        // 继续尝试下一个候选路径。
+      }
+    }
+    throw new Error(`Cannot resolve import "${specifier}" from ${fromFile}`);
+  };
+
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (visited.has(file)) continue;
+    visited.add(file);
+    const content = await readFile(file, 'utf8');
+    for (const match of content.matchAll(importPattern)) {
+      const target = await resolveImport(file, match[1]);
+      if (!visited.has(target)) queue.push(target);
+    }
+  }
+
+  for (const file of visited) {
+    const rel = file.slice(modernRoot.length + 1).replaceAll('\\', '/');
+    if (rel.startsWith('server/')) continue;
+    if (rel.startsWith('common/legacy-import/')) {
+      assert.ok(
+        buildSource.includes("'common/legacy-import/'"),
+        'scripts/build-server.mjs must copy common/legacy-import/',
+      );
+      assert.doesNotMatch(
+        rel,
+        /\.test\.[cm]?js$|\.d\.ts$|cli\.mjs$|browser\.js$/i,
+        `server entry must not import excluded legacy-import file ${rel}`,
+      );
+      continue;
+    }
+    if (rel.startsWith('common/')) {
+      const base = rel.split('/').pop();
+      assert.ok(
+        buildSource.includes(`'${base}'`),
+        `scripts/build-server.mjs is missing runtime dependency ${rel}`,
+      );
+    }
+  }
+});
