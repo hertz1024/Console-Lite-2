@@ -37,7 +37,6 @@
     },
     "cloudflare": {
       "entry": [
-        "wrangler.config.ts",
         "test/*.e2e.mjs"
       ],
       "project": [

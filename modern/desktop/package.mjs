@@ -268,11 +268,13 @@ try {
   ]);
   if (cloud) {
     await mkdir(join(stage, 'web', 'src', 'assets'), { recursive: true });
+    await mkdir(join(stage, 'dist'));
     await Promise.all([
       writeFile(join(stage, edition, 'build-config.json'), JSON.stringify({ defaultOrigin })),
       copyFile(resolve(here, '../common/viewport.css'), join(stage, 'common', 'viewport.css')),
       copyFile(resolve(here, '../web/src/assets/roboto-thin.woff2'), join(stage, 'web', 'src', 'assets', 'roboto-thin.woff2')),
       copyFile(join(root, 'fonts', 'LICENSE_APACHE.txt'), join(stage, 'web', 'src', 'assets', 'LICENSE_APACHE.txt')),
+      cp(join(dist, 'cloud'), join(stage, 'dist', 'cloud'), { recursive: true }),
     ]);
   } else {
     await mkdir(join(stage, 'local'));

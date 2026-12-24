@@ -477,13 +477,6 @@ body[data-desktop] .stage-records { -webkit-app-region: no-drag; }
   .vote-name { font-size: 1.45rem; }
 }
 
-@media (hover: none), (pointer: coarse) {
-  #seat-list .record-actions button,
-  #speaker-list .record-actions button { opacity: .85; }
-  #seat-list select,
-  #vote-list select { border-bottom-color: rgba(0,0,0,.22); color: #222; }
-}
-
 @container (max-width: 660px) {
   .stage-records { flex-flow: column nowrap; overflow-x: hidden; overflow-y: auto; }
   .stage-records li { width: 100%; margin-right: 0; }
@@ -502,12 +495,4 @@ body[data-desktop] .stage-records { -webkit-app-region: no-drag; }
   #seat-list .record-actions button,
   #speaker-list .record-actions button,
   .stage-vote-bar { transition: none; }
-}
-
-@media (max-width: 400px) {
-  :root { --desk-padding: 1rem; }
-  .action-bar .action { margin-right: 12px; }
-  .action-bar .action:last-child { margin-right: 0; }
-  .action-bar .counter-indicator { margin-left: 7px; }
-  .action-bar .counter-indicator-hint { font-size: 10px; }
 }

@@ -26,7 +26,7 @@ export function validateRecordContents(contents) {
 }
 
 /**
- * 校验目标导航 URL 是否与已连接的云端服务端同源，畸形 URL 默认拦截。
+ * 桌面窗口只允许导航到本地内置的根页面。API 和附件仅供请求，不作为页面打开。
  * @param {string} destination
  * @param {string | undefined} origin
  * @returns {boolean}
@@ -36,7 +36,9 @@ export function isAllowedNavigation(destination, origin) {
     return false;
   }
   try {
-    return new URL(destination).origin === origin;
+    const url = new URL(destination);
+    return url.origin === origin && !url.username && !url.password
+      && url.pathname === '/' && !url.search && isValidConnectionHash(url.hash);
   } catch {
     return false;
   }
@@ -115,4 +117,84 @@ export function parseSavedConnection(raw) {
     }
   }
   return result;
+}
+
+const BUNDLED_MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.bcmap': 'application/octet-stream',
+  '.ttf': 'font/ttf',
+  '.pfb': 'application/x-font-type1',
+  '.ico': 'image/x-icon',
+};
+
+/**
+ * 为云端桌面端内置前端页面生成严格 CSP（仅允许连接当前已验证的云端 origin 与其对应 WS/WSS 协议）。
+ * @param {string} origin
+ * @returns {string}
+ */
+export function buildDesktopCloudCsp(origin) {
+  const parsed = new URL(origin);
+  const wsOrigin = `${parsed.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsed.host}`;
+  return [
+    "default-src 'none'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self'",
+    "font-src 'self'",
+    "img-src 'self' blob: data:",
+    `connect-src 'self' ${wsOrigin}`,
+    "worker-src 'self' blob:",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+
+/**
+ * 将同源请求路径安全映射到桌面端内置 dist/cloud 静态资产文件，防止路径穿越与未知扩展名暴露。
+ * @param {string} rootDir
+ * @param {string} pathname
+ * @param {NodeJS.Platform} [platform=process.platform]
+ * @returns {{ filePath: string, contentType: string, isHtml: boolean, immutable: boolean } | null}
+ */
+export function resolveBundledAssetPath(rootDir, pathname, platform = process.platform) {
+  if (typeof rootDir !== 'string' || !rootDir || typeof pathname !== 'string') return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  if (!decoded.startsWith('/') || decoded.includes('\0') || decoded.includes('\\')) return null;
+  const isEntry = decoded === '/';
+  if (!isEntry && decoded !== '/NOTICES.txt' && !decoded.startsWith('/assets/') && !decoded.startsWith('/pdfjs/')) return null;
+  const relativePath = isEntry ? 'index.html' : decoded.slice(1);
+  if (!relativePath || relativePath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return null;
+  }
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const normalizedRoot = pathApi.resolve(rootDir);
+  const filePath = pathApi.resolve(normalizedRoot, relativePath);
+  const rootPrefix = normalizedRoot.endsWith(pathApi.sep) ? normalizedRoot : `${normalizedRoot}${pathApi.sep}`;
+  const inRoot = platform === 'win32'
+    ? filePath.toLowerCase().startsWith(rootPrefix.toLowerCase())
+    : filePath.startsWith(rootPrefix);
+  if (!inRoot) return null;
+  const ext = pathApi.extname(filePath).toLowerCase();
+  const contentType = BUNDLED_MIME_TYPES[ext];
+  if (!contentType || (!isEntry && ext === '.html')) return null;
+  return {
+    filePath,
+    contentType,
+    isHtml: ext === '.html',
+    immutable: relativePath.startsWith('assets/'),
+  };
 }

@@ -1,7 +1,6 @@
 import type { Role } from '../../server/model.js';
 
 export interface Env {
-  ASSETS: Fetcher;
   MEETINGS: DurableObjectNamespace;
   FILES: R2Bucket;
   WEB_ORIGIN?: string;

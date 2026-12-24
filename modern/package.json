@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
+    "dev": "npm run build:cloud && npm run start:cloud-desktop",
     "start": "node --env-file-if-exists=.env dist/server/server/index.js",
     "db:migrate": "node --env-file-if-exists=.env dist/server/server/migrate.js",
     "db:cleanup": "node --env-file-if-exists=.env dist/server/server/cleanup.js",

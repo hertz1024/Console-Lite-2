@@ -28,12 +28,6 @@ export interface SharedMeetingRecord {
   files: Array<{ name: string; kind: 'pdf' | 'image' | 'markdown'; pageCount?: number }>;
 }
 
-export interface SeatInvitePrintItem {
-  seat: string;
-  url: string;
-  expiresAt?: number;
-}
-
 export function escapeHtml(value: string | number): string;
 export function csvRow(cells: Array<string | number | null | undefined>): string;
 export function ballotCsv(title: string, rounds: RecordedRoundData[]): string;
@@ -48,4 +42,3 @@ export function buildLocalMeetingRecord(
   files?: Array<{ name: string; kind?: string; type?: string; frame?: { pageCount?: number } | null }>,
   exportedAt?: number,
 ): SharedMeetingRecord;
-export function seatInvitePrintHtml(meetingTitle: string, items: SeatInvitePrintItem[], generatedAt?: number): string;

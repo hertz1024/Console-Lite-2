@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, MAX_RECORD_BYTES, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
+  buildDesktopCloudCsp, isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, MAX_RECORD_BYTES,
+  normalizeDefaultOrigin, parseSavedConnection, resolveBundledAssetPath, validateRecordContents,
 } from './helpers.mjs';
 
 test('validateRecordContents accepts Uint8Array slices and preserves exact byteOffset/byteLength', () => {
@@ -34,10 +35,13 @@ test('validateRecordContents rejects DataView, other TypedArrays, empty and over
   assert.throws(() => validateRecordContents(null), /Invalid record file/);
 });
 
-test('isAllowedNavigation allows same-origin URLs and rejects cross-origin or malformed URLs', () => {
+test('isAllowedNavigation limits windows to the bundled root and connection hashes', () => {
   const origin = 'https://console.example.org';
   assert.equal(isAllowedNavigation('https://console.example.org/', origin), true);
-  assert.equal(isAllowedNavigation('https://console.example.org/api/meetings/123', origin), true);
+  assert.equal(isAllowedNavigation(`${origin}/#invite=${'A'.repeat(43)}`, origin), true);
+  assert.equal(isAllowedNavigation(`${origin}/api/meetings/123`, origin), false);
+  assert.equal(isAllowedNavigation(`${origin}/?invite=invalid`, origin), false);
+  assert.equal(isAllowedNavigation(`${origin}/#unknown`, origin), false);
   assert.equal(isAllowedNavigation('https://evil.example.org/', origin), false);
   assert.equal(isAllowedNavigation('http://console.example.org/', origin), false);
   assert.equal(isAllowedNavigation('https://console.example.org:8443/', origin), false);
@@ -117,4 +121,38 @@ test('isValidConnectionHash accepts legacy tokens, scoped UUID.token invites and
   assert.equal(isValidConnectionHash(`#invite=not-a-uuid.${secret}`), false);
   assert.equal(isValidConnectionHash('#invite=short'), false);
   assert.equal(isValidConnectionHash('#other=1'), false);
+});
+
+test('buildDesktopCloudCsp binds connect-src strictly to the active origin websocket scheme', () => {
+  const httpsCsp = buildDesktopCloudCsp('https://consolelite.org');
+  assert.match(httpsCsp, /font-src 'self'/);
+  assert.match(httpsCsp, /connect-src 'self' wss:\/\/consolelite\.org/);
+  const httpCsp = buildDesktopCloudCsp('http://127.0.0.1:3000');
+  assert.match(httpCsp, /connect-src 'self' ws:\/\/127\.0\.0\.1:3000/);
+});
+
+test('resolveBundledAssetPath maps entry routes, allows whitelisted assets, and blocks traversal', () => {
+  const root = '/app/dist/cloud';
+  assert.deepEqual(resolveBundledAssetPath(root, '/', 'linux'), {
+    filePath: '/app/dist/cloud/index.html',
+    contentType: 'text/html; charset=utf-8',
+    isHtml: true,
+    immutable: false,
+  });
+  for (const path of ['/join', '/index', '/index.html', '/assets/other.html', '/unrelated.js']) {
+    assert.equal(resolveBundledAssetPath(root, path, 'linux'), null);
+  }
+  assert.deepEqual(resolveBundledAssetPath(root, '/assets/app-123.js', 'linux'), {
+    filePath: '/app/dist/cloud/assets/app-123.js',
+    contentType: 'text/javascript; charset=utf-8',
+    isHtml: false,
+    immutable: true,
+  });
+  assert.equal(resolveBundledAssetPath(root, '/pdfjs/wasm/openjpeg.wasm', 'linux')?.contentType, 'application/wasm');
+  assert.equal(resolveBundledAssetPath(root, '/../secret.html', 'linux'), null);
+  assert.equal(resolveBundledAssetPath(root, '/%2e%2e/secret.html', 'linux'), null);
+  assert.equal(resolveBundledAssetPath(root, '/assets/a\\b.js', 'linux'), null);
+  assert.equal(resolveBundledAssetPath(root, '/assets/unknown.exe', 'linux'), null);
+  assert.equal(resolveBundledAssetPath(root, '/%ZZ', 'linux'), null);
+  assert.equal(resolveBundledAssetPath(root, '/assets//double.js', 'linux'), null);
 });

@@ -1,17 +1,20 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, screen } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerSaveBlocker, screen, session } from 'electron';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeFilename } from '../common/save-filename.mjs';
 import {
-  isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
+  buildDesktopCloudCsp, isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, normalizeDefaultOrigin,
+  parseSavedConnection, resolveBundledAssetPath, validateRecordContents,
 } from './helpers.mjs';
 
 const title = 'Console Lite 2 Cloud';
 const launcher = fileURLToPath(new URL('./launcher.html', import.meta.url));
+const rendererDir = fileURLToPath(new URL('../dist/cloud', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const icon = fileURLToPath(new URL(app.isPackaged ? '../images/icon_256x256.png' : '../../images/icon_256x256.png', import.meta.url));
 const isMac = process.platform === 'darwin';
+const installedSessions = new WeakSet();
 app.setName(title);
 if (!isMac) app.setAppUserModelId('org.consolelite.cloud');
 
@@ -67,6 +70,84 @@ function restrictNavigation(win) {
   };
   win.webContents.on('will-navigate', check);
   win.webContents.on('will-redirect', check);
+}
+
+/**
+ * 为云端会话注册协议拦截：同源静态页面与资产直接从本地 app.asar 内的 dist/cloud 读取，
+ * /api/* 请求则经当前独立 session 转发至远端 API（保持 Cookie 隔离、Origin 校验与流式上传）。
+ */
+function installBundledProtocol(ses) {
+  if (installedSessions.has(ses)) return;
+  installedSessions.add(ses);
+  const handler = async (request) => {
+    if (!origin) return new Response('Not connected', { status: 403 });
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return new Response('Bad request', { status: 400 });
+    }
+    if (url.origin !== origin || url.username || url.password) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+      const headers = new Headers(request.headers);
+      const rawOrigin = headers.get('origin');
+      if (rawOrigin && rawOrigin !== origin) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const method = request.method.toUpperCase();
+      // Electron protocol.handle 会剥离同源 fetch 的 Origin 头，确认同源后补回以通过服务端 CSRF 校验。
+      if (method !== 'GET' && method !== 'HEAD' && !rawOrigin) {
+        headers.set('origin', origin);
+      }
+      const init = {
+        method: request.method,
+        headers,
+        redirect: 'error',
+        bypassCustomProtocolHandlers: true,
+      };
+      if (request.body !== null) {
+        init.body = request.body;
+        init.duplex = 'half';
+      }
+      try {
+        return await ses.fetch(request.url, init);
+      } catch {
+        // Preserve network failures for the renderer's retry and reconnect logic.
+        return Response.error();
+      }
+    }
+
+    const method = request.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
+    }
+    const asset = resolveBundledAssetPath(rendererDir, url.pathname);
+    if (!asset) {
+      return new Response('Not found', { status: 404 });
+    }
+    let body;
+    try {
+      body = await readFile(asset.filePath);
+    } catch {
+      return new Response('Not found', { status: 404 });
+    }
+    const headers = new Headers({
+      'Content-Type': asset.contentType,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+      'Cache-Control': asset.immutable ? 'public, max-age=31536000, immutable' : 'no-store',
+    });
+    if (asset.isHtml) {
+      headers.set('Content-Security-Policy', buildDesktopCloudCsp(origin));
+    }
+    return new Response(method === 'HEAD' ? null : body, { status: 200, headers });
+  };
+  ses.protocol.handle('https', handler);
+  ses.protocol.handle('http', handler);
 }
 
 function createController() {
@@ -184,7 +265,10 @@ async function openProjector(destination, display) {
   const target = display ?? screen.getAllDisplays().find(({ id }) => id !== current.id) ?? current;
   const win = new BrowserWindow(windowOn(target, {
     title: title + ' — 会场投影', autoHideMenuBar: true,
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, partition: 'persist:cloud-projector' },
+    webPreferences: {
+      preload, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+      partition: 'persist:cloud-projector', additionalArguments: ['--console-lite-projector'],
+    },
   }));
   let awake;
   projector = win;
@@ -233,6 +317,7 @@ function makeMenu() {
         connectSeq += 1;
         activeConnectSeq = 0;
         autoConnectUrl = '';
+        origin = undefined;
         problem = '';
         void controller.loadFile(launcher);
       } },
@@ -348,6 +433,8 @@ else {
       }
     }
     initialized = true;
+    installBundledProtocol(session.fromPartition('persist:cloud-controller'));
+    installBundledProtocol(session.fromPartition('persist:cloud-projector'));
     makeMenu();
     screen.on('display-added', makeMenu);
     screen.on('display-removed', makeMenu);

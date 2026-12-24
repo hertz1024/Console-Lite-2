@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 export async function checkAdaptiveLayout(page, heading, controls) {
-  const sizes = [[390, 844], [800, 600], [1366, 480], [1920, 1080], [3840, 2160]];
+  const sizes = [[800, 600], [1366, 480], [1920, 1080], [3840, 2160]];
   const measurements = [];
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });
@@ -19,14 +19,14 @@ export async function checkAdaptiveLayout(page, heading, controls) {
     assert.ok(layout.fits, `controls fit at ${width} × ${height}`);
     measurements.push(layout.font);
   }
-  assert.ok(measurements[0] < measurements[1] && measurements[1] < measurements[3] && measurements[3] < measurements[4],
-    `heading scales across phone, window, Full HD and 4K: ${measurements.join(', ')}`);
+  assert.ok(measurements[0] < measurements[2] && measurements[2] < measurements[3],
+    `heading scales across window, Full HD and 4K: ${measurements.join(', ')}`);
   console.log(`Adaptive layout headings in CSS pixels: ${measurements.join(', ')}`);
 }
 
 export async function checkProjectionLayout(page, reading, footer) {
   const original = page.viewportSize();
-  for (const [width, height] of [[800, 600], [1920, 1080], [1920, 480], [390, 844]]) {
+  for (const [width, height] of [[800, 600], [1920, 1080], [1920, 480]]) {
     await page.setViewportSize({ width, height });
     const fits = await page.evaluate(({ reading, footer }) => {
       const text = document.querySelector(reading).getBoundingClientRect();

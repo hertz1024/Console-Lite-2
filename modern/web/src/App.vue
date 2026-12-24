@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ROLE_LABELS } from '../../common/i18n.js'
-import { seatInvitePrintHtml } from '../../common/records.js'
 import { isPresentStatus } from '../../common/voting.js'
 import {
   ApiError, getCachedCapabilities, hasKnownRealtimeMode, loadCapabilities, meetingPath, request,
@@ -14,7 +13,6 @@ import TimerFace from './TimerFace.vue'
 import AttendanceStrip from './AttendanceStrip.vue'
 import VoteTally from './VoteTally.vue'
 import VoterView from './VoterView.vue'
-import QrCode from './QrCode.vue'
 import { formatClock, speechState } from './speech'
 
 function reloadPage() {
@@ -104,7 +102,6 @@ const ProjectedContent = defineAsyncComponent({
 })
 
 const roles: Record<Role, string> = ROLE_LABELS
-const venueClient = (window as Window & { consoleLiteCloud?: boolean }).consoleLiteCloud === true
 const sections = [
   { id: 'home', label: '主页', icon: 'home' },
   { id: 'seats', label: '席位', icon: 'event_seat' },
@@ -137,7 +134,6 @@ type RecoveryAttempt = { meetingId: string; key: string; attempt: string }
 const pendingRecovery = shallowRef<RecoveryAttempt | null>(null)
 const invitation = shallowRef<Invitation | null>(null)
 const batchInvitations = shallowRef<BatchInviteResult | null>(null)
-const expandedBatchQrId = ref('')
 const invites = shallowRef<InvitationDetails[]>([])
 const inviteSeat = ref('')
 const devices = shallowRef<Device[]>([])
@@ -291,7 +287,6 @@ function applySnapshot(incoming: Snapshot) {
     recoveryKey.value = ''
     invitation.value = null
     batchInvitations.value = null
-    expandedBatchQrId.value = ''
     devices.value = []
     pendingCommand.value = null
     if (incoming.role !== 'owner' && (activeSection.value === 'devices' || activeSection.value === 'record')) {
@@ -326,7 +321,6 @@ function returnHome() {
   pendingRecovery.value = null
   invitation.value = null
   batchInvitations.value = null
-  expandedBatchQrId.value = ''
   inviteSeat.value = ''
   devices.value = []
   invites.value = []
@@ -697,29 +691,6 @@ function downloadBatchInvites(result: BatchInviteResult) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function downloadPrintablePasses(items: Invitation[], filename = 'console-lite-2-seat-passes.html') {
-  const activeTitle = control.value?.title || 'Console Lite 2'
-  const html = seatInvitePrintHtml(
-    activeTitle,
-    items.map((item) => ({
-      seat: item.role === 'voter' ? item.seat : roles[item.role],
-      url: formatInviteUrl(item.token),
-      expiresAt: item.expiresAt,
-    })),
-  )
-  const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  message.value = '已下载可打印席位入场单 (HTML)，打开后按 Ctrl+P / ⌘P 即可按 A4 裁切打印。'
-}
-
-function toggleBatchQr(id: string) {
-  expandedBatchQrId.value = expandedBatchQrId.value === id ? '' : id
-}
-
 async function updateInvite(action: 'create' | 'reissue' | 'revoke', input: InvitationRequest | InvitationDetails) {
   if (!canInvite.value) return
   const active = control.value!
@@ -757,7 +728,7 @@ async function updateInvite(action: 'create' | 'reissue' | 'revoke', input: Invi
 }
 
 function openVenueProjector() {
-  if (venueClient && invitation.value?.role === 'projector') window.open(invitationUrl.value, 'console-lite-projector')
+  if (invitation.value?.role === 'projector') window.open(invitationUrl.value, 'console-lite-projector')
 }
 
 async function revokeDevice(device: Device) {
@@ -787,7 +758,7 @@ async function copy(value: string, label: string) {
     await navigator.clipboard.writeText(value)
     message.value = `已复制${label}。`
   } catch {
-    problem.value = '浏览器禁止了自动复制。请选择内容手动复制。'
+    problem.value = '自动复制失败。请选择内容手动复制。'
   }
 }
 
@@ -1180,12 +1151,11 @@ onUnmounted(() => {
         </form>
         <div v-if="batchInvitations && batchInvitations.invitations.length" class="batch-invitations" aria-label="批量席位邀请清单">
           <div class="section-heading">
-            <p class="hint">已生成 {{ batchInvitations.invitations.length }} 条逐席独立邀请<template v-if="batchInvitations.skippedJoined">（跳过 {{ batchInvitations.skippedJoined }} 个已入场席位）</template></p>
+            <p class="hint">已生成 {{ batchInvitations.invitations.length }} 条逐席独立邀请<template v-if="batchInvitations.skippedJoined">（跳过 {{ batchInvitations.skippedJoined }} 个已入场席位）</template>。请逐席分发，让代表将链接粘贴到 Cloud 桌面客户端。</p>
             <div class="actions">
-              <button class="button button--primary" type="button" @click="downloadPrintablePasses(batchInvitations.invitations)">下载打印入场单 (HTML)</button>
-              <button class="button" type="button" @click="copy(batchInviteText(batchInvitations), '邀请清单')">复制全部清单</button>
+              <button class="button button--primary" type="button" @click="copy(batchInviteText(batchInvitations), '邀请清单')">复制全部清单</button>
               <button class="button" type="button" @click="downloadBatchInvites(batchInvitations)">下载文本清单</button>
-              <button class="button button--quiet" type="button" @click="batchInvitations = null; expandedBatchQrId = ''">关闭</button>
+              <button class="button button--quiet" type="button" @click="batchInvitations = null">关闭</button>
             </div>
           </div>
           <ul class="legacy-list batch-invite-list">
@@ -1193,21 +1163,12 @@ onUnmounted(() => {
               <strong>{{ item.role === 'voter' ? item.seat : roles[item.role] }}</strong>
               <input class="secret" readonly :aria-label="`${item.role === 'voter' ? item.seat : roles[item.role]} 邀请链接`"
                 :value="formatInviteUrl(item.token)" @focus="($event.target as HTMLInputElement).select()">
-              <button class="button button--quiet" type="button" :aria-expanded="expandedBatchQrId === item.id"
-                @click="toggleBatchQr(item.id)">{{ expandedBatchQrId === item.id ? '收起码' : '二维码' }}</button>
               <button class="button button--quiet" type="button"
                 @click="copy(formatInviteUrl(item.token), (item.role === 'voter' ? item.seat : roles[item.role]) + '邀请链接')">复制</button>
-              <div v-if="expandedBatchQrId === item.id" class="batch-invite-qr">
-                <QrCode :value="formatInviteUrl(item.token)" :size="136" :label="`${item.role === 'voter' ? item.seat : roles[item.role]} 入场二维码`" />
-                <span class="hint">扫码直接加入（仅限一次）</span>
-              </div>
             </li>
           </ul>
         </div>
         <div v-if="invitation" class="invitation">
-          <div class="invite-qr-wrap">
-            <QrCode :value="invitationUrl" :size="112" :label="`${invitation.role === 'voter' ? invitation.seat : roles[invitation.role]} 入场二维码`" />
-          </div>
           <div class="invite-details">
             <div class="invite-link">
               <label for="invite-url">{{ roles[invitation.role] }}邀请链接</label>
@@ -1215,12 +1176,11 @@ onUnmounted(() => {
             </div>
             <div class="actions">
               <button class="button button--primary" @click="copy(invitationUrl, '邀请链接')">复制链接</button>
-              <button class="button" type="button" @click="downloadPrintablePasses([invitation], 'console-lite-2-invite-pass.html')">下载入场单</button>
-              <button v-if="venueClient && invitation.role === 'projector'" class="button" @click="openVenueProjector">打开会场投影</button>
+              <button v-if="invitation.role === 'projector'" class="button" @click="openVenueProjector">打开会场投影</button>
               <button class="button button--quiet" @click="invitation = null">关闭</button>
             </div>
             <p v-if="invitation.role === 'voter'" class="hint">授权席位：{{ invitation.seat }}</p>
-            <p class="hint">仅限一次加入，有效期至 {{ dateTime(invitation.expiresAt) }}</p>
+            <p class="hint">在 Cloud 桌面客户端粘贴链接加入。仅限一次，有效期至 {{ dateTime(invitation.expiresAt) }}</p>
           </div>
         </div>
         <div class="access-lists">

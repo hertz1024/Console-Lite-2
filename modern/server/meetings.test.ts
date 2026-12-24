@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join as joinPath } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from './app.js';
@@ -1655,19 +1652,15 @@ test('security headers, Host validation, upload preflight and ETag 304 regressio
   // L-7: control characters / CRLF in labels rejected with 400.
   await errorCode(await request(api, '/meetings', { json: { title: '第一行\r\n第二行' } }), 400, 'INVALID_REQUEST');
 
-  // H-5: security headers on API & static HTML, WEB_ORIGIN trailing slash, IPv6 Host and malformed Host.
+  // H-5: security headers, WEB_ORIGIN trailing slash, IPv6 Host and malformed Host.
   const health = await request(api, '/health');
   assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(health.headers.get('x-frame-options'), 'DENY');
   assert.equal(health.headers.get('referrer-policy'), 'no-referrer');
   assert.match(health.headers.get('content-security-policy')!, /default-src 'none'/);
 
-  const staticDir = mkdtempSync(joinPath(tmpdir(), 'console-lite-static-'));
-  writeFileSync(joinPath(staticDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
-  t.after(() => rmSync(staticDir, { recursive: true, force: true }));
   const slashOriginServer = createApp(pool, {
     webOrigin: 'https://console.example/',
-    staticDir,
     rateLimits: { create: 0, recover: 0, redeem: 0 },
   }).listen(0, '127.0.0.1');
   const hostCheckedServer = createApp(pool, {
@@ -1683,11 +1676,16 @@ test('security headers, Host validation, upload preflight and ETag 304 regressio
   const slashOriginApi = address(slashOriginServer);
   const hostCheckedPort = (hostCheckedServer.address() as AddressInfo).port;
 
-  const staticRes = await fetch(slashOriginApi + '/index.html');
-  assert.equal(staticRes.status, 200);
-  assert.equal(staticRes.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal(staticRes.headers.get('x-frame-options'), 'DENY');
-  assert.match(staticRes.headers.get('content-security-policy')!, /frame-ancestors 'none'/);
+  // 网页端静态托管已下线：非 /api 路径统一返回 404 WEB_CLIENT_DISABLED 并携带安全响应头
+  for (const path of ['/', '/index', '/index.html', '/join', '/assets/app.js', '/pdfjs/wasm/openjpeg.wasm']) {
+    const webDisabledRes = await fetch(slashOriginApi + path, { redirect: 'manual' });
+    assert.equal(webDisabledRes.status, 404);
+    assert.equal(webDisabledRes.headers.get('cache-control'), 'no-store');
+    assert.equal(webDisabledRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(webDisabledRes.headers.get('x-frame-options'), 'DENY');
+    assert.match(webDisabledRes.headers.get('content-security-policy')!, /frame-ancestors 'none'/);
+    assert.equal((await webDisabledRes.json() as { error: { code: string } }).error.code, 'WEB_CLIENT_DISABLED');
+  }
 
   const trailingSlashCreate = await request(slashOriginApi, '/meetings', {
     json: { title: '尾斜杠兼容' }, origin: 'https://console.example',

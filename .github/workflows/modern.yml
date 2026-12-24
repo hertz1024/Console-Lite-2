@@ -96,14 +96,11 @@ jobs:
               case "$file" in
                 modern/cloudflare/*)
                   verify=true; cloudflare=true; semgrep=true ;;
-                # cloudflare/src 直接 import ../../server/*.js 与 ../../common 契约，前端产物（dist/cloud）也由其托管。
-                modern/server/* | modern/web/* | modern/common/*)
+                # 两种后端共用模型与契约，端到端测试均启动内置界面的 Cloud 客户端。
+                modern/server/* | modern/web/* | modern/common/* | modern/cloud-desktop/* | modern/desktop/package*.json)
                   verify=true; backend=true; cloudflare=true; semgrep=true ;;
                 # server 测试与 web/smoke 共用 local/test-pdf.mjs，build-server.mjs 决定纯 JS 服务端产物完整性。
                 modern/local/test-pdf.mjs | modern/scripts/build-server.mjs)
-                  verify=true; backend=true; semgrep=true ;;
-                # cloud-desktop/helpers.test.mjs 属于 test:cloud。
-                modern/cloud-desktop/*)
                   verify=true; backend=true; semgrep=true ;;
                 modern/local/* | modern/desktop/* | modern/scripts/*)
                   verify=true; semgrep=true ;;
@@ -168,8 +165,14 @@ jobs:
             modern/package-lock.json
             modern/desktop/package-lock.json
             modern/cloudflare/package-lock.json
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: electron-linux-x64-${{ hashFiles('modern/desktop/package-lock.json') }}
       - run: npm ci
-      - run: npm ci --prefix desktop --ignore-scripts
+      - run: npm ci --prefix desktop
+        env:
+          electron_config_cache: ${{ runner.temp }}/electron-cache
       - run: npm ci --prefix cloudflare --ignore-scripts
       - run: npm run verify:version
       - run: npm run lint
@@ -244,23 +247,13 @@ jobs:
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
         run: node --input-type=module -e "await import('./dist/server/server/app.js')" && npm run db:migrate && npm run db:cleanup -- --dry-run
-      - name: Restore Playwright browser cache
-        id: playwright-cache
+      - name: Install Electron system dependencies
         if: env.RUN_BACKEND == 'true'
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
-      - name: Install Playwright Chromium headless shell and system dependencies
-        if: env.RUN_BACKEND == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npm exec -- playwright install --with-deps --only-shell chromium
-      - name: Install Playwright system dependencies (browser binaries restored from cache)
-        if: env.RUN_BACKEND == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'
         run: npm exec -- playwright install-deps chromium
       # 注意：此步骤名称被 release.yml 的 skip_linux_verify 精确匹配，勿随意改名。
       - name: Run cloud smoke tests (test:cloud)
         if: env.RUN_BACKEND == 'true'
-        run: npm run test:cloud
+        run: xvfb-run -a npm run test:cloud
       - name: Stop PostgreSQL 16 container
         if: always() && env.RUN_BACKEND == 'true'
         shell: bash
@@ -303,27 +296,25 @@ jobs:
           cache: npm
           cache-dependency-path: |
             modern/package-lock.json
+            modern/desktop/package-lock.json
             modern/cloudflare/package-lock.json
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: electron-linux-x64-${{ hashFiles('modern/desktop/package-lock.json') }}
       - run: npm ci
+      - run: npm ci --prefix desktop
+        env:
+          electron_config_cache: ${{ runner.temp }}/electron-cache
       - run: npm ci --prefix cloudflare
       - run: npm run check:cloudflare
       - run: npm run build:cloud
       - name: Verify cf production bundle dry-run
         working-directory: modern/cloudflare
         run: npx --no-install cf deploy --dry-run
-      - name: Restore Playwright browser cache
-        id: playwright-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
-      - name: Install Playwright Chromium headless shell and system dependencies
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npm exec -- playwright install --with-deps --only-shell chromium
-      - name: Install Playwright system dependencies (browser binaries restored from cache)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
+      - name: Install Electron system dependencies
         run: npm exec -- playwright install-deps chromium
-      - run: npm run test:cloudflare
+      - run: xvfb-run -a npm run test:cloudflare
 
   local:
     if: github.event_name == 'workflow_dispatch' && inputs.run_desktop == true
@@ -429,11 +420,10 @@ jobs:
         timeout-minutes: 5
         env:
           CONSOLE_LITE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/modern/dist/desktop/${{ matrix.executable }}
+      - run: npm run build:cloud
       - run: npm run package:cloud-desktop
         env:
           electron_config_cache: ${{ runner.temp }}/electron-cache
-      - if: matrix.rehearseCloudDb
-        run: npm run build:cloud
       - name: Start rehearsal database on Windows
         if: runner.os == 'Windows' && matrix.rehearseCloudDb
         shell: pwsh
@@ -467,16 +457,6 @@ jobs:
             [ -f "$cluster/server.log" ] && cat "$cluster/server.log"
             exit 1
           fi
-      - name: Restore Playwright browser cache (macOS)
-        id: playwright-cache-macos
-        if: runner.os == 'macOS' && matrix.rehearseCloudDb
-        uses: actions/cache@v6
-        with:
-          path: ~/Library/Caches/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('modern/package-lock.json') }}
-      - name: Install Playwright Chromium headless shell (macOS)
-        if: runner.os == 'macOS' && matrix.rehearseCloudDb && steps.playwright-cache-macos.outputs.cache-hit != 'true'
-        run: npm exec -- playwright install --only-shell chromium
       - name: Run full cloud desktop E2E rehearsal
         if: matrix.rehearseCloudDb
         run: npm run test:cloud

@@ -575,20 +575,12 @@ input.secret { padding: 0.2rem 0.4rem; background: #f6f6f6; }
   padding: .6rem .8rem;
   background: #f7f7f7;
 }
-.invite-qr-wrap {
-  flex: 0 0 auto;
-  padding: 0.25rem;
-  background: #fff;
-  border: 1px solid #e0e0e0;
-}
 .invite-details { display: flex; flex: 1 1 15rem; flex-wrap: wrap; align-items: end; gap: 0.55rem 0.75rem; min-width: 0; }
 .invite-link { flex: 1 1 15rem; min-width: 0; }
 .invitation input.secret { background: #fff; }
 .invitation .button--primary { background: #ebebeb; }
 .invitation .button--primary:hover { background: #e3e3e3; }
 .invitation .hint { flex-basis: 100%; margin: 0; }
-.qr-code { display: block; max-width: 100%; height: auto; }
-.batch-invite-qr { flex-basis: 100%; display: flex; align-items: center; gap: 0.75rem; padding: 0.45rem 0 0.2rem; }
 .batch-invitations {
   display: grid;
   gap: 0.45rem;
@@ -897,36 +889,9 @@ input.secret { padding: 0.2rem 0.4rem; background: #f6f6f6; }
   .action-bar-inner { flex-wrap: wrap; justify-content: start; }
 }
 
-@media (hover: none), (pointer: coarse) {
-  .seat-row-actions .button,
-  .speaker-entry-actions .button { opacity: 0.85; }
-  .vote-record select.quiet-select:not(:disabled) {
-    border-bottom-color: rgba(0, 0, 0, 0.22);
-    color: #222;
-  }
-}
-
 @container (max-width: 540px) {
   .projected-queue { flex-flow: column nowrap; overflow-x: hidden; overflow-y: auto; }
   .projected-queue .legacy-row { width: 100%; margin-right: 0; }
-}
-
-@media (max-width: 540px) {
-  .action-bar-inner { gap: 0.2rem; }
-  .attendance-strip { gap: 0.1rem 0.4rem; }
-  .view-nav { width: 100%; flex-wrap: wrap; justify-content: space-between; gap: 0.15rem; }
-  .nav-button { min-width: 36px; min-height: 36px; padding: 0.2rem 0.15rem; }
-  .nav-button .material-icons { font-size: 1.25rem; }
-  .timer-row .timer-face { flex-basis: 100%; }
-  .timer-actions { gap: 0.2rem; }
-  .timer-actions .button { padding-inline: 0.28rem; }
-  .timer-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .timer-form-label, .timer-form .actions { grid-column: 1 / -1; }
-  .file-actions { margin-inline-start: 0; width: 100%; }
-  .file-actions .button { padding-inline: 0.35rem; font-size: 0.85rem; }
-  .screen-footer { min-height: 58px; }
-  .screen-topic--vote, .screen-topic--speakers, .screen-topic--file { flex-basis: 100%; }
-  .projected-speech-clocks { margin-inline-start: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
