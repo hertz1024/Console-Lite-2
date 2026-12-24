@@ -1,19 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { mkdir, open as openFile, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { pipeline } from 'node:stream/promises';
-import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
-import { constants, createGzip, gunzip } from 'node:zlib';
+import { gunzip } from 'node:zlib';
+import { chunkBytes, fileKind, maxDocumentBytes, writeArchive } from '../common/meeting-archive.mjs';
 import { MODES, readMeeting } from '../local/model.js';
 import { convertLegacyToLocalDraft, readLegacySource } from '../common/legacy-import/index.js';
 
 const decode = promisify(gunzip);
-const fileKind = 'console-lite-meeting';
 const assetId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const supportedType = /^(?:application\/pdf|text\/markdown|image\/(?:png|jpeg|gif|webp|bmp))$/;
-const maxDocumentBytes = 512 * 1024 * 1024;
 const maxJsonDocumentBytes = 64 * 1024 * 1024;
 
 async function replaceFile(path, write) {
@@ -26,39 +23,28 @@ async function replaceFile(path, write) {
   }
 }
 
-async function* archiveChunks(draft, attachments) {
-  const { files, ...snapshot } = draft;
-  let size = 0;
-  function count(chunk) {
-    size += Buffer.byteLength(chunk);
-    if (size > maxDocumentBytes) throw new Error('会议附件过大。请移除不需要的文件后再保存。');
-    return chunk;
+function decodeAttachment({ name, data }) {
+  if (typeof data !== 'string' || !data.length) throw new Error(`附件 ${name} 缺失。`);
+  // Buffer.from 会跳过无效字符、在中间的填充符处截断。只重编码末组，避免复制整个大附件。
+  const payload = Buffer.from(data, 'base64');
+  const tail = payload.subarray(Math.floor((payload.length - 1) / 3) * 3);
+  if (!payload.length || Math.ceil(payload.length / 3) * 4 !== data.length
+      || /[^A-Za-z0-9+/=]/.test(data) || tail.toString('base64') !== data.slice(-4)) {
+    throw new Error(`附件 ${name} 损坏。`);
   }
-
-  const metadata = JSON.stringify({ kind: fileKind, version: 1, ...snapshot });
-  yield count(`${metadata.slice(0, -1)},"files":[`);
-  for (const [index, file] of files.entries()) {
-    const entry = JSON.stringify(file);
-    yield count(`${index ? ',' : ''}${entry.slice(0, -1)},"data":"`);
-    const encoder = new StringDecoder('base64');
-    for await (const bytes of createReadStream(join(attachments, file.id), { highWaterMark: 3 * 1024 * 1024 })) {
-      yield count(encoder.write(bytes));
-    }
-    yield count(`${encoder.end()}"}`);
-  }
-  yield count(']}');
+  return payload;
 }
 
 function readSnapshot(value) {
-  if (!value || typeof value !== 'object' || !Array.isArray(value.files) || !Object.hasOwn(MODES, value.mode)) {
+  if (!Array.isArray(value?.files) || typeof value.mode !== 'string' || !Object.hasOwn(MODES, value.mode)) {
     throw new Error('会议文件格式无效。');
   }
   const ids = new Set();
   const files = value.files.map((item) => {
     if (!item || typeof item !== 'object') throw new Error('会议附件格式无效。');
     const { id, name, type, page } = item;
-    if (!assetId.test(id) || ids.has(id) || typeof name !== 'string' || !name.trim()
-        || !supportedType.test(type) || !Number.isSafeInteger(page) || page < 1) {
+    if (typeof id !== 'string' || !assetId.test(id) || ids.has(id) || typeof name !== 'string' || !name.trim()
+        || typeof type !== 'string' || !supportedType.test(type) || !Number.isSafeInteger(page) || page < 1) {
       throw new Error('会议附件格式无效。');
     }
     ids.add(id);
@@ -74,7 +60,6 @@ export class Documents {
     this.assets = join(root, 'attachments');
     this.recovery = join(root, 'recovery.json');
     this.path = null;
-    this.pending = Promise.resolve();
     this.nextRecovery = null;
     this.recoveryRunning = false;
     this.cleanupPromise = null;
@@ -121,19 +106,13 @@ export class Documents {
       this.nextRecovery.body = body;
       return this.nextRecovery.promise;
     }
-    let resolve;
-    let reject;
-    const promise = new Promise((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    this.nextRecovery = { body, promise, resolve, reject };
+    const deferred = Promise.withResolvers();
+    this.nextRecovery = { body, ...deferred };
     if (!this.recoveryRunning) {
       this.recoveryRunning = true;
       void this.drainRecovery();
     }
-    this.pending = promise;
-    return promise;
+    return deferred.promise;
   }
 
   async drainRecovery() {
@@ -153,8 +132,30 @@ export class Documents {
   async putAttachment(data) {
     await mkdir(this.assets, { recursive: true });
     const id = randomUUID();
-    await writeFile(join(this.assets, id), data, { flag: 'wx' });
+    const path = join(this.assets, id);
+    const handle = await openFile(path, 'wx');
+    try {
+      await handle.writeFile(data).finally(() => handle.close());
+    } catch (error) {
+      await rm(path, { force: true }).catch(() => {});
+      throw error;
+    }
     return id;
+  }
+
+  async #withAttachments(importFiles) {
+    const created = [];
+    const put = async (data) => {
+      const id = await this.putAttachment(data);
+      created.push(id);
+      return id;
+    };
+    try {
+      await importFiles(put);
+    } catch (error) {
+      await Promise.allSettled(created.map((id) => rm(this.attachmentPath(id), { force: true })));
+      throw error;
+    }
   }
 
   attachmentPath(id) {
@@ -202,25 +203,16 @@ export class Documents {
     }
     if (content.version !== 1) throw new Error('此会议文件需要更新的 Console Lite。');
     const draft = readSnapshot(content);
-    const createdIds = [];
-    try {
+    await this.#withAttachments(async (put) => {
       for (const [index, attachment] of draft.files.entries()) {
         const entry = content.files[index];
-        if (typeof entry.data !== 'string' || !entry.data.length) throw new Error(`附件 ${attachment.name} 缺失。`);
-        const payload = Buffer.from(entry.data, 'base64');
+        const payload = decodeAttachment(entry);
         entry.data = undefined;
         const previous = attachment.id;
-        const id = await this.putAttachment(payload);
-        createdIds.push(id);
-        attachment.id = id;
+        attachment.id = await put(payload);
         if (draft.selected === previous) draft.selected = attachment.id;
       }
-    } catch (error) {
-      for (const id of createdIds) {
-        await rm(join(this.assets, id), { force: true }).catch(() => {});
-      }
-      throw error;
-    }
+    });
     this.path = path;
     return { draft, filename: this.filename, dirty: false };
   }
@@ -254,10 +246,9 @@ export class Documents {
     const maxSingleAttachmentBytes = 100 * 1024 * 1024;
     // base64 膨胀约 4/3，预留安全预算确保后续保存 .clmeeting 不会超过 512 MiB 归档上限
     const maxTotalRawBytes = Math.floor(maxDocumentBytes * 0.72);
-    const createdIds = [];
     const files = [];
     let totalRawBytes = 0;
-    try {
+    await this.#withAttachments(async (put) => {
       for (const att of converted.attachments) {
         const limit = att.kind === 'markdown' ? maxMarkdownBytes : maxSingleAttachmentBytes;
         if (att.bytes.byteLength <= 0 || att.bytes.byteLength > limit) {
@@ -268,17 +259,11 @@ export class Documents {
           warnings.push(`会议附件总大小超出归档上限，已跳过「${att.name}」。`);
           continue;
         }
-        const id = await this.putAttachment(Buffer.from(att.bytes.buffer, att.bytes.byteOffset, att.bytes.byteLength));
-        createdIds.push(id);
+        const id = await put(att.bytes);
         files.push({ id, name: att.name, type: att.type, page: 1 });
         totalRawBytes += att.bytes.byteLength;
       }
-    } catch (error) {
-      for (const id of createdIds) {
-        await rm(join(this.assets, id), { force: true }).catch(() => {});
-      }
-      throw error;
-    }
+    });
     this.path = null;
     return {
       draft: { meeting, mode: 'cover', files, selected: files[0]?.id ?? null },
@@ -299,11 +284,8 @@ export class Documents {
 
   async save(value, path) {
     const draft = readSnapshot(value);
-    await replaceFile(path, (temporary) => pipeline(
-      archiveChunks(draft, this.assets),
-      createGzip({ level: constants.Z_BEST_SPEED }),
-      createWriteStream(temporary, { flags: 'wx', flush: true }),
-    ));
+    const readChunks = ({ id }) => createReadStream(this.attachmentPath(id), { highWaterMark: chunkBytes });
+    await replaceFile(path, (temporary) => writeArchive(temporary, draft, readChunks));
     this.path = path;
     return this.filename;
   }

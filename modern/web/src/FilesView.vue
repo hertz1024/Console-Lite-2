@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { ApiError, meetingPath, type Command, type ControlSnapshot, type MeetingFile, type PublishedFile } from './api'
+import { detectFileSignature } from '../../common/file-signature.js'
+import { ApiError, combineRequestSignal, meetingPath, type Command, type ControlSnapshot, type MeetingFile, type PublishedFile } from './api'
 import FileStage from './FileStage.vue'
 import RecordDownload from './RecordDownload.vue'
 import { inspectPdfPages, stashPdfHandoff } from './pdf'
@@ -34,8 +35,7 @@ const filteredFiles = computed(() => {
 const picker = ref<HTMLInputElement | null>(null)
 const replacePicker = ref<HTMLInputElement | null>(null)
 const stageRef = ref<InstanceType<typeof FileStage> | null>(null)
-const uploading = ref(false)
-const replacing = ref(false)
+const transfer = ref<'upload' | 'replace' | null>(null)
 const draggingReplace = ref(false)
 const uploadError = ref('')
 const previewPage = ref(1)
@@ -51,10 +51,7 @@ onUnmounted(() => {
 })
 
 function normalizeFileName(rawName: string): string {
-  const points = Array.from(rawName.replace(/[\u0000-\u001F\u007F]/g, ''))
-    .filter((ch) => ch.length > 1 || !/[\uD800-\uDFFF]/.test(ch))
-  if (!points.length) return '未命名文件'
-  const joined = points.join('').trim()
+  const joined = rawName.replace(/[\u0000-\u001F\u007F\uD800-\uDFFF]/gu, '').trim()
   if (!joined) return '未命名文件'
   const fullPoints = Array.from(joined)
   if (fullPoints.length <= MAX_NAME_CODEPOINTS) return joined
@@ -85,26 +82,26 @@ function detectContentType(selected: File): string {
   return 'application/octet-stream'
 }
 
-watch(activeId, () => {
-  const target = file.value
-  uploadError.value = ''
-  draggingReplace.value = false
-  pendingScrollSync = null
-  if (target && props.publishedFile?.fileId === target.id) {
-    previewPage.value = props.publishedFile.page
-    previewScroll.value = props.publishedFile.scrollRatio ?? 0
-  } else {
+watch([activeId, () => file.value?.version], ([id], previous) => {
+  if (id !== previous[0]) {
+    uploadError.value = ''
+    draggingReplace.value = false
     previewPage.value = 1
-    previewScroll.value = 0
   }
-})
+  pendingScrollSync = null
+  const published = props.publishedFile
+  previewPage.value = published?.fileId === id ? published.page : Math.min(previewPage.value, file.value?.pageCount ?? 1)
+  previewScroll.value = published?.fileId === id ? published.scrollRatio ?? 0 : 0
+}, { immediate: true })
 
 watch(() => props.publishedFile, (published) => {
-  if (published && file.value && published.fileId === file.value.id) {
-    previewPage.value = published.page
-    if (typeof published.scrollRatio === 'number' && pendingScrollSync?.fileId !== file.value.id) {
-      previewScroll.value = published.scrollRatio
-    }
+  if (!published || published.fileId !== activeId.value) {
+    pendingScrollSync = null
+    return
+  }
+  previewPage.value = published.page
+  if (typeof published.scrollRatio === 'number' && !pendingScrollSync) {
+    previewScroll.value = published.scrollRatio
   }
 })
 
@@ -160,154 +157,80 @@ function explainUploadError(error: unknown): string {
   return '无法解析或上传此文件，请确认文件未损坏。'
 }
 
-function chooseFile() {
-  if (!props.enabled || uploading.value) return
+function chooseFile(replace = false) {
+  if (!props.enabled || transfer.value) return
   uploadError.value = ''
-  picker.value?.click()
+  const input = replace ? replacePicker : picker
+  input.value?.click()
 }
 
-function chooseReplaceFile() {
-  if (!props.enabled || replacing.value || !file.value) return
-  uploadError.value = ''
-  replacePicker.value?.click()
-}
-
-async function handleFileChange(event: Event) {
+function handleFileChange(event: Event, replace = false) {
   const input = event.currentTarget as HTMLInputElement
   const selected = input.files?.[0]
   input.value = ''
-  if (!selected || !props.enabled) return
-  uploadError.value = ''
-  const contentType = detectContentType(selected)
-  if (contentType === 'text/markdown' && selected.size > MAX_MARKDOWN_BYTES) {
-    uploadError.value = 'Markdown 文档不能超过 2 MB。'
-    return
-  }
-  if (selected.size > MAX_FILE_BYTES) {
-    uploadError.value = '单个资料文件不能超过 20 MB。'
-    return
-  }
-  uploading.value = true
-  uploadController?.abort()
-  const controller = new AbortController()
-  uploadController = controller
-  try {
-    const bodyBytes = await selected.arrayBuffer()
-    let pageCount = 1
-    if (contentType === 'application/pdf') {
-      pageCount = await inspectPdfPages(bodyBytes)
-    }
-    const query = new URLSearchParams({ name: normalizeFileName(selected.name), pageCount: String(pageCount) })
-    const signal = typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([controller.signal, AbortSignal.timeout(UPLOAD_TIMEOUT_MS)])
-      : controller.signal
-    const response = await fetch(`${meetingPath(props.meetingId)}/files?${query}`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal,
-      headers: { 'Content-Type': contentType },
-      body: bodyBytes,
-    })
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null)
-      throw new ApiError(response.status, payload?.error?.code)
-    }
-    const result = await response.json() as { file: MeetingFile; snapshot: ControlSnapshot }
-    if (uploadController !== controller) return
-    if (contentType === 'application/pdf' && props.connected) {
-      stashPdfHandoff(props.meetingId, result.file.id, result.file.version, bodyBytes)
-    }
-    props.onUploaded(result.snapshot)
-    activeId.value = result.file.id
-    previewPage.value = 1
-    previewScroll.value = 0
-  } catch (error) {
-    if (uploadController === controller) uploadError.value = explainUploadError(error)
-  } finally {
-    if (uploadController === controller) {
-      uploadController = null
-      uploading.value = false
-    }
-  }
+  if (selected && (!replace || file.value)) void transferFile(selected, replace ? file.value : undefined)
 }
 
-async function performReplace(selected: File) {
-  const target = file.value
-  if (!target || !props.enabled || replacing.value) return
+async function transferFile(selected: File, target?: MeetingFile) {
+  if (!props.enabled || transfer.value) return
   uploadError.value = ''
   const contentType = detectContentType(selected)
-  const incomingKind = contentType === 'application/pdf' ? 'pdf'
+  const kind = contentType === 'application/pdf' ? 'pdf'
     : contentType === 'text/markdown' ? 'markdown'
     : contentType.startsWith('image/') ? 'image' : ''
-  if (incomingKind !== target.kind) {
+  if (target && kind !== target.kind) {
     uploadError.value = '原地替换资料时必须上传相同类型的文件。'
     return
   }
-  if (incomingKind === 'markdown' && selected.size > MAX_MARKDOWN_BYTES) {
-    uploadError.value = 'Markdown 文档不能超过 2 MB。'
+  if (selected.size > (kind === 'markdown' ? MAX_MARKDOWN_BYTES : MAX_FILE_BYTES)) {
+    uploadError.value = kind === 'markdown' ? 'Markdown 文档不能超过 2 MB。' : '单个资料文件不能超过 20 MB。'
     return
   }
-  if (selected.size > MAX_FILE_BYTES) {
-    uploadError.value = '单个资料文件不能超过 20 MB。'
-    return
-  }
-  replacing.value = true
-  uploadController?.abort()
+
+  transfer.value = target ? 'replace' : 'upload'
   const controller = new AbortController()
   uploadController = controller
+  const { signal, cleanup } = combineRequestSignal(controller.signal, UPLOAD_TIMEOUT_MS)
   try {
-    const bodyBytes = await selected.arrayBuffer()
-    let pageCount = 1
-    if (incomingKind === 'pdf') {
-      pageCount = await inspectPdfPages(bodyBytes)
+    const body = await selected.arrayBuffer()
+    if (kind === 'image') {
+      if (detectFileSignature(new Uint8Array(body)) !== contentType) throw new ApiError(400, 'INVALID_FILE_TYPE')
+      // 文件头完整的图片也可能被截断。提交替换前确认浏览器能显示它。
+      const bitmap = await createImageBitmap(selected)
+      bitmap.close()
     }
+    const pageCount = kind === 'pdf' ? await inspectPdfPages(body) : 1
     const query = new URLSearchParams({ pageCount: String(pageCount) })
-    const signal = typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([controller.signal, AbortSignal.timeout(UPLOAD_TIMEOUT_MS)])
-      : controller.signal
-    const response = await fetch(`${meetingPath(props.meetingId)}/files/${encodeURIComponent(target.id)}?${query}`, {
-      method: 'PUT',
+    if (!target) query.set('name', normalizeFileName(selected.name))
+    const path = `${meetingPath(props.meetingId)}/files` + (target ? `/${encodeURIComponent(target.id)}` : '')
+    const response = await fetch(`${path}?${query}`, {
+      method: target ? 'PUT' : 'POST',
       credentials: 'same-origin',
       cache: 'no-store',
       signal,
       headers: { 'Content-Type': contentType },
-      body: bodyBytes,
+      body,
     })
     if (!response.ok) {
       const payload = await response.json().catch(() => null)
       throw new ApiError(response.status, payload?.error?.code)
     }
     const result = await response.json() as { file: MeetingFile; snapshot: ControlSnapshot }
-    if (uploadController !== controller) return
+    if (controller.signal.aborted) return
     const currentVersion = props.files.find(item => item.id === result.file.id)?.version ?? 1
-    const nextVersion = result.file.version ?? 1
-    if (incomingKind === 'pdf' && props.connected && activeId.value === target.id && currentVersion < nextVersion) {
-      stashPdfHandoff(props.meetingId, result.file.id, result.file.version, bodyBytes)
+    const viewingTarget = target ? activeId.value === target.id : !activeId.value
+    if (kind === 'pdf' && props.connected && viewingTarget && (!target || currentVersion < (result.file.version ?? 1))) {
+      stashPdfHandoff(props.meetingId, result.file.id, result.file.version, body)
     }
     props.onUploaded(result.snapshot)
-    if (activeId.value === target.id) {
-      if (target.kind === 'pdf') previewPage.value = Math.min(previewPage.value, result.file.pageCount)
-      if (target.kind === 'markdown') {
-        pendingScrollSync = null
-        previewScroll.value = 0
-      }
-    }
+    if (!target && viewingTarget) activeId.value = result.file.id
   } catch (error) {
-    if (uploadController === controller) uploadError.value = explainUploadError(error)
+    if (!controller.signal.aborted) uploadError.value = explainUploadError(error)
   } finally {
-    if (uploadController === controller) {
-      uploadController = null
-      replacing.value = false
-    }
+    cleanup()
+    uploadController = null
+    transfer.value = null
   }
-}
-
-async function handleReplaceChange(event: Event) {
-  const input = event.currentTarget as HTMLInputElement
-  const selected = input.files?.[0]
-  input.value = ''
-  if (selected) await performReplace(selected)
 }
 
 function handleReplaceDragLeave(event: DragEvent) {
@@ -320,9 +243,9 @@ function handleReplaceDragLeave(event: DragEvent) {
 
 function handleReplaceDrop(event: DragEvent) {
   draggingReplace.value = false
-  if (!props.enabled || replacing.value || !file.value) return
+  if (!file.value) return
   const dropped = event.dataTransfer?.files?.[0]
-  if (dropped) void performReplace(dropped)
+  if (dropped) void transferFile(dropped, file.value)
 }
 
 function goPage(nextPage: number) {
@@ -348,10 +271,11 @@ async function flushMarkdownScroll(fileId: string, ratio: number) {
   } finally {
     scrollSyncInFlight = false
   }
-  if (pendingScrollSync && pendingScrollSync.fileId === fileId && pendingScrollSync.ratio !== ratio) {
+  if (pendingScrollSync?.fileId === fileId) {
     const next = pendingScrollSync
+    if (next.ratio !== ratio && !props.enabled) return
     pendingScrollSync = null
-    if (file.value?.id === next.fileId && isPublished.value && props.enabled) {
+    if (next.ratio !== ratio && file.value?.id === next.fileId && isPublished.value) {
       void flushMarkdownScroll(next.fileId, next.ratio)
     }
   }
@@ -384,10 +308,10 @@ function publishCurrent() {
 
 async function deleteFile() {
   const target = file.value
-  if (!target || !props.enabled || isPublished.value) return
+  if (!target || !props.enabled || transfer.value || isPublished.value) return
   if (!window.confirm(`确定删除资料「${target.name}」？`)) return
   const accepted = await props.submit({ type: 'files.delete', fileId: target.id })
-  if (accepted) activeId.value = ''
+  if (accepted && activeId.value === target.id) activeId.value = ''
 }
 
 const samePublishedPage = computed(() => {
@@ -404,8 +328,8 @@ const samePublishedPage = computed(() => {
     <div class="section-heading">
       <div class="title-with-action">
         <h1 id="files-title" class="view-title">文件</h1>
-        <button class="button button--embedded" type="button" :disabled="!enabled || uploading" @click="chooseFile">
-          {{ uploading ? '正在上传…' : '上传资料' }} <span class="material-icons" aria-hidden="true">add</span>
+        <button class="button button--embedded" type="button" :disabled="!enabled || !!transfer" @click="chooseFile()">
+          {{ transfer === 'upload' ? '正在上传…' : '上传资料' }} <span class="material-icons" aria-hidden="true">add</span>
         </button>
         <input ref="picker" class="sr-only" type="file" aria-label="选择资料文件"
           accept=".pdf,application/pdf,.md,.markdown,text/markdown,image/png,image/jpeg,image/gif,image/webp" @change="handleFileChange">
@@ -460,15 +384,15 @@ const samePublishedPage = computed(() => {
           <button class="button button--quiet" type="button" :disabled="isPublished && !enabled" @click="stageRef?.stepMarkdown(-1)">上一屏</button>
           <button class="button button--quiet" type="button" :disabled="isPublished && !enabled" @click="stageRef?.stepMarkdown(1)">下一屏</button>
         </template>
-        <button class="button button--quiet" type="button" :disabled="!enabled || replacing" @click="chooseReplaceFile">
-          <span class="material-icons" aria-hidden="true">edit</span> {{ replacing ? '正在替换…' : '替换文件' }}
+        <button class="button button--quiet" type="button" :disabled="!enabled || !!transfer" @click="chooseFile(true)">
+          <span class="material-icons" aria-hidden="true">edit</span> {{ transfer === 'replace' ? '正在替换…' : '替换文件' }}
         </button>
         <input ref="replacePicker" class="sr-only" type="file" aria-label="选择替换文件"
-          :accept="acceptForKind(file.kind)" @change="handleReplaceChange">
+          :accept="acceptForKind(file.kind)" @change="handleFileChange($event, true)">
         <RecordDownload v-if="connected"
           :path="`${meetingPath(meetingId)}/files/${encodeURIComponent(file.id)}/content?download=1`"
           :fallback-name="file.name" label="下载原文件" />
-        <button class="button button--quiet button--danger" type="button" :disabled="!enabled || isPublished" @click="deleteFile">删除资料</button>
+        <button class="button button--quiet button--danger" type="button" :disabled="!enabled || !!transfer || isPublished" @click="deleteFile">删除资料</button>
         <button class="button icon-button" :class="{ 'icon-button--active': samePublishedPage }" type="button"
           :title="samePublishedPage ? '正在投影' : '发布到投影'" :disabled="!enabled || samePublishedPage" @click="publishCurrent">
           <span class="material-icons" aria-hidden="true">{{ samePublishedPage ? 'cast_connected' : 'cast' }}</span>
@@ -478,7 +402,7 @@ const samePublishedPage = computed(() => {
     </div>
     <p v-if="uploadError" class="notice notice--warning" role="alert">{{ uploadError }}</p>
     <div class="file-stage-dropzone" :class="{ 'file-stage-dropzone--active': draggingReplace }"
-      @dragover.prevent="enabled && !replacing && (draggingReplace = true)"
+      @dragover.prevent="enabled && !transfer && (draggingReplace = true)"
       @dragleave="handleReplaceDragLeave"
       @drop.prevent="handleReplaceDrop">
       <FileStage v-if="connected" ref="stageRef" :meeting-id="meetingId" :file-id="file.id" :kind="file.kind"

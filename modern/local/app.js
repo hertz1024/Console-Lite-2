@@ -5,72 +5,17 @@ import {
   freezeScene, initialMeeting, pauseSpeech, readMeeting, remainingMs, settleSpeech, speechStopTime,
   startSpeech, syncCompatFields,
 } from './model.js';
-import { clearPdfPageCache, openPdf, renderPdfPage } from './pdf.js';
+import { clearPdfPageCache } from './pdf.js';
+import { buildFileFrame, inspectFile, releaseFile } from './files.js';
 import { startVoteRound, summarizeVoteRound, VOTES, VOTE_RULES } from './votes.js';
 import { createPinyinTrie, resolvePinyinAC, sortSeatNamesByPinyin } from '../common/pinyin.js';
-import { decodeMarkdownBytes, isValidMarkdownBytes, renderSafeMarkdown } from '../common/markdown.js';
 import { parseDurationInput } from '../common/format.js';
 import { ballotCsv, buildLocalMeetingRecord, buildLocalRecordedRound, meetingRecordHtml } from '../common/records.js';
 
 const byId = (id) => document.getElementById(id);
 const desktop = window.consoleLite;
 if (desktop) document.body.dataset.desktop = '';
-const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
-const MAX_MARKDOWN_BYTES = 10 * 1024 * 1024;
 const MAX_IMPORT_JSON_BYTES = 16 * 1024 * 1024;
-
-function matchesMagic(bytes, declaredType, kind) {
-  if (kind === 'pdf') {
-    if (bytes.length < 7) return false;
-    const head = String.fromCharCode(...bytes.subarray(0, 8));
-    return /^%PDF-[12]\.\d/.test(head);
-  }
-  if (kind === 'markdown') {
-    return isValidMarkdownBytes(bytes);
-  }
-  if (declaredType === 'image/png') {
-    return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
-  }
-  if (declaredType === 'image/jpeg') {
-    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  }
-  if (declaredType === 'image/gif') {
-    if (bytes.length < 6) return false;
-    const head = String.fromCharCode(...bytes.subarray(0, 6));
-    return head === 'GIF87a' || head === 'GIF89a';
-  }
-  if (declaredType === 'image/webp') {
-    return bytes.length >= 12
-      && String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF'
-      && String.fromCharCode(...bytes.subarray(8, 12)) === 'WEBP';
-  }
-  if (declaredType === 'image/bmp') {
-    return bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d;
-  }
-  return false;
-}
-
-function detectLocalFileKind(source) {
-  const lower = (source.name || '').toLowerCase();
-  if (source.type === 'application/pdf' || lower.endsWith('.pdf')) {
-    return { kind: 'pdf', type: 'application/pdf' };
-  }
-  if (source.type === 'text/markdown' || source.type === 'text/x-markdown' || lower.endsWith('.md') || lower.endsWith('.markdown')) {
-    return { kind: 'markdown', type: 'text/markdown' };
-  }
-  if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(source.type)) {
-    return { kind: 'image', type: source.type };
-  }
-  if (!source.type) {
-    if (lower.endsWith('.png')) return { kind: 'image', type: 'image/png' };
-    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return { kind: 'image', type: 'image/jpeg' };
-    if (lower.endsWith('.gif')) return { kind: 'image', type: 'image/gif' };
-    if (lower.endsWith('.webp')) return { kind: 'image', type: 'image/webp' };
-    if (lower.endsWith('.bmp')) return { kind: 'image', type: 'image/bmp' };
-  }
-  return null;
-}
 
 function element(tag, content = '', className = '') {
   const node = document.createElement(tag);
@@ -780,7 +725,7 @@ async function consoleApp() {
     const label = frame?.round ? `第 ${frame.round} 轮` : frame ? MODES[frame.mode] : '';
     indicator.textContent = blackout ? '黑屏中' : frozen ? `已定格 · ${label}` : frame ? `投影 · ${label}` : '';
     const freezeButton = byId('freeze');
-    freezeButton.disabled = !published;
+    freezeButton.disabled = !published && !frozen;
     freezeButton.setAttribute('aria-pressed', String(!!frozen));
     freezeButton.textContent = frozen ? '解除定格' : '定格';
     const blackoutButton = byId('blackout');
@@ -872,7 +817,7 @@ async function consoleApp() {
     report();
     airChanged();
   });
-  byId('clear-projector').addEventListener('click', () => {
+  function clearProjection() {
     published = null;
     publishedFile = null;
     frozen = null;
@@ -880,7 +825,8 @@ async function consoleApp() {
     linked = false;
     report();
     airChanged();
-  });
+  }
+  byId('clear-projector').addEventListener('click', clearProjection);
 
   const textFields = {
     'meeting-title': 'title',
@@ -902,10 +848,12 @@ async function consoleApp() {
     button.querySelector('i').textContent = running ? 'pause' : 'play_arrow';
   }
 
+  const timerReadings = new Map();
   function renderTimerList() {
     const showSearch = meeting.timers.length > 1 || Boolean(timerSearch);
     byId('timer-search-wrap').hidden = !showSearch;
     const list = byId('timer-list');
+    timerReadings.clear();
     list.hidden = false;
     list.replaceChildren();
     const query = timerSearch.trim().toLowerCase();
@@ -933,6 +881,7 @@ async function consoleApp() {
       const actions = element('div', '', 'record-actions');
       const readout = element('span', `${formatTime(remainingMs(timer))} / ${formatTime(timer.duration * 1000)}`, 'picker-meta');
       readout.dataset.timerItemId = timer.id;
+      timerReadings.set(timer, readout);
       actions.append(readout);
       if (meeting.timers.length > 1) {
         const isPub = published?.mode === 'timer' && published.timerId === timer.id;
@@ -958,9 +907,7 @@ async function consoleApp() {
   }
 
   function updateTimerListReadings() {
-    for (const span of byId('timer-list').querySelectorAll('[data-timer-item-id]')) {
-      const timer = meeting.timers.find(({ id }) => id === span.dataset.timerItemId);
-      if (!timer) continue;
+    for (const [timer, span] of timerReadings) {
       const text = `${formatTime(remainingMs(timer))} / ${formatTime(timer.duration * 1000)}`;
       if (span.textContent !== text) span.textContent = text;
     }
@@ -2001,40 +1948,45 @@ async function consoleApp() {
   }
 
   async function replaceLocalFile(target, source) {
-    const detected = detectLocalFileKind(source);
-    if (!detected || detected.kind !== target.kind) {
-      report('原地替换文件时必须选择相同类型的文件。', true);
+    const stale = () => !files.includes(target);
+    if (stale()) return;
+    const { kind, type, payload, error } = await inspectFile(source, desktop, target.kind);
+    if (error) {
+      if (error === 'type') report('原地替换文件时必须选择相同类型的文件。', true);
+      else if (error === 'size') report('请选择非空文件（PDF/图片最大 100 MB，Markdown 最大 10 MB）。', true);
+      else report('替换文件内容无效或已损坏。', true);
       return;
     }
-    const maxBytes = detected.kind === 'markdown' ? MAX_MARKDOWN_BYTES : MAX_ATTACHMENT_BYTES;
-    if (source.size <= 0 || source.size > maxBytes) {
-      report(detected.kind === 'markdown' ? 'Markdown 文档不能超过 10 MB。' : '单个文件不能超过 100 MB。', true);
-      return;
+
+    // 先在独立对象上渲染并写入附件。失败或已被移除时，原件和现场画面保持不变。
+    const next = {
+      id: null, localKey: target.localKey, name: target.name, source, type, kind,
+      page: 1, scrollRatio: 0, version: target.version + 1,
+    };
+    try {
+      try {
+        next.frame = await buildFileFrame(next, 1, stale);
+      } catch {
+        report('替换文件内容无效或已损坏。', true);
+        return;
+      }
+      if (stale()) return;
+      if (desktop) next.id = await desktop.putAttachment(payload);
+      if (stale()) return;
+      files[files.indexOf(target)] = next;
+    } finally {
+      if (!files.includes(next)) releaseFile(next);
     }
-    const bytes = new Uint8Array(await source.arrayBuffer());
-    const checkSlice = detected.kind === 'markdown' ? bytes : bytes.subarray(0, 16);
-    if (!matchesMagic(checkSlice, detected.type, detected.kind)) {
-      report('替换文件内容无效或已损坏。', true);
-      return;
-    }
-    // 先完成桌面端附件写入，持久化成功后再替换内存状态，避免写入失败导致原文件半途损坏。
-    const nextId = desktop ? await desktop.putAttachment(bytes) : target.id;
-    if (target === selectedFile) clearPdfPageCache();
+
     releaseFile(target);
-    target.prepareSeq = ++prepareSeq;
-    target.loading = false;
-    target.document = null;
-    target.frame = null;
-    target.source = source;
-    target.type = detected.type;
-    target.page = 1;
-    target.scrollRatio = 0;
-    target.version = (target.version ?? 1) + 1;
-    target.id = nextId;
+    if (publishedFile === target) {
+      publishedFile = next;
+      updatePublishedFile(next);
+    }
+    if (selectedFile === target) selectFile(next);
+    else renderFiles();
     if (desktop) save();
     report(`已更新 ${target.name}`);
-    renderFiles();
-    await prepareFile(target, 1);
   }
 
   replaceInput.addEventListener('change', () => {
@@ -2085,7 +2037,7 @@ async function consoleApp() {
         if (wasPublished) {
           publishedFile = null;
           if (published?.mode === 'files') published = null;
-          if (frozen?.mode === 'files') frozen = null;
+          if (frozen?.mode === 'files' && frozen.file === file.frame) frozen = null;
           airChanged();
         }
         if (file === selectedFile) clearPdfPageCache();
@@ -2101,12 +2053,10 @@ async function consoleApp() {
     refreshFileControls();
   }
 
-  function releaseFile(file) {
-    if (file.document) {
-      file.document.then((documentProxy) => {
-        clearPdfPageCache(documentProxy);
-        return documentProxy.destroy();
-      }).catch(() => {});
+  function updatePublishedFile(file) {
+    if (linked && published?.mode === 'files' && publishedFile === file) {
+      published = { ...published, file: file.frame };
+      airChanged();
     }
   }
 
@@ -2140,38 +2090,12 @@ async function consoleApp() {
         if (stale()) return;
         file.source = new File([bytes], file.name, { type: file.type });
       }
-      if (file.kind === 'pdf') {
-        file.document ??= openPdf(file.source).catch((error) => {
-          file.document = null;
-          throw error;
-        });
-        const documentProxy = await file.document;
-        if (stale()) return;
-        page = Math.min(page, documentProxy.numPages);
-        const src = await renderPdfPage(documentProxy, page);
-        if (stale()) return;
-        file.page = page;
-        file.frame = { kind: 'pdf', name: file.name, src, page, pageCount: documentProxy.numPages, version: file.version ?? 1 };
-      } else if (file.kind === 'markdown') {
-        const bytes = new Uint8Array(await file.source.arrayBuffer());
-        if (stale()) return;
-        const html = renderSafeMarkdown(decodeMarkdownBytes(bytes));
-        file.frame = { kind: 'markdown', key: file.localKey, name: file.name, html, scrollRatio: file.scrollRatio ?? 0, version: file.version ?? 1 };
-      } else {
-        const src = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(file.source);
-        });
-        if (stale()) return;
-        file.frame = { kind: 'image', name: file.name, src, version: file.version ?? 1 };
-      }
-      if (linked && published?.mode === 'files' && publishedFile === file) {
-        published = { ...published, file: file.frame };
-        airChanged();
-      }
-      if (desktop && files.includes(file)) save(false);
+      const frame = await buildFileFrame(file, page, stale);
+      if (stale()) return;
+      file.page = frame.page ?? 1;
+      file.frame = frame;
+      updatePublishedFile(file);
+      if (desktop) save(false);
     } catch (error) {
       if (stale()) return;
       console.warn('Unable to prepare projection file:', error);
@@ -2187,42 +2111,24 @@ async function consoleApp() {
     }
   }
 
-  async function addFiles(incoming) {
+  async function addFiles(incoming, owner) {
     let first = null;
     let skipped = false;
     let tooLarge = false;
     for (const source of incoming) {
-      const detected = detectLocalFileKind(source);
-      if (!detected) {
-        skipped = true;
+      if (meeting !== owner) return;
+      const { kind, type, payload, error } = await inspectFile(source, desktop);
+      if (error) {
+        if (error === 'size') tooLarge = true;
+        else skipped = true;
         continue;
       }
-      const maxBytes = detected.kind === 'markdown' ? MAX_MARKDOWN_BYTES : MAX_ATTACHMENT_BYTES;
-      if (source.size <= 0 || source.size > maxBytes) {
-        tooLarge = true;
-        continue;
-      }
-      const rawBytes = detected.kind === 'markdown'
-        ? new Uint8Array(await source.arrayBuffer())
-        : new Uint8Array(await source.slice(0, 16).arrayBuffer());
-      if (!matchesMagic(rawBytes, detected.type, detected.kind)) {
-        skipped = true;
-        continue;
-      }
-      const payload = desktop
-        ? (detected.kind === 'markdown' ? rawBytes : new Uint8Array(await source.arrayBuffer()))
-        : null;
+      if (meeting !== owner) return;
       const id = desktop ? await desktop.putAttachment(payload) : null;
+      if (meeting !== owner) return;
       const file = {
-        id,
-        localKey: crypto.randomUUID(),
-        name: source.name,
-        source,
-        type: detected.type,
-        kind: detected.kind,
-        page: 1,
-        scrollRatio: 0,
-        version: 1,
+        id, localKey: crypto.randomUUID(), name: source.name, source, type, kind,
+        page: 1, scrollRatio: 0, version: 1,
       };
       files.push(file);
       first ??= file;
@@ -2230,12 +2136,13 @@ async function consoleApp() {
     }
     if (tooLarge) report('单个文件不能超过允许上限（PDF/图片 100 MB，Markdown 10 MB）。', true);
     else report(skipped ? '请选择有效的 PDF、Markdown (.md) 或支持的图片格式。' : '', skipped);
-    if (first) selectFile(first);
+    if (first && files.includes(first)) selectFile(first);
   }
 
   function queueFiles(incoming) {
     const chosen = [...incoming];
-    fileWrites = fileWrites.then(() => addFiles(chosen)).catch((error) => {
+    const owner = meeting;
+    fileWrites = fileWrites.then(() => addFiles(chosen, owner)).catch((error) => {
       renderFiles();
       reportDocumentError(error);
     });
@@ -2295,6 +2202,32 @@ async function consoleApp() {
     renderFiles();
   }
 
+  function resetEditor(nextMeeting) {
+    meeting = nextMeeting;
+    viewedRound = undefined;
+    editingSpeakerIndex = null;
+    draggingSpeakerIndex = null;
+    editingVote = null;
+    replaceTargetFile = null;
+    timerSearch = '';
+    speakerListSearch = '';
+    fileSearch = '';
+    for (const id of ['timer-search', 'speaker-list-search', 'file-search', 'speaker-name', 'seat-name', 'seat-bulk-names']) {
+      byId(id).value = '';
+    }
+    seatEditor.open = false;
+    byId('timer-expired-notice').textContent = '';
+    byId('speech-settings').open = false;
+    voteDialog.close();
+    addSpeakerAC.close();
+    stopRollCall();
+    clearPdfPageCache();
+    files.forEach(releaseFile);
+    files.length = 0;
+    selectedFile = null;
+    publishedFile = null;
+  }
+
   const importInput = byId('import-file');
   byId('import').addEventListener('click', () => {
     byId('browser-files').open = false;
@@ -2310,24 +2243,10 @@ async function consoleApp() {
       }
       const next = readMeeting(JSON.parse(await file.text()));
       if (!window.confirm('导入会替换当前会议。继续导入？')) return;
-      meeting = next;
+      resetEditor(next);
       linked = false;
-      viewedRound = undefined;
-      editingSpeakerIndex = null;
-      timerSearch = '';
-      speakerListSearch = '';
-      fileSearch = '';
-      byId('timer-search').value = '';
-      byId('speaker-list-search').value = '';
-      byId('file-search').value = '';
-      clearPdfPageCache();
-      files.forEach(releaseFile);
-      files.splice(0, files.length);
-      selectedFile = null;
-      publishedFile = null;
       if (published?.mode === 'files') published = null;
       if (frozen?.mode === 'files') frozen = null;
-      stopRollCall();
       refreshEditor();
       selectMode(mode);
       meetingChanged();
@@ -2428,19 +2347,9 @@ async function consoleApp() {
 
   function useDraft(value) {
     const draft = value?.draft;
-    meeting = draft ? readMeeting(draft.meeting) : initialMeeting();
-    viewedRound = undefined;
-    editingSpeakerIndex = null;
-    timerSearch = '';
-    speakerListSearch = '';
-    fileSearch = '';
-    byId('timer-search').value = '';
-    byId('speaker-list-search').value = '';
-    byId('file-search').value = '';
+    resetEditor(draft ? readMeeting(draft.meeting) : initialMeeting());
     dirty = Boolean(value?.dirty);
     editCount = 0;
-    clearPdfPageCache();
-    files.forEach(releaseFile);
     const nextFiles = (draft?.files ?? []).map((file) => ({
       ...file,
       localKey: crypto.randomUUID(),
@@ -2448,11 +2357,8 @@ async function consoleApp() {
       scrollRatio: 0,
       version: 1,
     }));
-    files.splice(0, files.length, ...nextFiles);
-    selectedFile = null;
-    stopRollCall();
-    byId('clear-projector').disabled = false;
-    byId('clear-projector').click();
+    files.push(...nextFiles);
+    clearProjection();
     refreshEditor();
     selectMode(draft?.mode ?? 'cover', false);
     const selected = files.find(({ id }) => id === draft?.selected);

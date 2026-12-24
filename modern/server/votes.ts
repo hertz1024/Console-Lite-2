@@ -174,6 +174,22 @@ export function castVote(votes: Vote[], command: CastVote, seatId: string | null
   return votes.map((item) => item.id === vote.id ? { ...vote, rounds: [...vote.rounds.slice(0, -1), updated] } : item);
 }
 
+// 唱票指令按名称定位。点名表删除席位后，表决仍保留原名单，改名或续轮时必须单独检查。
+function requireUniqueParticipants(names: string[]) {
+  if (new Set(names).size !== names.length) {
+    throw new AppError(409, 'VOTE_PARTICIPANT_NAME_TAKEN', '表决名单中已有同名席位，请更换席位名称。');
+  }
+}
+
+// 旧版轮次共用表决的名单。覆盖名单前固定各轮的历史快照。
+function snapshotRounds(vote: Vote, rounds: Round[]): Round[] {
+  return rounds.map((round) => round.participants ? round : {
+    ...round,
+    participants: vote.participants.slice(),
+    ...(vote.participantIds ? { participantIds: vote.participantIds.slice() } : {}),
+  });
+}
+
 export function renameVoteParticipant(votes: Vote[], seatId: string, newName: string): Vote[] {
   let changed = false;
   const updated = votes.map((vote) => {
@@ -186,23 +202,17 @@ export function renameVoteParticipant(votes: Vote[], seatId: string, newName: st
     if (index < 0 || participants[index] === newName) return vote;
     changed = true;
     const nextParticipants = participants.with(index, newName);
-    const priorRounds = vote.rounds.slice(0, -1).map((round) =>
-      round.participants ? round : {
-        ...round,
-        participants: vote.participants.slice(),
-        ...(vote.participantIds ? { participantIds: vote.participantIds.slice() } : {}),
-      },
-    );
+    requireUniqueParticipants(nextParticipants);
+    const priorRounds = snapshotRounds(vote, vote.rounds.slice(0, -1));
     const nextRound: Round = {
       ...latest,
       participants: nextParticipants,
-      ...(participantIds ? { participantIds: participantIds.slice() } : {}),
+      participantIds: participantIds.slice(),
     };
     return {
       ...vote,
-      participants: vote.participants.length === nextParticipants.length
-        ? vote.participants.with(index, newName)
-        : nextParticipants,
+      participants: nextParticipants,
+      participantIds,
       rounds: [...priorRounds, nextRound],
     };
   });
@@ -246,14 +256,8 @@ export function applyVoteCommand(
       })
       : presentSeats.map((seat) => seat.name);
     if (!participants.length) throw new AppError(409, 'VOTE_NO_ATTENDEES', '请先在席位页完成点名。');
-    // 懒回填旧版本未记录轮次快照的历史轮次，防止后续轮次改名回溯污染历史。
-    const backfilledRounds = vote.rounds.map((round) =>
-      round.participants ? round : {
-        ...round,
-        participants: vote.participants.slice(),
-        ...(vote.participantIds ? { participantIds: vote.participantIds.slice() } : {}),
-      },
-    );
+    requireUniqueParticipants(participants);
+    const backfilledRounds = snapshotRounds(vote, vote.rounds);
     const participantStatuses: ParticipantVotingStatus[] | undefined = latest
       ? latest.participantStatuses?.slice()
       : (presentSeats.some((seat) => seat.status === 'voting')
@@ -280,13 +284,15 @@ export function applyVoteCommand(
       updated = { ...vote, rounds: [...vote.rounds.slice(0, -1), { ...latest, closed: true }] };
     } else {
       if (vote.method === 'electronic') throw new AppError(403, 'ELECTRONIC_BALLOT_REQUIRED', '本轮由代表席位终端提交选票。');
-      const index = roundParticipants(vote, latest).indexOf(command.seat);
+      const participants = roundParticipants(vote, latest);
+      const index = participants.indexOf(command.seat);
       if (index === -1) throw new AppError(404, 'VOTE_SEAT_NOT_FOUND', '此席位不在本项表决名单内。');
+      requireUniqueParticipants(participants);
       if (command.ballot === 'abstain' && !canParticipantAbstain(latest.participantStatuses?.[index])) {
         throw new AppError(409, 'ABSTAIN_NOT_ALLOWED', '出席并投票的席位不得弃权。');
       }
       if (latest.ballots[index] === command.ballot) return votes;
-      const recorded = latest.ballots.map((ballot, slot) => slot === index ? command.ballot : ballot);
+      const recorded = latest.ballots.with(index, command.ballot);
       updated = { ...vote, rounds: [...vote.rounds.slice(0, -1), { ...latest, ballots: recorded }] };
     }
   }

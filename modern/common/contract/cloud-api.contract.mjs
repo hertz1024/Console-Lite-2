@@ -177,12 +177,14 @@ export async function runCloudApiContractTests(baseUrl, options = {}) {
   assert.equal(lateCast.status, 409);
 
   // 8. 附件上传、魔数拒绝、原地替换、安全头、ETag 304 与下载
-  const fakePng = await fetch(`${baseUrl}/api/meetings/${meetingId}/files?name=${encodeURIComponent('bad.png')}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'image/png', Origin: origin, Cookie: ownerCookie },
-    body: Buffer.from('not-a-png'),
-  });
-  assert.equal(fakePng.status, 400);
+  for (const body of [Buffer.from('not-a-png'), Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')]) {
+    const fakePng = await fetch(`${baseUrl}/api/meetings/${meetingId}/files?name=bad.png`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png', Origin: origin, Cookie: ownerCookie },
+      body,
+    });
+    assert.equal(fakePng.status, 400, `[${label}] invalid or truncated PNG must be rejected`);
+  }
 
   const mdUpload = await fetch(`${baseUrl}/api/meetings/${meetingId}/files?name=${encodeURIComponent('draft.md')}`, {
     method: 'POST',
@@ -294,9 +296,32 @@ export async function runCloudApiContractTests(baseUrl, options = {}) {
   assert.equal(forbidAbstainRc.status, 409);
   assert.equal(forbidAbstainRc.payload.error.code, 'ABSTAIN_NOT_ALLOWED');
   fsRev = (await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.record', voteId: fsRcVoteId, round: 1, seat: '乙国', ballot: 'abstain' })).payload.snapshot.revision;
+  // 从点名表移除席位后，已开启的唱票名单仍保留其名称和选票。
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, {
+    type: 'seats.replace', rosterRevision: fsRes.payload.snapshot.rosterRevision, names: ['甲国', '丙国', '丁国'],
+  });
+  fsRev = fsRes.payload.snapshot.revision;
+  const renameA = { type: 'seats.rename', seatId: seatA.id, name: '乙国' };
+  const conflict = await fsCmd(fsOwnerCookie, fsRev, renameA);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.payload.error.code, 'VOTE_PARTICIPANT_NAME_TAKEN');
   fsRes = await fsCmd(fsOwnerCookie, fsRev, { type: 'votes.close', voteId: fsRcVoteId, round: 1 });
   assert.equal(fsRes.status, 200);
   assert.equal(fsRes.payload.snapshot.votes[1].rounds[0].target, 2, `[${label}] present-two-thirds target must be ceil(2*2/3)=2`);
+
+  // 封票后允许改名，但续轮按 ID 更新名称时仍须保证每席可单独计票。
+  fsRev = (await fsCmd(fsOwnerCookie, fsRes.payload.snapshot.revision, renameA)).payload.snapshot.revision;
+  const nextRound = { type: 'votes.start', voteId: fsRcVoteId, allowExceed: true };
+  const duplicate = await fsCmd(fsOwnerCookie, fsRev, nextRound);
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.payload.error.code, 'VOTE_PARTICIPANT_NAME_TAKEN');
+  fsRev = (await fsCmd(fsOwnerCookie, fsRev, { ...renameA, name: '甲方' })).payload.snapshot.revision;
+  fsRes = await fsCmd(fsOwnerCookie, fsRev, nextRound);
+  assert.deepEqual(fsRes.payload.snapshot.votes[1].active.records.map(r => [r.name, r.ballot]), [
+    ['甲方', null], ['乙国', 'abstain'],
+  ]);
+  const firstRound = await fetch(`${baseUrl}/api/meetings/${fsId}/votes/${fsRcVoteId}/rounds/1`, { headers: { Cookie: fsOwnerCookie } });
+  assert.deepEqual((await firstRound.json()).records.map(r => r.name), ['甲国', '乙国']);
 
   const fsHtml = await (await fetch(`${baseUrl}/api/meetings/${fsId}/record/meeting.html`, { headers: { Cookie: fsOwnerCookie } })).text();
   assert.match(fsHtml, /出席并投票/);

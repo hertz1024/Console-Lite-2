@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import type { Pool, PoolClient } from 'pg';
 import { transaction } from './database.js';
 import { AppError } from './errors.js';
-import { matchesFileMagic, normalizeUploadMimeType, type MeetingFileKind } from './files.js';
+import { fileProbeBytes, invalidFileType, matchesFileMagic, normalizeUploadMimeType, type MeetingFileKind } from './files.js';
 
 // PostgreSQL Large Object 读写标志与分块大小（64 KiB），保持单次上传/下载常数内存占用。
 const INV_WRITE = 0x00020000;
@@ -67,8 +67,7 @@ export async function streamUploadToLargeObject(
   return transaction(pool, async (client) => {
     const { oid, fd } = await createAndOpenWrite(client);
     let sizeBytes = 0;
-    let magicChecked = kind === 'markdown';
-    const headChunks: Buffer[] = [];
+    const head = Buffer.alloc(fileProbeBytes);
     let headLen = 0;
     const utf8Decoder = kind === 'markdown' ? new TextDecoder('utf-8', { fatal: true }) : null;
 
@@ -85,48 +84,30 @@ export async function streamUploadToLargeObject(
         );
       }
 
-      if (kind === 'markdown') {
-        if (chunk.includes(0)) {
-          throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
-        }
+      if (utf8Decoder) {
+        if (chunk.includes(0)) throw invalidFileType();
         try {
-          utf8Decoder!.decode(chunk, { stream: true });
+          utf8Decoder.decode(chunk, { stream: true });
         } catch {
-          throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
+          throw invalidFileType();
         }
-      } else if (!magicChecked) {
-        const needed = Math.min(chunk.length, 16 - headLen);
-        if (needed > 0) {
-          headChunks.push(chunk.subarray(0, needed));
-          headLen += needed;
-        }
-        if (headLen >= 16) {
-          const head = headChunks.length === 1 ? headChunks[0]! : Buffer.concat(headChunks, headLen);
-          if (!matchesFileMagic(head, mimeType)) {
-            throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
-          }
-          magicChecked = true;
-          headChunks.length = 0;
-        }
+      } else if (headLen < head.length) {
+        headLen += chunk.copy(head, headLen);
+        if (headLen === head.length && !matchesFileMagic(head, mimeType)) throw invalidFileType();
       }
 
       await writeChunked(client, fd, chunk);
     }
 
-    if (sizeBytes === 0) {
-      throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
-    }
-    if (kind === 'markdown') {
+    if (sizeBytes === 0) throw invalidFileType();
+    if (utf8Decoder) {
       try {
-        utf8Decoder!.decode();
+        utf8Decoder.decode();
       } catch {
-        throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
+        throw invalidFileType();
       }
-    } else if (!magicChecked) {
-      const head = headChunks.length === 1 ? headChunks[0]! : Buffer.concat(headChunks, headLen);
-      if (!matchesFileMagic(head, mimeType)) {
-        throw new AppError(400, 'INVALID_FILE_TYPE', '仅支持有效的 PDF、Markdown (.md) 或 PNG／JPEG／GIF／WebP 图片。');
-      }
+    } else if (headLen < head.length && !matchesFileMagic(head.subarray(0, headLen), mimeType)) {
+      throw invalidFileType();
     }
 
     await client.query('select lo_close($1::int)', [fd]);

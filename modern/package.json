@@ -32,7 +32,7 @@
     "test:cloud-launcher": "node --test cloud-desktop/helpers.test.mjs && node cloud-desktop/launcher-smoke.mjs",
     "test:cloudflare": "npm run test --prefix cloudflare",
     "test:local": "node --test local/model.test.js && node local/smoke.mjs",
-    "build": "node -e \"import('node:child_process').then(async({spawn})=>{const children=[];let first=0;const stop=(sig='SIGTERM')=>{for(const ch of children){if(ch.exitCode===null&&ch.signalCode===null){try{ch.kill(sig)}catch{}}}};for(const sig of ['SIGINT','SIGTERM']){process.on(sig,()=>{first||=sig==='SIGINT'?130:143;stop(sig)})}const run=(a)=>new Promise((r)=>{const ch=spawn(process.execPath,a,{stdio:'inherit',windowsHide:true});children.push(ch);const done=(c)=>{if(c&&!first){first=c;stop()}r(c)};ch.on('error',()=>done(1));ch.on('close',(c)=>done(c??1))});await Promise.all([run(['node_modules/vite/bin/vite.js','build']),run(['local/build.mjs']),run(['scripts/build-server.mjs'])]);if(first)process.exitCode=first})\"",
+    "build": "node scripts/build.mjs",
     "build:cloud": "vite build",
     "build:server": "node scripts/build-server.mjs",
     "build:local": "node local/build.mjs",

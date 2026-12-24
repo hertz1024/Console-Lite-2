@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { countdownRemaining } from '../../common/format.js'
 import type { Timer } from './api'
 import { formatClock } from './speech'
 
@@ -9,9 +10,7 @@ const props = defineProps<{
   projection?: boolean
 }>()
 
-const remaining = computed(() => Math.max(0, props.timer.deadlineMs === null
-  ? props.timer.remainingMs
-  : props.timer.deadlineMs - props.now))
+const remaining = computed(() => countdownRemaining(props.timer.remainingMs, props.timer.deadlineMs, props.now))
 const state = computed(() => {
   if (remaining.value === 0) return '时间到'
   if (props.timer.deadlineMs !== null) return '计时中'

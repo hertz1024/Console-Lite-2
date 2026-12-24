@@ -22,6 +22,7 @@ import { MeetingUpdates } from './updates.js';
 import { applyVoteCommand, castVote, getVoteFrame, renameVoteParticipant, type Vote, type VoteFrame } from './votes.js';
 
 const webOrigin = 'https://console.example';
+const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWNk+M9QzwAETAxQAAAXGAGCYUIVywAAAABJRU5ErkJggg==', 'base64');
 type RequestOptions = { cookie?: string; json?: unknown; method?: string; origin?: string; signal?: AbortSignal };
 type Access = { meetingId: string; snapshot: Snapshot };
 type OwnerAccess = { meetingId: string; recoveryKey: string; snapshot: ControlSnapshot };
@@ -1201,7 +1202,6 @@ test('meeting files enforce magic-byte checks, role isolation, immutable version
   await errorCode(await upload('empty.png', 'image/png', Buffer.alloc(0)), 400, 'INVALID_FILE_TYPE');
 
   const pdfBytes = testPdf();
-  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
   const pdfUpload = await json<{ file: MeetingFile; snapshot: ControlSnapshot }>(await upload('议程.pdf', 'application/pdf', pdfBytes, 2), 201);
   revision = pdfUpload.snapshot.revision;
   assert.equal(pdfUpload.file.kind, 'pdf');
@@ -2150,7 +2150,7 @@ test('multi-timers, speaker reorder/edit, markdown projection, file replace/down
   const wrongKindRes = await fetch(`${api}/api${path}/files/${uploadedMd.file.id}`, {
     method: 'PUT',
     headers: { cookie: owner, 'content-type': 'image/png' },
-    body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+    body: pngBytes,
   });
   await errorCode(wrongKindRes, 400, 'FILE_KIND_MISMATCH');
 

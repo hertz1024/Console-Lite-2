@@ -17,6 +17,8 @@ test('sanitizeFilename removes control chars, illegal Windows chars, trailing do
   assert.equal(sanitizeFilename('COM1'), '_COM1');
   assert.equal(sanitizeFilename('lpt9.txt'), '_lpt9.txt');
   assert.equal(sanitizeFilename('CON1'), 'CON1');
+  assert.equal(sanitizeFilename('𠮷野😀\ud800.txt'), '𠮷野😀.txt');
+  assert.equal(sanitizeFilename('𠮷'.repeat(121) + '.pdf'), '𠮷'.repeat(116) + '.pdf');
 });
 
 test('validateAttachmentBytes accepts valid Uint8Array slices and rejects invalid views or oversized buffers', () => {

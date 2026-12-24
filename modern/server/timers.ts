@@ -1,3 +1,4 @@
+import { countdownRemaining } from '../common/format.js';
 import { AppError } from './errors.js';
 
 export type Timer = {
@@ -37,7 +38,7 @@ export const defaultTimer: StandaloneTimer = {
 
 export function pauseTimer<T extends Timer>(timer: T, now: number): T {
   return timer.deadlineMs === null ? timer
-    : { ...timer, remainingMs: Math.max(0, timer.deadlineMs - now), deadlineMs: null };
+    : { ...timer, remainingMs: countdownRemaining(timer.remainingMs, timer.deadlineMs, now), deadlineMs: null };
 }
 
 export function normalizeTimers(timers: StandaloneTimer[] | null | undefined, draft: Timer): StandaloneTimer[] {

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
+import { Documents } from '../../desktop/documents.mjs';
 import { compressSnappySimple, uncompressSnappy } from './snappy.js';
 import { readLevelDb, readLevelDbJson } from './leveldb.js';
 import { extractTarToMap } from './tar.js';
@@ -224,7 +231,7 @@ test('extractTarToMap blocks path traversal and symlinks while supporting gzip',
   assert.deepEqual([...files.keys()], ['main.db/CURRENT']);
 });
 
-test('readLegacyTarBytes parses full conference and converts to modern v4 local draft', () => {
+function conferenceTar() {
   const confId = 'conf001';
   const mainWal = buildLogFile([
     buildWriteBatch(1, [
@@ -242,7 +249,10 @@ test('readLegacyTarBytes parses full conference and converts to modern v4 local 
   const badFileId = 'fbad1';
 
   const confSst = buildSSTable([
-    { key: 'seats', seq: 1, value: enc.encode(JSON.stringify([{ name: '中国', present: true }, { name: '法国', present: false }])) },
+    { key: 'seats', seq: 1, value: enc.encode(JSON.stringify([
+      { name: '中国', present: true }, { name: '法国', present: false },
+      { name: '代表𠮷' }, { name: '代表😀' }, { name: '代表\ud800' },
+    ])) },
     {
       key: 'timers',
       seq: 2,
@@ -277,7 +287,7 @@ test('readLegacyTarBytes parses full conference and converts to modern v4 local 
     },
   ], true);
 
-  const tar = buildTar([
+  return buildTar([
     { name: 'storage/main.db/000001.log', data: mainWal },
     { name: `storage/${confId}.db/CURRENT`, data: enc.encode('MANIFEST-000002\n') },
     { name: `storage/${confId}.db/MANIFEST-000002`, data: buildManifest(3, 4) },
@@ -285,11 +295,14 @@ test('readLegacyTarBytes parses full conference and converts to modern v4 local 
     { name: `storage/${confId}.files/${mdFileId}`, data: enc.encode('# 草案\n正文内容') },
     { name: `storage/${confId}.files/${badFileId}`, data: new Uint8Array([0x00, 0x01, 0x02]) },
   ]);
+}
 
-  const parsed = readLegacyTarBytes(tar);
+test('readLegacyTarBytes parses full conference and converts to modern v4 local draft', () => {
+  const parsed = readLegacyTarBytes(conferenceTar());
   assert.equal(parsed.conferences.length, 1);
   const conf = parsed.conferences[0];
   assert.equal(conf.name, '安全理事会');
+  assert.deepEqual(conf.seats.map(({ name }) => name), ['中国', '法国', '代表𠮷', '代表😀', '代表']);
   assert.equal(conf.timers.length, 2);
   assert.equal(conf.timers[0].left, 420);
   assert.equal(conf.speakerLists[0].eachLeftSeconds, 45);
@@ -310,6 +323,26 @@ test('readLegacyTarBytes parses full conference and converts to modern v4 local 
   assert.equal(draft.meeting.votes[0].rounds[0].closed, true);
   assert.equal(draft.attachments.length, 1);
   assert.equal(draft.attachments[0].type, 'text/markdown');
+});
+
+test('concurrent CLI imports preserve existing archives and both outputs reopen on desktop', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'console-lite-import-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = join(dir, 'source.tar');
+  const original = join(dir, '安全理事会.clmeeting');
+  await writeFile(source, conferenceTar());
+  await writeFile(original, '已编辑的会议');
+  const cli = fileURLToPath(new URL('cli.mjs', import.meta.url));
+  const run = () => promisify(execFile)(process.execPath, [cli, source, '--out', dir], { windowsHide: true });
+  await Promise.all([run(), run()]);
+  assert.equal(await readFile(original, 'utf8'), '已编辑的会议');
+  assert.deepEqual((await readdir(dir)).sort(), ['source.tar', '安全理事会-2.clmeeting', '安全理事会-3.clmeeting', '安全理事会.clmeeting']);
+  const documents = new Documents(join(dir, 'reader'));
+  for (const suffix of [2, 3]) {
+    const { draft } = await documents.open(join(dir, `安全理事会-${suffix}.clmeeting`));
+    assert.equal(draft.meeting.title, '安全理事会');
+    assert.equal((await documents.readAttachment(draft.selected)).toString(), '# 草案\n正文内容');
+  }
 });
 
 test('security hardening: blocks Snappy bomb, PAX UTF-8 paths, drive bypass, BM markdown and duplicate confId', async () => {

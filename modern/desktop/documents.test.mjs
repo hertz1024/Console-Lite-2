@@ -92,6 +92,12 @@ test('a failed streamed save leaves the existing file and removes the temporary 
   assert.deepEqual(await readFile(path), original);
   assert.equal(writer.filename, 'meeting.clmeeting');
   assert.deepEqual((await readdir(root)).sort(), ['app', 'meeting.clmeeting']);
+
+  await writeFile(join(writer.assets, first), Buffer.alloc(0));
+  await assert.rejects(writer.save({
+    ...draft, files: [{ id: first, name: 'file.png', type: 'image/png', page: 1 }],
+  }, path), /附件 file\.png 缺失/);
+  assert.deepEqual(await readFile(path), original);
 });
 
 test('newer recovery wins and an invalid import leaves the existing document intact', async (t) => {
@@ -154,7 +160,7 @@ test('open rolls back written attachments when a later attachment is missing or 
   const firstId = '11111111-1111-4111-8111-111111111111';
   const secondId = '22222222-2222-4222-8222-222222222222';
   const brokenPath = join(root, 'broken.clmeeting');
-  await writeFile(brokenPath, gzipSync(JSON.stringify({
+  const archive = {
     kind: 'console-lite-meeting',
     version: 1,
     meeting: initialMeeting(),
@@ -164,11 +170,14 @@ test('open rolls back written attachments when a later attachment is missing or 
       { id: firstId, name: 'ok.png', type: 'image/png', page: 1, data: Buffer.from('pngbytes').toString('base64') },
       { id: secondId, name: 'missing.pdf', type: 'application/pdf', page: 1, data: '' },
     ],
-  })));
-
-  await assert.rejects(store.open(brokenPath), /附件 missing\.pdf 缺失/);
-  assert.deepEqual(await readdir(store.assets), []);
-  assert.equal(store.filename, 'existing.clmeeting');
+  };
+  for (const data of ['', '!!!!', 'YWJjZA', 'YWJjZA==AAAA', 'YWJjZA-_', 'YR==']) {
+    archive.files[1].data = data;
+    await writeFile(brokenPath, gzipSync(JSON.stringify(archive)));
+    await assert.rejects(store.open(brokenPath), /附件 missing\.pdf (缺失|损坏)/, data);
+    assert.deepEqual(await readdir(store.assets), []);
+    assert.equal(store.filename, 'existing.clmeeting');
+  }
 });
 
 test('open rejects null attachment entries cleanly and enforces file size limits', async (t) => {

@@ -208,6 +208,18 @@ try {
   await publish();
   await projection.getByRole('img', { name: '主席台.png' }).waitFor();
   await projector.waitForFunction(() => document.querySelector('#projection img')?.naturalWidth > 0);
+  // 文件头合法但图像无法解码，不应覆盖原件或中断当前放映。
+  await operator.getByRole('button', { name: '替换 主席台.png' }).click();
+  await operator.locator('#replace-file-input').setInputFiles({
+    name: '损坏.png', mimeType: 'image/png', buffer: Buffer.from('89504e470d0a1a0a', 'hex'),
+  });
+  await operator.getByText('替换文件内容无效或已损坏。').waitFor();
+  const [originalImage] = await Promise.all([
+    operator.waitForEvent('download'),
+    operator.getByRole('button', { name: '保存 主席台.png' }).click(),
+  ]);
+  assert.ok((await readFile(await originalImage.path())).length > 8);
+  assert.ok(await projection.getByRole('img', { name: '主席台.png' }).evaluate((image) => image.naturalWidth > 0));
 
   await operator.locator('#stage-files').setInputFiles({ name: '委员会资料.pdf', mimeType: 'application/pdf', buffer: testPdf() });
   const pdfPage = (container, page) => container.getByRole('img', { name: `委员会资料.pdf 第 ${page} 页` });
