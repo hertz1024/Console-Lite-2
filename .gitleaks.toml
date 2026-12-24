@@ -1,4 +1,4 @@
-title = "Console Lite gitleaks configuration"
+title = "Console Lite 2 gitleaks configuration"
 
 [extend]
 useDefault = true

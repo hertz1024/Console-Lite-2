@@ -76,7 +76,7 @@ const app = createApp(pool, {
   },
 });
 const server = app.listen(port, HOST, () => {
-  console.log(`Console-Lite API listening on ${HOST}:${port}`);
+  console.log(`Console-Lite-2 API listening on ${HOST}:${port}`);
 });
 
 let shuttingDown = false;

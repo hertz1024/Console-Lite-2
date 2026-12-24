@@ -165,7 +165,7 @@ function renderStage(stage, scene) {
   let title = scene?.meeting ?? '';
   let glyph = null;
   if (!scene) {
-    body.append(element('p', 'Console Lite', 'stage-brand'));
+    body.append(element('p', 'Console Lite 2', 'stage-brand'));
   } else if (scene.mode === 'cover') {
     const heading = element('h2', scene.meeting);
     heading.dataset.long = String(scene.meeting.length > 24);
@@ -303,7 +303,7 @@ function projectorApp(token) {
   let revision = null;
   let lastReply = 0;
 
-  document.title = 'Console Lite · 投影';
+  document.title = 'Console Lite 2 · 投影';
   byId('projector').hidden = false;
   renderStage(stage, frame);
 
@@ -2257,7 +2257,7 @@ async function consoleApp() {
       importInput.value = '';
     }
   });
-  function safeExportBaseName(fallback = 'Console-Lite-Meeting') {
+  function safeExportBaseName(fallback = 'Console-Lite-2-Meeting') {
     const raw = typeof meeting.title === 'string' ? meeting.title : '';
     const wellFormed = typeof raw.toWellFormed === 'function' ? raw.toWellFormed() : raw;
     const cleaned = wellFormed
@@ -2325,7 +2325,7 @@ async function consoleApp() {
     const url = URL.createObjectURL(new Blob([serialized], { type: 'application/json' }));
     const link = element('a');
     link.href = url;
-    link.download = 'Console-Lite-Meeting.json';
+    link.download = 'Console-Lite-2-Meeting.json';
     document.body.append(link);
     link.click();
     link.remove();

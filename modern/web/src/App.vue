@@ -688,17 +688,17 @@ function batchInviteText(result: BatchInviteResult) {
 }
 
 function downloadBatchInvites(result: BatchInviteResult) {
-  const contents = `Console Lite 逐席独立邀请清单\n\n${batchInviteText(result)}\n`
+  const contents = `Console Lite 2 逐席独立邀请清单\n\n${batchInviteText(result)}\n`
   const url = URL.createObjectURL(new Blob([contents], { type: 'text/plain;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = 'console-lite-seat-invites.txt'
+  link.download = 'console-lite-2-seat-invites.txt'
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function downloadPrintablePasses(items: Invitation[], filename = 'console-lite-seat-passes.html') {
-  const activeTitle = control.value?.title || 'Console Lite'
+function downloadPrintablePasses(items: Invitation[], filename = 'console-lite-2-seat-passes.html') {
+  const activeTitle = control.value?.title || 'Console Lite 2'
   const html = seatInvitePrintHtml(
     activeTitle,
     items.map((item) => ({
@@ -792,11 +792,11 @@ async function copy(value: string, label: string) {
 }
 
 function downloadRecovery() {
-  const contents = `Console Lite 会议恢复凭据\n会议 ID：${meetingId.value}\n恢复密钥：${recoveryKey.value}\n`
+  const contents = `Console Lite 2 会议恢复凭据\n会议 ID：${meetingId.value}\n恢复密钥：${recoveryKey.value}\n`
   const url = URL.createObjectURL(new Blob([contents], { type: 'text/plain;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = 'console-lite-recovery.txt'
+  link.download = 'console-lite-2-recovery.txt'
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
@@ -1215,7 +1215,7 @@ onUnmounted(() => {
             </div>
             <div class="actions">
               <button class="button button--primary" @click="copy(invitationUrl, '邀请链接')">复制链接</button>
-              <button class="button" type="button" @click="downloadPrintablePasses([invitation], 'console-lite-invite-pass.html')">下载入场单</button>
+              <button class="button" type="button" @click="downloadPrintablePasses([invitation], 'console-lite-2-invite-pass.html')">下载入场单</button>
               <button v-if="venueClient && invitation.role === 'projector'" class="button" @click="openVenueProjector">打开会场投影</button>
               <button class="button button--quiet" @click="invitation = null">关闭</button>
             </div>
@@ -1283,7 +1283,7 @@ onUnmounted(() => {
     </footer>
 
     <main v-else class="entry">
-      <div class="brand">Console Lite</div>
+      <div class="brand">Console Lite 2</div>
       <section class="entry-panel">
         <template v-if="meetingId">
           <h1>正在连接会议</h1>

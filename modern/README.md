@@ -1,6 +1,6 @@
-# Console Lite 工程与命令参考
+# Console Lite 2 工程与命令参考
 
-本文档提供 Console Lite 各端（本地桌面版、便携单文件 HTML、独立云端客户端及双云端后端）的构建、配置、运行与测试说明。产品总览与快速下载请见仓库根目录 [README.md](../README.md)。
+本文档提供 Console Lite 2 各端（本地桌面版、便携单文件 HTML、独立云端客户端及双云端后端）的构建、配置、运行与测试说明。产品总览与快速下载请见仓库根目录 [README.md](../README.md)。
 
 2019 年原始 Electron 3 + Vue 2 源码归档于 `legacy` 分支，仅供历史参考；当前版本不再提供旧版兼容与归档导入。
 
@@ -30,13 +30,13 @@ npm run start:desktop
 
 ## 便携 HTML
 
-运行 `npm run build:local` 生成 `dist/local/Console-Lite-Local.html`。用 Chrome 或 Edge 打开。底栏、名单和投影与桌面版共用同一界面。用右上角「会议文件」导入导出 JSON，并可直接导出离线 HTML 会议记录与整场逐席 CSV；投票页支持导出已封票单轮 CSV。PDF、Markdown (`.md`) 和图片单独保留。
+运行 `npm run build:local` 生成 `dist/local/Console-Lite-2-Local.html`。用 Chrome 或 Edge 打开。底栏、名单和投影与桌面版共用同一界面。用右上角「会议文件」导入导出 JSON，并可直接导出离线 HTML 会议记录与整场逐席 CSV；投票页支持导出已封票单轮 CSV。PDF、Markdown (`.md`) 和图片单独保留。
 
 便携 HTML 与桌面版均支持离线放映 PDF、Markdown (`.md`) 与图片。
 
 ## 独立云端客户端与双云端后端
 
-Windows 解压云端包后运行 `Console Lite Cloud.exe`。macOS 使用 `Console Lite Cloud.app`。两套应用使用不同的程序标识和数据目录。进入云端连接窗后填入服务器地址或会议邀请链接。**云端服务端必须部署在独立根域名或根路径（`/`）下**，客户端会拒绝非根路径连接地址与跨域重定向，以确保邀请链接与本地会话边界安全。
+Windows 解压云端包后运行 `Console Lite 2 Cloud.exe`。macOS 使用 `Console Lite 2 Cloud.app`。两套应用使用不同的程序标识和数据目录。进入云端连接窗后填入服务器地址或会议邀请链接。**云端服务端必须部署在独立根域名或根路径（`/`）下**，客户端会拒绝非根路径连接地址与跨域重定向，以确保邀请链接与本地会话边界安全。
 
 云端提供两套共用前端与领域规则的服务端实现（前端按 `/api/health` 自动协商实时通道）：
 

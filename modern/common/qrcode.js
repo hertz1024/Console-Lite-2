@@ -1,7 +1,7 @@
 /**
  * 零依赖纯 JavaScript ISO/IEC 18004 QR Code Model 2 编码器（Byte 模式，UTF-8）。
  * 支持 Version 1–15（纠错等级 L / M），最高可编码 520 字节（EC-L）或 412 字节（EC-M），
- * 足以离线编码任意长度的 Console Lite 会议邀请链接并输出严格 CSP 安全的纯矢量 SVG。
+ * 足以离线编码任意长度的 Console Lite 2 会议邀请链接并输出严格 CSP 安全的纯矢量 SVG。
  */
 
 const GF_EXP = new Uint8Array(512);

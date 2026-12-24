@@ -200,7 +200,7 @@ export class Documents {
       this.path = null;
       return { draft: { meeting, mode: 'cover', files: [], selected: null }, filename: null, dirty: true };
     }
-    if (content.version !== 1) throw new Error('此会议文件需要更新的 Console Lite。');
+    if (content.version !== 1) throw new Error('此会议文件需要更新的 Console Lite 2。');
     const draft = readSnapshot(content);
     await this.#withAttachments(async (put) => {
       for (const [index, attachment] of draft.files.entries()) {

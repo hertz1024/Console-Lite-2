@@ -1,9 +1,9 @@
 <div align="center">
-  <img src="images/icon_256x256.png" width="96" height="96" alt="Console Lite Logo" />
-  <h1>Console Lite</h1>
+  <img src="images/icon_256x256.png" width="96" height="96" alt="Console Lite 2 Logo" />
+  <h1>Console Lite 2</h1>
   <p><strong>面向模拟联合国会议的极简主席台、会场投影与电子表决系统</strong></p>
   <p>
-    <a href="https://github.com/hertz1024/Console-Lite/releases/tag/v2.1.0"><img alt="Release v2.1.0" src="https://img.shields.io/badge/release-v2.1.0-111827?style=flat-square" /></a>
+    <a href="https://github.com/hertz1024/Console-Lite-2/releases/tag/v2.1.0"><img alt="Release v2.1.0" src="https://img.shields.io/badge/release-v2.1.0-111827?style=flat-square" /></a>
     <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" /></a>
     <img alt="Node.js 24+" src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" />
     <img alt="Electron 45" src="https://img.shields.io/badge/electron-45.8-47848f?style=flat-square&logo=electron&logoColor=white" />
@@ -22,7 +22,7 @@
 
 ---
 
-Console Lite 延续经典模拟联合国主席台的极简白底设计语言、单页工作区与底部常驻状态栏，提供**云端联机协作（无账户）**、**本地独立桌面应用**与**免安装便携 HTML** 三种形态。界面与会场投影均随窗口可用宽高自适应缩放，兼顾笔记本控屏、竖屏终端与 1080p / 4K 大屏投影。
+Console Lite 2 延续经典模拟联合国主席台的极简白底设计语言、单页工作区与底部常驻状态栏，提供**云端联机协作（无账户）**、**本地独立桌面应用**与**免安装便携 HTML** 三种形态。界面与会场投影均随窗口可用宽高自适应缩放，兼顾笔记本控屏、竖屏终端与 1080p / 4K 大屏投影。
 
 - **准备与播出分离**：主席可提前编辑名单、准备下一份资料或新一轮表决；仅在明确发布后切换现场投影画面。已发布的计时器、发言名单与资料随现场操作实时同步。
 - **零注册门槛**：云端版无需邮箱、手机号或账号体系，创建委员会即获管理权，并通过一次性链接／二维码向协作者、代表席位与投影端独立授权。
@@ -30,15 +30,15 @@ Console Lite 延续经典模拟联合国主席台的极简白底设计语言、�
 
 ## 版本形态与下载
 
-前往 [**Releases**](https://github.com/hertz1024/Console-Lite/releases/latest) 获取 Windows x64、macOS Apple Silicon 与 macOS Intel 发行包及 `SHA256SUMS.txt` 校验清单；云端版也可直接通过浏览器访问官方实例。
+前往 [**Releases**](https://github.com/hertz1024/Console-Lite-2/releases/latest) 获取 Windows x64、macOS Apple Silicon 与 macOS Intel 发行包及 `SHA256SUMS.txt` 校验清单；云端版也可直接通过浏览器访问官方实例。
 
 | 形态 | 交付物 | 适用场景 | 入口 / 说明 |
 | --- | --- | --- | --- |
-| **Console Lite Cloud**<br>云端联机版 | 独立桌面客户端（`.exe` / `.dmg` / `.zip`）+ Web 端 | 主席团多设备协作、代表席位电子记名表决、大会场实时联动 | [在线体验](https://console.hertzmun.xyz) · [无账户架构](docs/CLOUD-ACCOUNTLESS.md) |
-| **Console Lite**<br>本地桌面版 | Windows / macOS 桌面应用（`.exe` 安装包支持 `.clmeeting` 关联 / `.dmg` / `.zip`） | 单机线下主持、无网络环境演示、完整保存会议文件与附件、扩展屏独立投影 | [本地形态说明](docs/LOCAL-PRESENTATION.md) |
-| **便携离线版** | 单文件 `Console-Lite-Local.html` | 无需安装、双击浏览器即用的临时会议演示（支持离线 PDF / Markdown / 图片放映） | [Releases 下载](https://github.com/hertz1024/Console-Lite/releases/latest) |
+| **Console Lite 2 Cloud**<br>云端联机版 | 独立桌面客户端（`.exe` / `.dmg` / `.zip`）+ Web 端 | 主席团多设备协作、代表席位电子记名表决、大会场实时联动 | [在线体验](https://console.hertzmun.xyz) · [无账户架构](docs/CLOUD-ACCOUNTLESS.md) |
+| **Console Lite 2**<br>本地桌面版 | Windows / macOS 桌面应用（`.exe` 安装包支持 `.clmeeting` 关联 / `.dmg` / `.zip`） | 单机线下主持、无网络环境演示、完整保存会议文件与附件、扩展屏独立投影 | [本地形态说明](docs/LOCAL-PRESENTATION.md) |
+| **便携离线版** | 单文件 `Console-Lite-2-Local.html` | 无需安装、双击浏览器即用的临时会议演示（支持离线 PDF / Markdown / 图片放映） | [Releases 下载](https://github.com/hertz1024/Console-Lite-2/releases/latest) |
 
-> **首次打开提示**：当前开源发布产物暂未接入商业代码签名与 Apple 公证。Windows 如出现 SmartScreen 提示，点击「更多信息 → 仍要运行」；macOS 将应用拖入「应用程序」后，如遇 Gatekeeper 拦截，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -dr com.apple.quarantine "/Applications/Console Lite.app"`（云端版替换为 `Console Lite Cloud.app`）。
+> **首次打开提示**：当前开源发布产物暂未接入商业代码签名与 Apple 公证。Windows 如出现 SmartScreen 提示，点击「更多信息 → 仍要运行」；macOS 将应用拖入「应用程序」后，如遇 Gatekeeper 拦截，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -dr com.apple.quarantine "/Applications/Console Lite 2.app"`（云端版替换为 `Console Lite 2 Cloud.app`）。
 
 ## 核心特性
 
@@ -69,7 +69,7 @@ Console Lite 延续经典模拟联合国主席台的极简白底设计语言、�
 
 ### 本地版与云端版边界对照
 
-| 维度 | Console Lite（本地桌面 / 便携 HTML） | Console Lite Cloud（云端联机） |
+| 维度 | Console Lite 2（本地桌面 / 便携 HTML） | Console Lite 2 Cloud（云端联机） |
 | --- | --- | --- |
 | 席位上限 | 500 席 | 200 席 |
 | 附件大小上限 | PDF / 图片 100 MB，Markdown 10 MB | PDF / 图片 20 MB，Markdown 2 MB（每场最多 40 份 / 总计 100 MB） |
@@ -83,9 +83,9 @@ Console Lite 延续经典模拟联合国主席台的极简白底设计语言、�
 flowchart TD
   subgraph Clients["客户端（统一极简主席台与自适应投影）"]
     Web["Web 浏览器端\n(Vue 3 + TypeScript + Vite 8)"]
-    CloudDesktop["Console Lite Cloud\n(独立 Electron 桌面端)"]
-    LocalDesktop["Console Lite\n(本地 Electron 桌面端)"]
-    Portable["Console-Lite-Local.html\n(零安装单文件)"]
+    CloudDesktop["Console Lite 2 Cloud\n(独立 Electron 桌面端)"]
+    LocalDesktop["Console Lite 2\n(本地 Electron 桌面端)"]
+    Portable["Console-Lite-2-Local.html\n(零安装单文件)"]
   end
 
   Common["共享领域与工具层 (modern/common/)\n时长 · 四态出席与计票 · 拼音 Trie · 安全 Markdown\nSVG 二维码 · 导出模板 · 文件签名 · 流式归档"]
@@ -135,7 +135,7 @@ npm run start:desktop
 ```sh
 cd modern
 npm run build:local
-# 用 Chrome 或 Edge 打开 modern/dist/local/Console-Lite-Local.html
+# 用 Chrome 或 Edge 打开 modern/dist/local/Console-Lite-2-Local.html
 ```
 
 ### 3. 部署 Cloudflare 边缘云端（推荐）
@@ -179,7 +179,7 @@ npm start
 ## 仓库结构
 
 ```text
-Console-Lite/
+Console-Lite-2/
 ├── modern/
 │   ├── common/          # 跨端共享纯模块与 API 契约测试
 │   ├── web/             # 云端 Web 前端（Vue 3 + TypeScript + Vite 8）
@@ -212,7 +212,7 @@ Console-Lite/
 
 ## 历史版本
 
-2019 年原始 Electron 3 + Vue 2 版本源码归档于 [`legacy`](https://github.com/hertz1024/Console-Lite/tree/legacy) 分支，仅供历史参考；当前版本不再提供旧版数据兼容与归档导入。
+2019 年原始 Electron 3 + Vue 2 版本源码归档于 [`legacy`](https://github.com/hertz1024/Console-Lite-2/tree/legacy) 分支，仅供历史参考；当前版本不再提供旧版数据兼容与归档导入。
 
 ## 许可证
 

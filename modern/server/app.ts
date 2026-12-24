@@ -411,25 +411,25 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
     const voteId = id.parse(request.params.voteId);
     const round = voteRoundNumber.parse(Number(request.params.round));
     const record = await readRoundRecord(pool, meetingId, requireToken(request), voteId, round);
-    response.attachment(`console-lite-${voteId.slice(0, 8)}-round-${round}.csv`).send(ballotCsv(record.title, [record.round]));
+    response.attachment(`console-lite-2-${voteId.slice(0, 8)}-round-${round}.csv`).send(ballotCsv(record.title, [record.round]));
   });
 
   app.get('/api/meetings/:id/record/ballots.csv', async (request, response) => {
     const meetingId = id.parse(request.params.id);
     const record = await readMeetingRecord(pool, meetingId, requireToken(request));
-    response.attachment(`console-lite-${meetingId.slice(0, 8)}-ballots.csv`).send(ballotCsv(record.title, record.rounds));
+    response.attachment(`console-lite-2-${meetingId.slice(0, 8)}-ballots.csv`).send(ballotCsv(record.title, record.rounds));
   });
 
   app.get('/api/meetings/:id/record/meeting.html', async (request, response) => {
     const meetingId = id.parse(request.params.id);
     const record = await readMeetingRecord(pool, meetingId, requireToken(request));
-    response.attachment(`console-lite-${meetingId.slice(0, 8)}-record.html`).send(meetingRecordHtml(record));
+    response.attachment(`console-lite-2-${meetingId.slice(0, 8)}-record.html`).send(meetingRecordHtml(record));
   });
 
   app.get('/api/meetings/:id/record/backup.json', async (request, response) => {
     const meetingId = id.parse(request.params.id);
     const backup = await readMeetingBackup(pool, meetingId, requireToken(request));
-    response.attachment(`console-lite-${meetingId.slice(0, 8)}-backup.json`).json(backup);
+    response.attachment(`console-lite-2-${meetingId.slice(0, 8)}-backup.json`).json(backup);
   });
 
   const parseDeclaredLength = (request: Request): number | undefined => {

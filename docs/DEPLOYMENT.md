@@ -1,6 +1,6 @@
 # 部署与发布指南
 
-本文档说明 Console Lite Cloud 的双后端生产部署方式，以及桌面客户端跨平台打包与 GitHub Releases 自动化发布机制。
+本文档说明 Console Lite 2 Cloud 的双后端生产部署方式，以及桌面客户端跨平台打包与 GitHub Releases 自动化发布机制。
 
 ## 一、Cloudflare 边缘后端部署（推荐）
 
@@ -34,7 +34,7 @@ npm run deploy
 - **自定义域名与源校验**：在 `modern/cloudflare/cloudflare.config.ts` 中配置 `worker.domains` 与 `WEB_ORIGIN`（HTTPS 自动启用 `Secure` Cookie）。云端服务端必须部署在独立根路径（`/`）下。
 - **自动数据回收**：在 `cloudflare.config.ts` 的 `worker.env` 中调整 `INACTIVE_RETENTION_DAYS`（默认 `30`）与 `ARCHIVED_RETENTION_DAYS`（默认 `14`）。每次会议写入都会顺延 DO Alarm，到期后自动清空 R2 对象并销毁 DO 存储。
 - **边缘 WAF 限流**：建议为公开 `POST` 入口（`/api/meetings`、`/api/invites/redeem`、`*/recover`）配置 Cloudflare `http_ratelimit` 规则。Free Plan 可合并为单条规则（例如 30 次 / 10 秒）；Pro 及以上计划可按接口拆分建会、恢复与兑换限流。
-- **客户端默认地址**：在 GitHub 仓库 `Settings → Variables` 中设置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>` 后，自动化发版构建的 `Console Lite Cloud` 桌面端会在首次启动时自动预填该地址（用户仍可随时切换至自建私服）。
+- **客户端默认地址**：在 GitHub 仓库 `Settings → Variables` 中设置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>` 后，自动化发版构建的 `Console Lite 2 Cloud` 桌面端会在首次启动时自动预填该地址（用户仍可随时切换至自建私服）。
 
 ## 二、Node.js + PostgreSQL 私有化部署
 
@@ -80,9 +80,9 @@ npm start
 
 每次发布产出 14 项资产（13 项交付文件 + `SHA256SUMS.txt`）：
 
-- **Console Lite（本地桌面版）**：Windows x64（`*-setup.exe` NSIS 免管理员安装包，自动注册 `.clmeeting` 关联 + 便携 `.zip`）、macOS Apple Silicon（`.dmg` + `.zip`）、macOS Intel（`.dmg` + `.zip`）
-- **Console Lite Cloud（云端联机版）**：Windows x64（`*-setup.exe` + `.zip`）、macOS Apple Silicon（`.dmg` + `.zip`）、macOS Intel（`.dmg` + `.zip`）
-- **便携单文件离线版**：`Console-Lite-Local.html`
+- **Console Lite 2（本地桌面版）**：Windows x64（`*-setup.exe` NSIS 免管理员安装包，自动注册 `.clmeeting` 关联 + 便携 `.zip`）、macOS Apple Silicon（`.dmg` + `.zip`）、macOS Intel（`.dmg` + `.zip`）
+- **Console Lite 2 Cloud（云端联机版）**：Windows x64（`*-setup.exe` + `.zip`）、macOS Apple Silicon（`.dmg` + `.zip`）、macOS Intel（`.dmg` + `.zip`）
+- **便携单文件离线版**：`Console-Lite-2-Local.html`
 - **校验清单**：`SHA256SUMS.txt`
 
 ### 3.3 安全熔丝与商业签名预留

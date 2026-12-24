@@ -100,7 +100,7 @@ watch(
           <span v-if="index === speakerList.currentIndex" class="sr-only">当前发言</span>
         </li>
       </ol>
-      <div v-else class="screen-brand">Console Lite</div>
+      <div v-else class="screen-brand">Console Lite 2</div>
     </div>
     <div v-if="committee" class="screen-footer">
       <div v-if="vote" class="screen-topic screen-topic--vote">

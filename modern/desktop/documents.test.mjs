@@ -120,12 +120,12 @@ test('newer recovery wins and an invalid import leaves the existing document int
 
   const bad = join(root, 'bad.json');
   await writeFile(bad, '{}');
-  await assert.rejects(resumed.open(bad), /Console Lite/);
+  await assert.rejects(resumed.open(bad), /Console Lite 2/);
   assert.equal(resumed.filename, 'current.clmeeting');
 
   const previous = join(root, 'old.json');
   await writeFile(previous, JSON.stringify({ ...draft.meeting, version: 1, title: '早期会议', voteTitle: '早期投票' }));
-  await assert.rejects(resumed.open(previous), /Console Lite/);
+  await assert.rejects(resumed.open(previous), /Console Lite 2/);
   assert.equal(resumed.filename, 'current.clmeeting');
 
   const portable = join(root, 'portable-v4.json');

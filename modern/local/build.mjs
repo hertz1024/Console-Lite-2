@@ -158,7 +158,7 @@ function renderHtml(isDesktop) {
 }
 
 const targets = [];
-if (buildLocal) targets.push([localFolder, 'Console-Lite-Local.html', false]);
+if (buildLocal) targets.push([localFolder, 'Console-Lite-2-Local.html', false]);
 if (buildDesktop) targets.push([desktopFolder, 'index.html', true]);
 await Promise.all(targets.map(async ([folder, name, isDesktop]) => {
   await mkdir(folder, { recursive: true });

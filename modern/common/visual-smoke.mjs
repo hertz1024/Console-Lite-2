@@ -26,10 +26,10 @@ assert.ok(
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const preferred = process.env.CONSOLE_LITE_BROWSER?.trim();
 const executablePath = preferred || (process.platform === 'win32' && existsSync(edge) ? edge : undefined);
-const localHtml = resolve(modernRoot, 'dist/local/Console-Lite-Local.html');
+const localHtml = resolve(modernRoot, 'dist/local/Console-Lite-2-Local.html');
 assert.ok(existsSync(localHtml), 'Run npm run build:local before npm run test:visual.');
 
-const localUrl = new URL('../dist/local/Console-Lite-Local.html', import.meta.url).href;
+const localUrl = new URL('../dist/local/Console-Lite-2-Local.html', import.meta.url).href;
 
 /**
  * 对当前页面截图并与基准 PNG 做像素级差异比对（--update 模式下刷新基准图）。

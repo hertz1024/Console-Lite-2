@@ -7,7 +7,7 @@ import {
   isAllowedNavigation, isLauncherFrameUrl, isValidConnectionHash, normalizeDefaultOrigin, parseSavedConnection, validateRecordContents,
 } from './helpers.mjs';
 
-const title = 'Console Lite Cloud';
+const title = 'Console Lite 2 Cloud';
 const launcher = fileURLToPath(new URL('./launcher.html', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const icon = fileURLToPath(new URL(app.isPackaged ? '../images/icon_256x256.png' : '../../images/icon_256x256.png', import.meta.url));
@@ -143,7 +143,7 @@ async function connect(value) {
   } catch {
     if (seq !== connectSeq) return null;
     origin = previousOrigin;
-    return '无法连接 Console Lite 云端服务，请检查地址和网络。';
+    return '无法连接 Console Lite 2 云端服务，请检查地址和网络。';
   } finally {
     if (activeConnectSeq === seq) activeConnectSeq = 0;
   }

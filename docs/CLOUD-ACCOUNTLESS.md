@@ -1,10 +1,10 @@
-# Console Lite Cloud 无账户架构
+# Console Lite 2 Cloud 无账户架构
 
-Console Lite Cloud 采用**无账户、按会议隔离授权**的云端协作架构。主席团、协作者、代表席位与会场投影无需注册或登录，即可通过各自独立的一次性邀请加入同一场会议。
+Console Lite 2 Cloud 采用**无账户、按会议隔离授权**的云端协作架构。主席团、协作者、代表席位与会场投影无需注册或登录，即可通过各自独立的一次性邀请加入同一场会议。
 
 ## 1. 使用流程
 
-1. 打开 Console Lite Cloud 或访问云端 Web 端，创建委员会后获得管理权会话（`owner`）。
+1. 打开 Console Lite 2 Cloud 或访问云端 Web 端，创建委员会后获得管理权会话（`owner`）。
 2. 系统仅在创建或轮换时展示一次独立恢复密钥，供更换设备或清除本地数据后取回管理权。
 3. 管理者在「设备与权限」中生成协作、投影或指定席位的一次性邀请链接（支持本地离线生成 SVG 二维码与可打印 A4 入场单）。
 4. 接收者打开链接并确认加入后获得独立设备会话。主席台也可在独立会话窗口中直接打开会场投影并选择扩展屏。
@@ -29,7 +29,7 @@ Console Lite Cloud 采用**无账户、按会议隔离授权**的云端协作架
 
 ## 3. 双后端架构
 
-Console Lite Cloud 的前端（`modern/web/`）、独立桌面客户端（`modern/cloud-desktop/`）与核心领域规则（`modern/common/`、`modern/server/{model,votes,files,records,errors}.ts`）在两套后端间共享，前端根据 `/api/health` 返回的能力字段与 `X-Console-Realtime` 响应头自动协商实时协议：
+Console Lite 2 Cloud 的前端（`modern/web/`）、独立桌面客户端（`modern/cloud-desktop/`）与核心领域规则（`modern/common/`、`modern/server/{model,votes,files,records,errors}.ts`）在两套后端间共享，前端根据 `/api/health` 返回的能力字段与 `X-Console-Realtime` 响应头自动协商实时协议：
 
 ```mermaid
 flowchart TD

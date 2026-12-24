@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { _electron } from 'playwright';
 
 const cloudExecutable = process.env.CONSOLE_LITE_CLOUD_EXECUTABLE;
-assert.ok(cloudExecutable, 'Set CONSOLE_LITE_CLOUD_EXECUTABLE to a packaged Console Lite Cloud binary.');
+assert.ok(cloudExecutable, 'Set CONSOLE_LITE_CLOUD_EXECUTABLE to a packaged Console Lite 2 Cloud binary.');
 
 /**
  * 轮询读取主进程异步写入的 connection.json，避免磁盘 I/O 稍慢时撞上 ENOENT 或半写入截断。
@@ -46,7 +46,7 @@ const server = createServer((req, res) => {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self' data:",
   });
-  res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Console Lite</title></head><body><main><h1>云端服务已就绪</h1></main></body></html>');
+  res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Console Lite 2</title></head><body><main><h1>云端服务已就绪</h1></main></body></html>');
 });
 
 server.listen(0, '127.0.0.1');
@@ -62,7 +62,7 @@ try {
     args: [`--user-data-dir=${userData}`],
     timeout: 40_000,
   });
-  assert.equal(await app.evaluate(({ app: electronApp }) => electronApp.getName()), 'Console Lite Cloud');
+  assert.equal(await app.evaluate(({ app: electronApp }) => electronApp.getName()), 'Console Lite 2 Cloud');
   assert.equal(
     await realpath(await app.evaluate(({ app: electronApp }) => electronApp.getPath('userData'))),
     await realpath(userData),

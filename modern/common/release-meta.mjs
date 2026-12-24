@@ -104,19 +104,19 @@ export function expectedReleaseFiles(version) {
     throw new Error(`Invalid semantic version: ${version}`);
   }
   return [
-    `Console-Lite-${version}-win32-x64-setup.exe`,
-    `Console-Lite-${version}-win32-x64.zip`,
-    `Console-Lite-${version}-darwin-arm64.dmg`,
-    `Console-Lite-${version}-darwin-arm64.zip`,
-    `Console-Lite-${version}-darwin-x64.dmg`,
-    `Console-Lite-${version}-darwin-x64.zip`,
-    `Console-Lite-Cloud-${version}-win32-x64-setup.exe`,
-    `Console-Lite-Cloud-${version}-win32-x64.zip`,
-    `Console-Lite-Cloud-${version}-darwin-arm64.dmg`,
-    `Console-Lite-Cloud-${version}-darwin-arm64.zip`,
-    `Console-Lite-Cloud-${version}-darwin-x64.dmg`,
-    `Console-Lite-Cloud-${version}-darwin-x64.zip`,
-    'Console-Lite-Local.html',
+    `Console-Lite-2-${version}-win32-x64-setup.exe`,
+    `Console-Lite-2-${version}-win32-x64.zip`,
+    `Console-Lite-2-${version}-darwin-arm64.dmg`,
+    `Console-Lite-2-${version}-darwin-arm64.zip`,
+    `Console-Lite-2-${version}-darwin-x64.dmg`,
+    `Console-Lite-2-${version}-darwin-x64.zip`,
+    `Console-Lite-2-Cloud-${version}-win32-x64-setup.exe`,
+    `Console-Lite-2-Cloud-${version}-win32-x64.zip`,
+    `Console-Lite-2-Cloud-${version}-darwin-arm64.dmg`,
+    `Console-Lite-2-Cloud-${version}-darwin-arm64.zip`,
+    `Console-Lite-2-Cloud-${version}-darwin-x64.dmg`,
+    `Console-Lite-2-Cloud-${version}-darwin-x64.zip`,
+    'Console-Lite-2-Local.html',
   ];
 }
 
@@ -132,7 +132,7 @@ export function formatReleaseNotes(version) {
     : '> **正式发布版**：已完成全量自动化测试与生产安全熔丝加固。';
 
   return [
-    `# Console Lite v${version}`,
+    `# Console Lite 2 v${version}`,
     '',
     badge,
     '',
@@ -140,9 +140,9 @@ export function formatReleaseNotes(version) {
     '',
     '| 版本形态 | 适用场景 | Windows (x64) | macOS (Apple Silicon) | macOS (Intel) |',
     '| --- | --- | --- | --- | --- |',
-    `| **本地桌面版（Console Lite）** | 单机线下主持、保存 \`.clmeeting\` 会议文件、扩展屏独立投影与离线 PDF/图片/Markdown 放映 | \`Console-Lite-${version}-win32-x64-setup.exe\`（安装包，支持 \`.clmeeting\` 双击关联）或 \`.zip\` 便携版 | \`Console-Lite-${version}-darwin-arm64.dmg\` 或 \`.zip\` | \`Console-Lite-${version}-darwin-x64.dmg\` 或 \`.zip\` |`,
-    `| **云端联机版（Console Lite Cloud）** | 连接云端服务进行多设备协作、代表席位电子表决与实时大屏联动 | \`Console-Lite-Cloud-${version}-win32-x64-setup.exe\` 或 \`.zip\` 便携版 | \`Console-Lite-Cloud-${version}-darwin-arm64.dmg\` 或 \`.zip\` | \`Console-Lite-Cloud-${version}-darwin-x64.dmg\` 或 \`.zip\` |`,
-    '| **便携单文件离线版** | 免安装双击即用的浏览器离线会议演示（仅需现代浏览器） | `Console-Lite-Local.html`（跨平台单文件） | 同左 | 同左 |',
+    `| **本地桌面版（Console Lite 2）** | 单机线下主持、保存 \`.clmeeting\` 会议文件、扩展屏独立投影与离线 PDF/图片/Markdown 放映 | \`Console-Lite-2-${version}-win32-x64-setup.exe\`（安装包，支持 \`.clmeeting\` 双击关联）或 \`.zip\` 便携版 | \`Console-Lite-2-${version}-darwin-arm64.dmg\` 或 \`.zip\` | \`Console-Lite-2-${version}-darwin-x64.dmg\` 或 \`.zip\` |`,
+    `| **云端联机版（Console Lite 2 Cloud）** | 连接云端服务进行多设备协作、代表席位电子表决与实时大屏联动 | \`Console-Lite-2-Cloud-${version}-win32-x64-setup.exe\` 或 \`.zip\` 便携版 | \`Console-Lite-2-Cloud-${version}-darwin-arm64.dmg\` 或 \`.zip\` | \`Console-Lite-2-Cloud-${version}-darwin-x64.dmg\` 或 \`.zip\` |`,
+    '| **便携单文件离线版** | 免安装双击即用的浏览器离线会议演示（仅需现代浏览器） | `Console-Lite-2-Local.html`（跨平台单文件） | 同左 | 同左 |',
     '',
     '## 首次打开说明（未商业签名版本）',
     '',
@@ -153,8 +153,8 @@ export function formatReleaseNotes(version) {
     '  1. 在「系统设置 → 隐私与安全性」底部点击**「仍要打开」**；',
     '  2. 或在终端执行（按实际应用名二选一）：',
     '     ```bash',
-    '     xattr -dr com.apple.quarantine "/Applications/Console Lite.app"',
-    '     xattr -dr com.apple.quarantine "/Applications/Console Lite Cloud.app"',
+    '     xattr -dr com.apple.quarantine "/Applications/Console Lite 2.app"',
+    '     xattr -dr com.apple.quarantine "/Applications/Console Lite 2 Cloud.app"',
     '     ```',
     '',
     '## 文件完整性校验',

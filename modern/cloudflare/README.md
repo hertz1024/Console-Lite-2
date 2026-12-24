@@ -1,4 +1,4 @@
-# Console Lite Cloud — Cloudflare 边缘无服务器后端
+# Console Lite 2 Cloud — Cloudflare 边缘无服务器后端
 
 面向模拟联合国“平时近零流量、大赛周末集中爆发”潮汐型负载的低成本边缘云端实现，基于 **Cloudflare Workers + Durable Objects（SQLite）+ R2**，与 `modern/server/`（Node.js + PostgreSQL 私有化版本）共享同一套前端、桌面客户端与领域业务规则。
 
@@ -51,7 +51,7 @@ npm test
 2. **（可选）自定义域名与保留期配置**：
    - 在 `cloudflare.config.ts` 中根据需要调整 `INACTIVE_RETENTION_DAYS`（默认 `30`）与 `ARCHIVED_RETENTION_DAYS`（默认 `14`）。
    - 如绑定自定义域名，可在 `cloudflare.config.ts` 的 `worker.triggers` 中增加 `triggers.fetch({ pattern: ..., zone: ... })` 或在 Cloudflare 控制台为 `console-lite-cloud` Worker 添加 Custom Domain，并在 `worker.env` 中设置 `WEB_ORIGIN: bindings.text("https://<你的域名>")`（HTTPS 站点会自动启用 `Secure` Cookie）。
-   - 如希望发版构建的 `Console Lite Cloud` 桌面客户端默认预填此官方域名，在 GitHub 仓库 Settings → Variables 中配置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>`。
+   - 如希望发版构建的 `Console Lite 2 Cloud` 桌面客户端默认预填此官方域名，在 GitHub 仓库 Settings → Variables 中配置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN=https://<你的域名>`。
    - 若需查看实时日志或写入 Secret，可执行 `npx wrangler tail console-lite-cloud` 或 `npx wrangler secret put <NAME> --name console-lite-cloud`。
 
 3. **构建前端并一键部署**：

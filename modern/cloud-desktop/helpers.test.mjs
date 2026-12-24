@@ -59,13 +59,13 @@ test('isLauncherFrameUrl matches launcher file URL across Windows drive-letter c
   assert.equal(isLauncherFrameUrl('https://console.example.org/launcher.html', winLauncher, 'win32'), false);
   assert.equal(isLauncherFrameUrl('not-a-url', winLauncher, 'win32'), false);
 
-  const posixLauncher = '/Applications/Console Lite Cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html';
+  const posixLauncher = '/Applications/Console Lite 2 Cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html';
   assert.equal(
-    isLauncherFrameUrl('file:///Applications/Console%20Lite%20Cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
+    isLauncherFrameUrl('file:///Applications/Console%20Lite%202%20Cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
     true,
   );
   assert.equal(
-    isLauncherFrameUrl('file:///Applications/console%20lite%20cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
+    isLauncherFrameUrl('file:///Applications/console%20lite%202%20cloud.app/Contents/Resources/app.asar/cloud-desktop/launcher.html', posixLauncher, 'darwin'),
     false,
   );
 });
