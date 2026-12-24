@@ -41,13 +41,12 @@ function ensureDownloadExtension(path: string, name: string, contentType: string
   return ext ? `${name}${ext}` : name
 }
 
-async function download(event: MouseEvent) {
-  if (!nativeSave) return
-  event.preventDefault()
+async function download() {
   if (busy.value) return
   busy.value = true
   error.value = false
   try {
+    if (!nativeSave) throw new Error('Desktop save unavailable')
     const response = await fetch(props.path, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(30000) })
     const rawName = parseFilename(response.headers.get('Content-Disposition')) || props.fallbackName
     if (!response.ok || !rawName) throw new Error('Record unavailable')
@@ -63,7 +62,7 @@ async function download(event: MouseEvent) {
 
 <template>
   <span class="record-download">
-    <a class="button" :href="path" :download="fallbackName ?? ''" :aria-busy="busy" @click="download">{{ label }}</a>
+    <button type="button" class="button" :aria-busy="busy" :disabled="busy" @click="download">{{ label }}</button>
     <small v-if="error" class="hint" role="status">下载失败，请重试。</small>
   </span>
 </template>

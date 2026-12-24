@@ -5,7 +5,9 @@ if (location.protocol === 'file:') {
     current: () => ipcRenderer.invoke('cloud:current'),
     connect: (address) => ipcRenderer.invoke('cloud:connect', address),
   });
-} else {
+} else if ((location.protocol === 'https:' || location.protocol === 'http:') && location.pathname === '/') {
   contextBridge.exposeInMainWorld('consoleLiteCloud', true);
-  contextBridge.exposeInMainWorld('consoleLiteSaveRecord', (path, name, contents) => ipcRenderer.invoke('cloud:save-record', path, name, contents));
+  if (!process.argv.includes('--console-lite-projector')) {
+    contextBridge.exposeInMainWorld('consoleLiteSaveRecord', (path, name, contents) => ipcRenderer.invoke('cloud:save-record', path, name, contents));
+  }
 }

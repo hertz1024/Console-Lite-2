@@ -1,6 +1,5 @@
 import { formatDuration, formatUtcTimestamp } from './format.js';
 import { ATTENDANCE_LABELS, BALLOT_LABELS, FILE_KIND_LABELS, VOTE_METHOD_LABELS } from './i18n.js';
-import { renderQrSvg } from './qrcode.js';
 import { calculateVoteTarget, getVoteRuleLabel, resolveVoteOutcome } from './voting.js';
 
 /**
@@ -250,88 +249,4 @@ export function buildLocalMeetingRecord(meeting, files = [], exportedAt = Date.n
     rounds,
     files: normalizedFiles,
   };
-}
-
-/**
- * 生成可打印的离线席位入场单 HTML（A4 网格排版，内嵌纯矢量 SVG 二维码，零脚本零外链，严格 CSP）。
- *
- * @param {string} meetingTitle
- * @param {Array<{ seat: string, url: string, expiresAt?: number }>} items
- * @param {number} [generatedAt=Date.now()]
- * @returns {string}
- */
-export function seatInvitePrintHtml(meetingTitle, items, generatedAt = Date.now()) {
-  const safeTitle = escapeHtml(meetingTitle || 'Console Lite 2');
-  const cards = items.map((item) => {
-    let qrMarkup;
-    try {
-      qrMarkup = renderQrSvg(item.url, { ecLevel: 'M', quietZone: 4, ariaLabel: `${item.seat} 入场二维码` });
-    } catch {
-      try {
-        qrMarkup = renderQrSvg(item.url, { ecLevel: 'L', quietZone: 4, ariaLabel: `${item.seat} 入场二维码` });
-      } catch {
-        qrMarkup = '<div class="pass-qr-fallback">链接过长，请手动输入或复制</div>';
-      }
-    }
-    const expiry = item.expiresAt ? `有效期至 ${formatUtcTimestamp(item.expiresAt)}` : '仅限一次加入';
-    return `<article class="pass-card">
-  <div class="pass-qr">${qrMarkup}</div>
-  <div class="pass-meta">
-    <p class="pass-committee">${safeTitle}</p>
-    <h2>${escapeHtml(item.seat)}</h2>
-    <p class="pass-note">扫码加入电子表决终端 · ${escapeHtml(expiry)}</p>
-    <p class="pass-url">${escapeHtml(item.url)}</p>
-  </div>
-</article>`;
-  }).join('\n');
-
-  return `<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>${safeTitle} · 席位入场单</title>
-<style>
-  * { box-sizing: border-box; }
-  body { margin: 0; background: #fff; color: #222; font: 14px/1.45 system-ui, "Microsoft YaHei", sans-serif; }
-  main { max-width: 960px; margin: 0 auto; padding: 1.5rem 1.25rem; }
-  header { margin-bottom: 1.25rem; padding-bottom: 0.75rem; border-bottom: 1px solid #ddd; }
-  header h1 { margin: 0 0 0.25rem; font-size: 1.5rem; font-weight: 500; overflow-wrap: anywhere; }
-  header p { margin: 0; color: #555; font-size: 0.85rem; }
-  .pass-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.9rem; }
-  .pass-card {
-    display: flex; align-items: center; gap: 0.85rem;
-    padding: 0.75rem; border: 1px dashed #bdbdbd; border-radius: 4px;
-    break-inside: avoid; page-break-inside: avoid;
-  }
-  .pass-qr { flex: 0 0 112px; width: 112px; height: 112px; }
-  .pass-qr svg { display: block; width: 100%; height: 100%; }
-  .pass-qr-fallback {
-    display: flex; align-items: center; justify-content: center;
-    width: 100%; height: 100%; padding: 0.45rem;
-    border: 1px solid #d0d0d0; color: #555; font-size: 0.72rem; text-align: center;
-  }
-  .pass-meta { min-width: 0; flex: 1; }
-  .pass-committee { margin: 0 0 0.15rem; color: #666; font-size: 0.75rem; overflow-wrap: anywhere; }
-  .pass-meta h2 { margin: 0 0 0.25rem; font-size: 1.15rem; font-weight: 600; overflow-wrap: anywhere; }
-  .pass-note { margin: 0 0 0.35rem; color: #444; font-size: 0.75rem; }
-  .pass-url { margin: 0; color: #555; font: 10px/1.3 ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; }
-  @page { size: A4 portrait; margin: 10mm; }
-  @media print {
-    main { max-width: none; padding: 0; }
-    header { margin-bottom: 0.75rem; }
-    .pass-grid { gap: 6mm; }
-  }
-  @media (max-width: 640px) {
-    .pass-grid { grid-template-columns: 1fr; }
-  }
-</style>
-<main>
-  <header>
-    <h1>${safeTitle} · 席位入场单</h1>
-    <p>共 ${items.length} 个席位 · 生成于 ${formatUtcTimestamp(generatedAt)} · 每条链接仅限一次加入，请按席位裁切发放。</p>
-  </header>
-  <section class="pass-grid">${cards || '<p>暂无席位邀请。</p>'}</section>
-</main>
-</html>`;
 }

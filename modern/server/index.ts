@@ -1,10 +1,8 @@
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { openDatabase } from './database.js';
 
 const {
-  DATABASE_URL, HOST = '127.0.0.1', PORT = '3000', WEB_ORIGIN, SECURE_COOKIES, STATIC_DIR,
+  DATABASE_URL, HOST = '127.0.0.1', PORT = '3000', WEB_ORIGIN, SECURE_COOKIES,
   TRUST_PROXY, RATE_LIMIT_WINDOW_MS, RATE_LIMIT_CREATE_MAX, RATE_LIMIT_RECOVER_MAX, RATE_LIMIT_REDEEM_MAX,
   SSE_LIMIT_PER_IP, SSE_LIMIT_PER_MEETING, SSE_LIMIT_TOTAL,
 } = process.env;
@@ -48,20 +46,10 @@ if (WEB_ORIGIN !== undefined && WEB_ORIGIN.trim() !== '') {
 const secureCookies = SECURE_COOKIES === 'true'
   || (SECURE_COOKIES !== 'false' && Boolean(webOrigin?.startsWith('https://')));
 
-const bundleCandidates = [
-  new URL('../../cloud/', import.meta.url),
-  new URL('../dist/cloud/', import.meta.url),
-];
-const trimmedStaticDir = STATIC_DIR?.trim();
-const detectedBundle = bundleCandidates.find((candidate) => existsSync(new URL('index.html', candidate)));
-const staticDir = trimmedStaticDir
-  ? trimmedStaticDir
-  : (detectedBundle ? fileURLToPath(detectedBundle) : undefined);
 const pool = openDatabase(DATABASE_URL);
 const app = createApp(pool, {
   secureCookies,
   webOrigin,
-  staticDir,
   trustProxy,
   rateLimits: {
     windowMs: optionalInt(RATE_LIMIT_WINDOW_MS),

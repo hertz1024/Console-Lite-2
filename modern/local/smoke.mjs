@@ -187,7 +187,7 @@ try {
   await operator.getByRole('button', { name: '当前：按票态分组（未投→赞→反→弃）' }).click();
   assert.equal(await projection.locator('[data-choice=no] strong').textContent(), '1');
   const voteViewport = operator.viewportSize();
-  await operator.setViewportSize({ width: 390, height: 844 });
+  await operator.setViewportSize({ width: 800, height: 600 });
   assert.equal(await operator.locator('.vote-workspace').evaluate((desk) => desk.scrollWidth <= desk.clientWidth + 1), true);
   if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-vote-narrow.png` });
   await operator.setViewportSize(voteViewport);
@@ -363,11 +363,6 @@ try {
   ]);
   await reopened.locator('#projection').getByRole('heading', { name: '复会记录' }).waitFor();
 
-  await operator.setViewportSize({ width: 390, height: 844 });
-  await selectMode('发言名单');
-  await operator.locator('#speech-settings summary').click();
-  if (screenshotPath) await operator.screenshot({ path: `${screenshotPath}/console-mobile.png` });
-  assert.equal(await operator.evaluate(() => document.documentElement.scrollWidth), 390);
   await checkAdaptiveLayout(operator, '#editor-label', '.action-bar button');
   assert.deepEqual(errors, []);
   assert.deepEqual(remoteRequests, []);

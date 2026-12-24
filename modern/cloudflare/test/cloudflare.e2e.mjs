@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import http from 'node:http';
 import { createServer } from 'node:net';
-import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runCloudApiContractTests } from '../../common/contract/cloud-api.contract.mjs';
 
@@ -253,22 +255,16 @@ async function runApiAndWsSuite(server) {
   assert.equal(health.status, 'ok');
   assert.equal(health.realtime, 'ws');
 
-  // 静态入口与 _headers 安全头校验（html_handling: none 下 /、/index、/index.html 均须经 Worker 返回 200 + CSP）
-  let homeHtml = '';
-  for (const entryPath of ['/', '/index', '/index.html']) {
-    const htmlRes = await fetch(`${baseUrl}${entryPath}`, { redirect: 'manual' });
-    assert.equal(htmlRes.status, 200, `${entryPath} must return 200 without redirect`);
-    assert.ok(htmlRes.headers.get('content-security-policy')?.includes("default-src 'none'"), `${entryPath} missing CSP`);
-    assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
-    assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
-    if (entryPath === '/') homeHtml = await htmlRes.text();
+  // 网页端静态托管已下线：非 /api 路径统一返回 404 WEB_CLIENT_DISABLED 与完整安全响应头
+  for (const entryPath of ['/', '/index', '/index.html', '/join', '/assets/missing.js', '/pdfjs/wasm/openjpeg.wasm']) {
+    const disabledRes = await fetch(`${baseUrl}${entryPath}`, { redirect: 'manual' });
+    assert.equal(disabledRes.status, 404, `${entryPath} must return 404 without redirect`);
+    assert.ok(disabledRes.headers.get('content-security-policy')?.includes("default-src 'none'"), `${entryPath} missing CSP`);
+    assert.equal(disabledRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(disabledRes.headers.get('x-content-type-options'), 'nosniff');
+    const payload = await disabledRes.json();
+    assert.equal(payload?.error?.code, 'WEB_CLIENT_DISABLED');
   }
-  const assetMatch = homeHtml.match(/(?:src|href)="(\/assets\/[^"]+)"/);
-  assert.ok(assetMatch, 'Built cloud index.html should reference a /assets/ bundle');
-  const assetRes = await fetch(`${baseUrl}${assetMatch[1]}`);
-  assert.equal(assetRes.status, 200);
-  assert.equal(assetRes.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal(assetRes.headers.get('x-frame-options'), 'DENY');
   assert.deepEqual(health.retention, { inactiveDays: 30, archivedDays: 14 });
 
   // 1. 创建会议
@@ -313,8 +309,9 @@ async function runApiAndWsSuite(server) {
     headers: { 'Content-Type': 'text/plain', Origin: baseUrl },
     body: JSON.stringify({ title: 'plain-text-csrf' }),
   })).status, 415);
-  // 静态路径拒绝非 GET/HEAD
-  assert.equal((await fetch(`${baseUrl}/`, { method: 'POST', headers: { Origin: baseUrl } })).status, 405);
+  for (const method of ['HEAD', 'POST']) {
+    assert.equal((await fetch(`${baseUrl}/`, { method, headers: { Origin: baseUrl } })).status, 404);
+  }
 
   // 3. 合法主席 WebSocket + 边缘自动 ping -> pong + 拒绝多余消息 + 单设备连接上限 429
   const ownerWs = await connectRawWs({ port, path: wsPath, cookie: ownerCookie, origin: baseUrl });
@@ -641,25 +638,35 @@ async function runApiAndWsSuite(server) {
   console.log('PASS [1/3] Cloudflare API, CSWSH, WS limits/hibernation, concurrent R2 replace, retries, revoke & delete.');
 }
 
-async function runBrowserSuite(server) {
-  const { chromium } = await import(pathToFileURL(join(modernRoot, 'node_modules/playwright/index.mjs')));
-  const preferred = process.env.CONSOLE_LITE_BROWSER?.trim();
-  const winEdge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-  const launchOptions = preferred
-    ? (/[\\/]/.test(preferred) || existsSync(preferred) ? { executablePath: preferred } : { channel: preferred })
-    : (process.platform === 'win32' && existsSync(winEdge) ? { executablePath: winEdge } : {});
-  const browser = await chromium.launch(launchOptions);
+async function runDesktopSuite(server) {
+  const { _electron } = await import(pathToFileURL(join(modernRoot, 'node_modules/playwright/index.mjs')));
+  const desktopRequire = createRequire(join(modernRoot, 'desktop', 'package.json'));
+  const electronExecutable = desktopRequire('electron');
+  const cloudDesktopDir = join(modernRoot, 'cloud-desktop');
+  const temp = await realpath(tmpdir());
+  const userData = await mkdtemp(join(temp, 'console-lite-cf-desktop-'));
+  assert.equal(dirname(await realpath(userData)), temp);
   const errors = [];
+  const ciArgs = process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : [];
+  let app;
 
   try {
-    const chairCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    const chair = await chairCtx.newPage();
+    app = await _electron.launch({
+      executablePath: electronExecutable,
+      args: [cloudDesktopDir, `--user-data-dir=${userData}`, ...ciArgs],
+      timeout: 40_000,
+    });
+    const chair = await app.firstWindow();
+    chair.setDefaultTimeout(15_000);
     chair.on('pageerror', (err) => errors.push(`pageerror:${err.message}`));
     chair.on('console', (msg) => {
       if (msg.type() === 'error' && !/401|403|404/.test(msg.text())) errors.push(`console:${msg.text()}`);
     });
 
-    await chair.goto(server.baseUrl);
+    await chair.getByRole('heading', { name: '云端联机' }).waitFor();
+    await chair.getByLabel('服务器地址或邀请链接').fill(server.baseUrl);
+    await chair.getByRole('button', { name: '连接', exact: true }).click();
+    await chair.waitForURL((url) => url.origin === server.baseUrl);
     await chair.getByText(/云端自动清理：未封存连续 30 天无操作或封存满 14 天/).waitFor();
 
     // 创建新委员会并上传 Markdown 资料至 R2
@@ -677,18 +684,17 @@ async function runBrowserSuite(server) {
     });
     await chair.getByText('决议草案.md').waitFor();
 
-    // 开启投影端，验证真浏览器 WebSocket 实时发布与封存提示
+    // 通过桌面客户端打开独立投影窗口，验证内置前端 + WebSocket 实时发布与封存提示
     await chair.getByRole('button', { name: '设备与权限' }).click();
     await chair.getByRole('button', { name: '创建投影邀请', exact: true }).click();
-    const inviteUrl = await chair.locator('#invite-url').inputValue();
-    await chair.getByRole('button', { name: '关闭', exact: true }).click();
-
-    const projCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-    const proj = await projCtx.newPage();
+    const [proj] = await Promise.all([
+      app.waitForEvent('window'),
+      chair.getByRole('button', { name: '打开会场投影', exact: true }).click(),
+    ]);
     proj.on('pageerror', (err) => errors.push(`proj-pageerror:${err.message}`));
-    await proj.goto(inviteUrl);
     await proj.getByRole('button', { name: '确认加入', exact: true }).click();
     await proj.locator('main.projector').waitFor();
+    await chair.getByRole('button', { name: '关闭', exact: true }).click();
 
     await chair.getByRole('button', { name: '计时器' }).click();
     await chair.getByRole('button', { name: '发布计时器', exact: true }).click();
@@ -698,10 +704,11 @@ async function runBrowserSuite(server) {
     await chair.getByRole('button', { name: '会议记录', exact: true }).click();
     await chair.getByText(/云端自动清理：未封存连续 30 天无操作或封存满 14 天/).waitFor();
 
-    assert.deepEqual(errors, [], `Browser errors: ${errors.join('; ')}`);
-    console.log('PASS [2/3] Browser E2E via cf dev/WebSocket: retention notice, R2 upload, live projector sync.');
+    assert.deepEqual(errors, [], `Desktop errors: ${errors.join('; ')}`);
+    console.log('PASS [2/3] Desktop E2E via cf dev/WebSocket: bundled UI, retention notice, R2 upload, live projector sync.');
   } finally {
-    await browser.close();
+    await app?.close();
+    await rm(userData, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
   }
 }
 
@@ -808,11 +815,11 @@ async function runAlarmRetentionSuite() {
 
 const server = await startCfDev();
 try {
-  // 三套用例使用各自独立的随机会议 UUID 且共享只读静态资源，并行执行缩短 E2E 墙钟时间
+  // 各套用例使用独立的随机会议 UUID，可并行验证同一个本地 Worker。
   const results = await Promise.allSettled([
     runCloudApiContractTests(server.baseUrl, { label: 'Cloudflare Workers/DO/R2', expectedRealtime: 'ws' }),
     runApiAndWsSuite(server),
-    runBrowserSuite(server),
+    runDesktopSuite(server),
   ]);
   const failures = results.filter((item) => item.status === 'rejected').map((item) => item.reason);
   if (failures.length === 1) throw failures[0];

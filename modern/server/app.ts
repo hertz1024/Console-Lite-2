@@ -21,7 +21,6 @@ const cookieLifetime = 365 * 24 * 60 * 60 * 1_000;
 export type AppOptions = {
   secureCookies?: boolean;
   webOrigin?: string;
-  staticDir?: string;
   trustProxy?: boolean | number | string;
   rateLimits?: { windowMs?: number; create?: number; recover?: number; redeem?: number };
   sseLimits?: { perIp?: number; perMeeting?: number; total?: number };
@@ -29,12 +28,6 @@ export type AppOptions = {
 
 const defaultCsp = [
   "default-src 'none'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "style-src 'self'",
-  "font-src 'self'",
-  "img-src 'self' blob: data:",
-  "connect-src 'self'",
-  "worker-src 'self' blob:",
   "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
@@ -575,7 +568,10 @@ export function createApp(pool: Pool, options: AppOptions = {}) {
   app.use('/api', (_request, response) => {
     response.status(404).json(errorPayload('NOT_FOUND', '未找到此接口。'));
   });
-  if (options.staticDir) app.use(express.static(options.staticDir));
+  app.use((_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.status(404).json(errorPayload('WEB_CLIENT_DISABLED', '网页端已下线，请使用 Console Lite 2 Cloud 桌面客户端。'));
+  });
 
   app.use((error: unknown, request: Request, response: Response, next: express.NextFunction) => {
     if (response.headersSent) {

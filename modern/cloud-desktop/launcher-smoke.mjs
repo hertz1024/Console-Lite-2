@@ -29,24 +29,18 @@ async function waitForSavedEndpoint(filePath, expectedEndpoint, timeoutMs = 5_00
 }
 
 /**
- * 启动极简本地健康检查与落地页桩服务，用于在无 PostgreSQL 环境下验证云端桌面端启动与连接链路。
+ * 服务只允许健康检查。应用和静态资源均须从客户端加载。
  */
+const unexpectedRequests = [];
 const server = createServer((req, res) => {
   if (req.url === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ status: 'ok', realtime: 'ws' }));
     return;
   }
-  if (req.url === '/favicon.ico') {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
-  res.writeHead(200, {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self' data:",
-  });
-  res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Console Lite 2</title></head><body><main><h1>云端服务已就绪</h1></main></body></html>');
+  unexpectedRequests.push(req.url);
+  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ error: { code: 'WEB_CLIENT_DISABLED', message: 'web client disabled' } }));
 });
 
 server.listen(0, '127.0.0.1');
@@ -85,9 +79,12 @@ try {
   assert.equal(await input.inputValue(), `${origin}/`);
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.waitForURL((url) => url.origin === origin);
-  await page.getByRole('heading', { name: '云端服务已就绪', exact: true }).waitFor();
-  // 导航至远端页面后，launcher 专属 IPC 桥必须不可见
+  // 桩服务不托管任何网页；页面应由桌面客户端内置 dist/cloud 渲染
+  await page.getByRole('heading', { name: '委员会', exact: true }).waitFor();
+  // 导航至内置云端界面后，launcher 专属 IPC 桥必须不可见
   assert.equal(await page.evaluate(() => typeof window.cloudConnection), 'undefined');
+  assert.equal(await page.evaluate(() => window.consoleLiteCloud), true);
+  assert.deepEqual(unexpectedRequests, []);
 
   await waitForSavedEndpoint(join(userData, 'connection.json'), `${origin}/`);
   assert.deepEqual(errors, [], `Launcher smoke encountered errors: ${errors.join('; ')}`);

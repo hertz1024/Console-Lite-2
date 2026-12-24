@@ -36,8 +36,8 @@
       ]
     },
     "cloudflare": {
+      "ignoreDependencies": ["wrangler"],
       "entry": [
-        "wrangler.config.ts",
         "test/*.e2e.mjs"
       ],
       "project": [

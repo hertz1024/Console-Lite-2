@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { readFile, readdir } from 'node:fs/promises';
-import { extname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vue from '@vitejs/plugin-vue';
 import { defineConfig, type Plugin } from 'vite';
@@ -15,49 +15,6 @@ const pdfAssetDirs = [
   ['standard_fonts', /\.(ttf|pfb)$/],
   ['wasm', /^(jbig2|openjpeg|qcms_bg)\.wasm$/],
 ] as const;
-
-const pdfMimeTypes: Record<string, string> = {
-  '.bcmap': 'application/octet-stream',
-  '.ttf': 'font/ttf',
-  '.pfb': 'application/x-font-type1',
-  '.wasm': 'application/wasm',
-};
-
-function pdfAssetsPlugin(): Plugin {
-  return {
-    name: 'console-lite-pdfjs-assets',
-    configureServer(server) {
-      server.middlewares.use('/pdfjs', async (req, res, next) => {
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          next();
-          return;
-        }
-        const requestPath = (req.url ?? '').split('?')[0];
-        const parts = requestPath.replace(/^\/+/, '').split('/');
-        if (parts.length !== 2) {
-          next();
-          return;
-        }
-        const [dir, name] = parts;
-        const entry = pdfAssetDirs.find(([folder]) => folder === dir);
-        if (!entry || !entry[1].test(name)) {
-          next();
-          return;
-        }
-        try {
-          const content = await readFile(join(pdfRootPath, dir, name));
-          res.statusCode = 200;
-          res.setHeader('Content-Type', pdfMimeTypes[extname(name)] ?? 'application/octet-stream');
-          res.setHeader('Cache-Control', 'no-store');
-          if (req.method === 'HEAD') res.end();
-          else res.end(content);
-        } catch {
-          next();
-        }
-      });
-    },
-  };
-}
 
 function noticesAndPdfBuildPlugin(): Plugin {
   return {
@@ -171,7 +128,7 @@ function fontPreloadPlugin(): Plugin {
 
 export default defineConfig({
   root,
-  plugins: [vue(), pdfAssetsPlugin(), noticesAndPdfBuildPlugin(), fontPreloadPlugin()],
+  plugins: [vue(), noticesAndPdfBuildPlugin(), fontPreloadPlugin()],
   build: {
     outDir,
     emptyOutDir: true,
@@ -188,11 +145,6 @@ export default defineConfig({
           ],
         },
       },
-    },
-  },
-  server: {
-    proxy: {
-      '/api': { target: process.env.CONSOLE_API_URL ?? 'http://127.0.0.1:3000' },
     },
   },
 });

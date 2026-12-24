@@ -16,16 +16,6 @@ export default defineConfig(({ mode }) => {
 					"consolelite.org",
 				],
 			}),
-			assets: {
-				htmlHandling: "none",
-				runWorkerFirst: [
-					"/api",
-					"/api/*",
-					"/",
-					"/index",
-					"/index.html",
-				],
-			},
 			observability: {
 				enabled: true,
 				logs: {
@@ -56,7 +46,6 @@ export default defineConfig(({ mode }) => {
 					worker: "console-lite-cloud",
 					exportName: "MeetingDurableObject",
 				}),
-				ASSETS: bindings.assets(),
 			},
 			exports: {
 				MeetingDurableObject: exports.durableObject({

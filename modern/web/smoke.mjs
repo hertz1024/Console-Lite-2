@@ -3,15 +3,16 @@ import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
-import { createServer, request as httpRequest } from 'node:http';
-import { createServer as createSecureServer, request as httpsRequest } from 'node:https';
+import { createServer } from 'node:http';
+import { createServer as createSecureServer } from 'node:https';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { _electron, chromium } from 'playwright';
+import { _electron } from 'playwright';
 import { createApp } from '../server/app.ts';
 import { migrate, openDatabase } from '../server/database.ts';
-import { checkAdaptiveLayout, checkNativeResize, checkProjectionLayout } from '../common/layout-smoke.mjs';
+import { checkNativeResize } from '../common/layout-smoke.mjs';
 import { testPdf } from '../local/test-pdf.mjs';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -21,14 +22,16 @@ const admin = openDatabase(databaseUrl);
 const scoped = new URL(databaseUrl);
 scoped.searchParams.set('options', '-c search_path=' + schema);
 const pool = openDatabase(scoped.href);
-const staticDir = fileURLToPath(new URL('../dist/cloud/', import.meta.url));
 const evidence = process.env.CONSOLE_LITE_QA_DIR;
 const cloudExecutable = process.env.CONSOLE_LITE_CLOUD_EXECUTABLE;
-assert.ok(existsSync(join(staticDir, 'index.html')), 'Run npm run build:cloud before this test.');
+const cloudDesktopDir = fileURLToPath(new URL('../cloud-desktop', import.meta.url));
+const desktopRequire = createRequire(new URL('../desktop/package.json', import.meta.url));
+const sourceElectronExecutable = cloudExecutable ? undefined : desktopRequire('electron');
+assert.ok(existsSync(fileURLToPath(new URL('../dist/cloud/index.html', import.meta.url))), 'Run npm run build:cloud before this test.');
 const { CONSOLE_LITE_QA_TLS_CERT: certPath, CONSOLE_LITE_QA_TLS_KEY: keyPath } = process.env;
 assert.equal(Boolean(certPath), Boolean(keyPath), 'Supply both test TLS files.');
 const tls = certPath ? { cert: await readFile(certPath), key: await readFile(keyPath) } : null;
-const testArgs = [];
+const testArgs = process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : [];
 if (tls) {
   const publicKey = new X509Certificate(tls.cert).publicKey.export({ type: 'spki', format: 'der' });
   const fingerprint = createHash('sha256').update(publicKey).digest('base64');
@@ -36,13 +39,10 @@ if (tls) {
 }
 const problems = [];
 const droppedResponses = new WeakMap();
+let dropPath;
 const nativeWindows = new WeakMap();
 let testingRestart = false;
-const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-const executablePath = process.env.CONSOLE_LITE_BROWSER || (existsSync(edge) ? edge : undefined);
 let server;
-let browser;
-let browserLaunch;
 let controllerApplication;
 let profiles;
 const applications = [];
@@ -53,8 +53,25 @@ const count = (page, choice) => page.locator(`.vote-count[data-choice="${choice}
 const expectCount = (page, choice, value) => count(page, choice).getByText(String(value), { exact: true }).waitFor();
 
 async function startServer(port = 0) {
-  const app = createApp(pool, { staticDir, secureCookies: Boolean(tls) });
-  server = tls ? createSecureServer(tls, app) : createServer(app);
+  const app = createApp(pool, { secureCookies: Boolean(tls) });
+  // Electron forwards API requests in its own session. Drop the reply after
+  // Express commits the change, before any Set-Cookie reaches that session.
+  function serve(req, res) {
+    if (req.method === 'POST' && req.url === dropPath) {
+      if (req.url.endsWith('/commands')) {
+        // This ballot must not be recorded until the voter resubmits it.
+        res.destroy();
+        return;
+      }
+      res.end = () => {
+        assert.equal(res.statusCode, 200);
+        res.destroy();
+        return res;
+      };
+    }
+    app(req, res);
+  }
+  server = tls ? createSecureServer(tls, serve) : createServer(serve);
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
   return (tls ? 'https' : 'http') + '://127.0.0.1:' + server.address().port;
@@ -78,16 +95,11 @@ function observe(page) {
     const location = message.location().url;
     const content = message.text();
     const dropped = droppedResponses.get(page);
-    if (dropped && location.endsWith(dropped) && content.includes('net::ERR_FAILED')) return;
+    if (dropped && location.endsWith(dropped) && /net::ERR_(FAILED|UNEXPECTED|EMPTY_RESPONSE)\b/.test(content)) return;
     if (testingRestart && /\/api\/meetings\/[^/]+(\/events)?$/.test(location) && content.includes('net::ERR_')) return;
-    problems.push(content);
+    problems.push(`${location}: ${content}`);
   });
   return page;
-}
-
-async function device() {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  return observe(await context.newPage());
 }
 
 async function nativeDevice(address) {
@@ -96,10 +108,14 @@ async function nativeDevice(address) {
     profiles = await mkdtemp(join(temp, 'console-lite-cloud-smoke-'));
     assert.equal(dirname(await realpath(profiles)), temp);
   }
-  const userData = join(profiles, String(applications.length));
-  await mkdir(userData);
+  const userData = await mkdtemp(join(profiles, 'device-'));
+  const launchArgs = cloudExecutable
+    ? ['--user-data-dir=' + userData, ...testArgs]
+    : [cloudDesktopDir, '--user-data-dir=' + userData, ...testArgs];
   const app = await _electron.launch({
-    executablePath: cloudExecutable, args: ['--user-data-dir=' + userData, ...testArgs], timeout: 40_000,
+    executablePath: cloudExecutable || sourceElectronExecutable,
+    args: launchArgs,
+    timeout: 40_000,
   });
   applications.push(app);
   assert.equal(await app.evaluate(({ app }) => app.getName()), 'Console Lite 2 Cloud');
@@ -115,36 +131,28 @@ async function nativeDevice(address) {
 
 function sessionCookies(page) {
   const app = nativeWindows.get(page);
-  if (!app) return page.context().cookies();
   return app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.session.cookies.get({ name: 'console_grant' }));
 }
 
-async function dropNextResponse(page, path) {
+// The network stack may transparently retry on another connection.
+async function dropResponsesUntilNotice(page, path, submit, notice) {
+  assert.equal(dropPath, undefined);
+  dropPath = path;
   droppedResponses.set(page, path);
-  await page.route('**' + path, async (route) => {
-    const status = await new Promise((resolve, reject) => {
-      const send = tls ? httpsRequest : httpRequest;
-      const forwarded = send(route.request().url(), {
-        method: 'POST', headers: { 'content-type': 'application/json' }, ...(tls ? { ca: tls.cert } : {}),
-      }, (response) => {
-        response.resume();
-        response.on('end', () => resolve(response.statusCode));
-        response.on('error', reject);
-      });
-      forwarded.on('error', reject);
-      forwarded.end(route.request().postData());
-    });
-    assert.equal(status, 200);
-    await route.abort('failed');
-  }, { times: 1 });
+  try {
+    await submit.click();
+    await page.getByText(notice).waitFor();
+  } finally {
+    dropPath = undefined;
+    droppedResponses.delete(page);
+  }
 }
 
 async function confirmInvite(page, retry) {
   const confirm = button(page, '确认加入');
   if (retry) {
-    await dropNextResponse(page, '/api/invites/redeem');
-    await confirm.click();
-    await page.getByText('未收到加入确认。请留在此窗口，连接恢复后再次确认加入。').waitFor();
+    await dropResponsesUntilNotice(page, '/api/invites/redeem', confirm,
+      '未收到加入确认。请留在此窗口，连接恢复后再次确认加入。');
     await capture(page, 'cloud-invite-retry.png');
     assert.equal((await sessionCookies(page)).some(({ name }) => name === 'console_grant'), false);
   }
@@ -170,32 +178,30 @@ async function invite(owner, role, retry = false) {
     assert.notEqual(await field.inputValue(), firstLink);
   }
   let page;
-  if (controllerApplication && role === '投影') {
+  if (role === '投影') {
     const [opened] = await Promise.all([controllerApplication.waitForEvent('window'), button(owner, '打开会场投影').click()]);
     page = observe(opened);
+    await page.waitForURL((url) => url.origin === new URL(owner.url()).origin);
+    assert.equal(await page.evaluate(() => typeof window.consoleLiteSaveRecord), 'undefined');
     assert.equal(await controllerApplication.evaluate(({ BrowserWindow }) => {
       const windows = BrowserWindow.getAllWindows();
       return windows.length === 2 && windows[0].webContents.session !== windows[1].webContents.session;
     }), true);
-  } else if (controllerApplication) {
-    page = (await nativeDevice(await field.inputValue())).page;
   } else {
-    page = await device();
-    await page.goto(await field.inputValue());
+    page = (await nativeDevice(await field.inputValue())).page;
   }
   await confirmInvite(page, retry);
   await closeInvite(owner);
   return page;
 }
 
-async function seatTerminal(owner, seat, native = false) {
+async function seatTerminal(owner, seat) {
   await owner.getByLabel('席位终端').selectOption(seat);
   await button(owner, '创建席位邀请').click();
   const field = owner.getByLabel('席位邀请链接');
   await owner.getByText(`授权席位：${seat}`, { exact: true }).waitFor();
   const address = await field.inputValue();
-  const page = native ? (await nativeDevice(address)).page : await device();
-  if (!native) await page.goto(address);
+  const { page } = await nativeDevice(address);
   await button(page, '确认加入').click();
   await page.getByRole('heading', { name: seat, exact: true }).waitFor();
   await closeInvite(owner);
@@ -234,57 +240,37 @@ async function capture(page, name, mask) {
 }
 
 async function download(page, label) {
-  const link = page.getByRole('link', { name: label, exact: true });
+  const save = button(page, label);
   const app = nativeWindows.get(page);
-  if (app) {
-    const directory = evidence || profiles;
-    await app.evaluate(({ dialog }, output) => {
-      globalThis.recordPath = null;
-      dialog.showSaveDialog = async (_window, options) => {
-        if (!options.defaultPath || !/\.(?:csv|html|json|pdf|png|jpe?g|gif|webp|md|markdown)$/i.test(options.defaultPath)) {
-          throw new Error('Invalid filename: ' + options.defaultPath);
-        }
-        const filePath = output + '/' + options.defaultPath;
-        globalThis.recordPath = filePath;
-        return { canceled: false, filePath };
-      };
-    }, directory);
-    await link.click();
-    await link.and(page.locator('[aria-busy="false"]')).waitFor();
-    assert.equal(await page.getByText('下载失败，请重试。', { exact: true }).count(), 0);
-    const path = await app.evaluate(() => globalThis.recordPath);
-    assert.ok(path, 'The native client opened a save dialog.');
-    return readFile(path, 'utf8');
-  }
-  const [file] = await Promise.all([page.waitForEvent('download'), link.click()]);
-  if (evidence) await file.saveAs(join(evidence, file.suggestedFilename()));
-  return readFile(await file.path(), 'utf8');
+  const directory = evidence || profiles;
+  await app.evaluate(({ dialog }, output) => {
+    globalThis.recordPath = null;
+    dialog.showSaveDialog = async (_window, options) => {
+      if (!options.defaultPath || !/\.(?:csv|html|json|pdf|png|jpe?g|gif|webp|md|markdown)$/i.test(options.defaultPath)) {
+        throw new Error('Invalid filename: ' + options.defaultPath);
+      }
+      const filePath = output + '/' + options.defaultPath;
+      globalThis.recordPath = filePath;
+      return { canceled: false, filePath };
+    };
+  }, directory);
+  await save.click();
+  await save.and(page.locator('[aria-busy="false"]')).waitFor();
+  assert.equal(await page.getByText('下载失败，请重试。', { exact: true }).count(), 0);
+  const path = await app.evaluate(() => globalThis.recordPath);
+  assert.ok(path, 'The native client opened a save dialog.');
+  return readFile(path, 'utf8');
 }
 
 try {
   if (evidence) await mkdir(evidence, { recursive: true });
-  browserLaunch = chromium.launch({ executablePath, args: testArgs }).then((launched) => {
-    browser = launched;
-    return launched;
-  });
-  const [origin] = await Promise.all([
-    (async () => {
-      await admin.query('create schema ' + schema);
-      await migrate(pool);
-      return startServer();
-    })(),
-    browserLaunch,
-  ]);
-  let owner;
-  if (cloudExecutable) {
-    const native = await nativeDevice(origin);
-    controllerApplication = native.app;
-    owner = native.page;
-    assert.equal(await owner.evaluate(() => typeof window.cloudConnection), 'undefined');
-  } else {
-    owner = await device();
-    await owner.goto(origin);
-  }
+  await admin.query('create schema ' + schema);
+  await migrate(pool);
+  const origin = await startServer();
+  const native = await nativeDevice(origin);
+  controllerApplication = native.app;
+  const owner = native.page;
+  assert.equal(await owner.evaluate(() => typeof window.cloudConnection), 'undefined');
   const committee = '模拟联合国大会';
   const motion = '议程动议';
   assert.equal(await owner.title(), 'Console Lite 2');
@@ -293,7 +279,7 @@ try {
   await button(owner.locator('.entry-form'), '创建委员会').click();
   await owner.getByRole('heading', { name: committee }).waitFor();
   await assertIconFontLoaded(owner);
-  if (controllerApplication) await checkNativeResize(controllerApplication, owner, '.workspace h1');
+  await checkNativeResize(controllerApplication, owner, '.workspace h1');
   const meetingId = new URLSearchParams(new URL(owner.url()).hash.slice(1)).get('meeting');
   const recoveryKey = await owner.getByLabel('恢复密钥', { exact: true }).inputValue();
   assert.ok(meetingId && recoveryKey);
@@ -316,13 +302,6 @@ try {
   await projector.locator('.screen-topic').getByText(committee, { exact: true }).waitFor();
   await owner.getByRole('list', { name: '已加入设备' }).getByText(/^投影 ·/).waitFor();
   await capture(owner, 'cloud-access.png');
-  if (!controllerApplication) {
-    const viewport = owner.viewportSize();
-    await owner.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await owner.locator('.access-lists').evaluate((list) => list.scrollWidth <= list.clientWidth + 1), true);
-    await capture(owner, 'cloud-access-narrow.png');
-    await owner.setViewportSize(viewport);
-  }
 
   await navigate(owner, '席位');
   const startingRoster = '法国\n巴西\n墨西哥\n观察席';
@@ -347,13 +326,6 @@ try {
   assert.equal(await button(editor, '保存席位').isDisabled(), true);
   await editor.getByRole('checkbox', { name: '日本 出席' }).waitFor();
   await capture(editor, 'cloud-roster-conflict.png');
-  if (!controllerApplication) {
-    const viewport = editor.viewportSize();
-    await editor.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await editor.locator('.roster-form').evaluate(form => form.scrollWidth <= form.clientWidth + 1), true);
-    await capture(editor, 'cloud-roster-conflict-narrow.png');
-    await editor.setViewportSize(viewport);
-  }
 
   await button(editor, '载入最新名单').click();
   assert.equal(await editorRoster.inputValue(), latestRoster);
@@ -379,12 +351,6 @@ try {
   }
   await owner.getByRole('button', { name: '观察席 缺席', exact: true }).click();
   await owner.getByText('出席 3 · 缺席 1 · 未点名 2').waitFor();
-  if (!controllerApplication) {
-    const viewport = owner.viewportSize();
-    await owner.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await owner.setViewportSize(viewport);
-  }
 
   await navigate(owner, '发言名单');
   await button(owner, '新建发言名单').click();
@@ -459,17 +425,6 @@ try {
   await button(owner, '重新发布发言名单').click();
   await projector.locator('.screen-list-name').getByText('主发言名单', { exact: true }).waitFor();
   assert.equal(await button(owner, '删除名单').isDisabled(), true);
-  if (!controllerApplication) {
-    const viewport = owner.viewportSize();
-    await Promise.all([
-      (async () => {
-        await owner.setViewportSize({ width: 390, height: 844 });
-        assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        await owner.setViewportSize(viewport);
-      })(),
-      checkProjectionLayout(projector, '.projected-queue', '.screen-footer'),
-    ]);
-  }
   await navigate(owner, '主页');
   await owner.locator('.home-view').getByRole('button', { name: /主发言名单/ }).waitFor();
 
@@ -522,17 +477,6 @@ try {
   await navigate(owner, '文件');
   await owner.locator('.file-page-indicator').waitFor();
   assert.equal(await owner.locator('.file-page-indicator').textContent(), '第 2 / 2 页', '重新进入文件页应与现场页码一致');
-  if (!controllerApplication) {
-    const viewport = owner.viewportSize();
-    await Promise.all([
-      (async () => {
-        await owner.setViewportSize({ width: 390, height: 844 });
-        assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        await owner.setViewportSize(viewport);
-      })(),
-      checkProjectionLayout(projector, '.projected-file-media', '.screen-footer'),
-    ]);
-  }
   await button(owner, '文件列表').click();
   await owner.getByRole('list', { name: '会议资料列表' }).getByRole('button', { name: /会场图\.png/ }).click();
   await button(owner, '发布到投影').click();
@@ -636,9 +580,6 @@ try {
   await button(owner, '按票态分组排序').click();
   await button(owner, '当前：按票态分组（未投→赞→反→弃）').click();
   assert.match(await download(owner, '下载本轮 CSV'), /"巴西","反对"/);
-  await editor.setViewportSize({ width: 390, height: 844 });
-  await capture(editor, 'cloud-mobile.png');
-  assert.equal(await editor.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await button(owner, '会议记录').click();
   assert.equal(await button(owner, '封存会议').isDisabled(), true);
   await navigate(owner, '投票');
@@ -658,23 +599,16 @@ try {
   await projector.locator('.screen-brand').getByText('Console Lite 2', { exact: true }).waitFor();
 
   await navigate(owner, '设备与权限');
-  const france = await seatTerminal(owner, '法国', Boolean(controllerApplication));
+  const france = await seatTerminal(owner, '法国');
   await button(owner, '批量生成出席席位邀请').click();
   const batchPanel = owner.getByLabel('批量席位邀请清单');
   await batchPanel.waitFor();
   await batchPanel.getByText(/跳过 1 个已入场席位/).waitFor();
-  if (!controllerApplication) {
-    const viewport = owner.viewportSize();
-    await owner.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await owner.setViewportSize(viewport);
-  }
   const brazilUrl = await batchPanel.getByLabel('巴西 邀请链接').inputValue();
   const mexicoUrl = await batchPanel.getByLabel('墨西哥 邀请链接').inputValue();
   assert.notEqual(brazilUrl, mexicoUrl);
   const joinSeat = async (url, seatName) => {
-    const page = await device();
-    await page.goto(url);
+    const { page } = await nativeDevice(url);
     await button(page, '确认加入').click();
     await page.getByRole('heading', { name: seatName, exact: true }).waitFor();
     return page;
@@ -703,10 +637,8 @@ try {
   await france.getByRole('heading', { name: '法兰西共和国', exact: true }).waitFor();
   await projector.getByRole('list', { name: '已发布的逐席表决' }).getByText('法兰西共和国', { exact: true }).waitFor();
   await navigate(owner, '投票');
-  droppedResponses.set(france, `/api/meetings/${meetingId}/commands`);
-  await france.route(`**/api/meetings/${meetingId}/commands`, (route) => route.abort('failed'), { times: 1 });
-  await button(france, '赞成').click();
-  await france.getByText('未收到指令确认。连接恢复后可用同一指令重试。').waitFor();
+  await dropResponsesUntilNotice(france, `/api/meetings/${meetingId}/commands`,
+    button(france, '赞成'), '未收到指令确认。连接恢复后可用同一指令重试。');
   await button(france, '重试提交').waitFor();
   assert.equal(await button(france, '赞成').isDisabled(), true);
   await button(france, '取消重试').click();
@@ -742,7 +674,7 @@ try {
   await projector.getByText('连接中断 · 显示上次确认画面').waitFor({ state: 'hidden' });
   await expectCount(projector, 'no', 2);
   testingRestart = false;
-  if (controllerApplication) {
+  {
     await navigate(owner, '设备与权限');
     const previous = projector;
     projector = await invite(owner, '投影');
@@ -818,22 +750,15 @@ try {
   await button(owner, '重新开放').click();
   await owner.getByText('会议已重新开放。').waitFor();
   await button(editor, '编辑名单').and(editor.locator('button:enabled')).waitFor();
-  if (!controllerApplication) {
-    await Promise.all([
-      checkAdaptiveLayout(owner, '.workspace h1', '.view-nav button'),
-      checkProjectionLayout(projector, '.projected-vote-progress', '.screen-footer'),
-    ]);
-  }
 
-  const recovering = controllerApplication ? (await nativeDevice(origin)).page : await device();
-  if (!controllerApplication) await recovering.goto(origin);
+  const recovering = (await nativeDevice(origin)).page;
   await button(recovering.getByRole('group', { name: '委员会入口' }), '恢复管理').click();
   await recovering.getByLabel('委员会 ID').fill(meetingId);
   const recoveryField = recovering.getByLabel('恢复密钥', { exact: true });
   await recoveryField.fill(recoveryKey);
-  await dropNextResponse(recovering, `/api/meetings/${meetingId}/recover`);
-  await button(recovering.locator('.entry-form'), '恢复管理').click();
-  await recovering.getByText('未收到恢复确认。请保留此窗口，连接恢复后在五分钟内重试。').waitFor();
+  await dropResponsesUntilNotice(recovering, `/api/meetings/${meetingId}/recover`,
+    button(recovering.locator('.entry-form'), '恢复管理'),
+    '未收到恢复确认。请保留此窗口，连接恢复后在五分钟内重试。');
   await capture(recovering, 'cloud-owner-recovery-retry.png', recoveryField);
   assert.equal((await sessionCookies(recovering)).some(({ name }) => name === 'console_grant'), false);
   await owner.getByText('此设备已失去会议访问权限。', { exact: true }).waitFor();
@@ -863,16 +788,12 @@ try {
 
   assert.equal(await owner.locator('vite-error-overlay').count(), 0);
   assert.deepEqual(problems, []);
-  console.log(`Cloud ${controllerApplication ? 'desktop' : 'browser'} smoke passed over ${tls ? 'HTTPS' : 'HTTP'} (invites, roster conflicts, speaker lists, files, ballots, projection recovery, records, backup, owner recovery retry and delete).`);
+  console.log(`Cloud desktop smoke passed over ${tls ? 'HTTPS' : 'HTTP'} (bundled UI, API-only backend, invites, roster conflicts, speaker lists, files, ballots, projection recovery, records, backup, owner recovery retry and delete).`);
 } finally {
   await Promise.all(applications.splice(0).reverse().map((app) => app.close()));
-  if (!browser && browserLaunch) {
-    await browserLaunch.catch(() => {});
-  }
-  await browser?.close();
   await stopServer();
+  await pool.query('delete from meetings').catch(() => {});
   await pool.end();
-  await admin.query('delete from ' + schema + '.meetings').catch(() => {});
   await admin.query('drop schema if exists ' + schema + ' cascade');
   await admin.end();
   if (profiles) await rm(profiles, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
