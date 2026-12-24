@@ -403,31 +403,106 @@ try {
       ], {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
       });
       let stdout = '';
+      let stderr = '';
       let settled = false;
-      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-      const timer = setTimeout(() => {
-        if (!settled) child.kill();
-      }, 1500);
-      child.on('error', (error) => {
-        clearTimeout(timer);
-        if (!settled) {
-          settled = true;
-          rejectProbe(error);
+      let exited = false;
+      let exitCode = null;
+      let exitSignal = null;
+      let sigtermTimer = null;
+      let sigkillTimer = null;
+      let hardTimeoutTimer = null;
+      let closeGraceTimer = null;
+      const killTree = (signal) => {
+        if (!child.pid) return;
+        try {
+          if (process.platform === 'win32') {
+            if (signal === 'SIGKILL') {
+              spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+                stdio: 'ignore',
+                windowsHide: true,
+              }).unref();
+            } else {
+              child.kill(signal);
+            }
+          } else {
+            process.kill(-child.pid, signal);
+          }
+        } catch {
+          try {
+            child.kill(signal);
+          } catch {
+            // 进程已退出时忽略终止错误。
+          }
         }
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
+      };
+      const cleanup = () => {
+        clearTimeout(sigtermTimer);
+        clearTimeout(sigkillTimer);
+        clearTimeout(hardTimeoutTimer);
+        clearTimeout(closeGraceTimer);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+      };
+      const finish = (err) => {
         if (settled) return;
         settled = true;
+        cleanup();
+        if (err) {
+          rejectProbe(err);
+          return;
+        }
         try {
           assert.equal(stdout.includes('RUN_AS_NODE_ACTIVE'), false, 'ELECTRON_RUN_AS_NODE must be disabled by Electron fuses.');
-          assert.notEqual(code, 42, 'Packaged executable must not run arbitrary Node scripts.');
+          assert.notEqual(exitCode, 42, 'Packaged executable must not run arbitrary Node scripts.');
           resolveProbe();
         } catch (error) {
           rejectProbe(error);
         }
+      };
+      child.stdout.on('data', (chunk) => {
+        if (stdout.length < 4096) stdout += chunk.toString();
+      });
+      child.stderr.on('data', (chunk) => {
+        if (stderr.length < 4096) stderr += chunk.toString();
+      });
+      sigtermTimer = setTimeout(() => {
+        if (!exited && !settled) killTree('SIGTERM');
+      }, 1500);
+      sigkillTimer = setTimeout(() => {
+        if (!exited && !settled) killTree('SIGKILL');
+      }, 5000);
+      hardTimeoutTimer = setTimeout(() => {
+        if (settled) return;
+        killTree('SIGKILL');
+        const detail = stderr.trim().slice(0, 300);
+        finish(new Error(`Fuse probe timed out after 10s (exited=${exited}, code=${String(exitCode)}, signal=${String(exitSignal)}${detail ? `, stderr=${detail}` : ''}).`));
+      }, 10_000);
+      child.on('error', (error) => {
+        finish(error);
+      });
+      child.on('exit', (code, signal) => {
+        exited = true;
+        exitCode = code;
+        exitSignal = signal;
+        clearTimeout(sigtermTimer);
+        clearTimeout(sigkillTimer);
+        // 等待短暂宽限期接收剩余 stdout，随后强行结束避免辅助进程占用管道拖住 close。
+        closeGraceTimer = setTimeout(() => {
+          killTree('SIGKILL');
+          finish();
+        }, 500);
+      });
+      child.on('close', (code, signal) => {
+        if (!exited) {
+          exited = true;
+          exitCode = code;
+          exitSignal = signal;
+        }
+        finish();
       });
     });
   }

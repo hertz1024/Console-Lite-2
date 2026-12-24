@@ -379,6 +379,7 @@ jobs:
           CONSOLE_LITE_SKIP_ARCHIVE: '1'
           electron_config_cache: ${{ runner.temp }}/electron-cache
       - run: npm run test:desktop
+        timeout-minutes: 5
         env:
           CONSOLE_LITE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/modern/dist/desktop/${{ matrix.executable }}
       - run: npm run package:cloud-desktop
