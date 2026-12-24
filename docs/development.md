@@ -29,14 +29,20 @@ npm run start:desktop
 
 ## 启动 Cloud 客户端
 
+`npm run dev` 会依次构建会议界面、启动 Electron。它只启动客户端，会议服务需[单独运行](#联调会议服务)。需要分步调试时，使用以下两条命令。
+
 ```sh
 npm run build:cloud
 npm run start:cloud-desktop
 ```
 
-Cloud 客户端内置会议界面。`build:cloud` 把 `web/src/` 中的界面与放映资源构建到 `dist/cloud/`，开发时由 Electron 直接读取，打包时随客户端分发。修改界面后重新构建并重启客户端。
+`build:cloud` 把 `web/src/` 中的会议界面和放映资源写入 `dist/cloud/`。修改代码后先退出客户端。界面有改动时重新运行 `npm run dev`，只改了启动器或主进程时执行 `npm run start:cloud-desktop` 即可。
 
-启动器接受 HTTPS 根地址或完整邀请链接，本机回环地址也可使用 HTTP。它先请求 `/api/health`，确认服务可用后加载内置界面。已有会议服务时，直接在启动器中连接即可。
+### 客户端如何连接
+
+1. [启动器](../modern/cloud-desktop/launcher.js)接受 HTTPS 根地址或完整邀请链接。本机回环地址可使用 HTTP。[主进程](../modern/cloud-desktop/main.mjs)直接请求 `/api/health`，超时为 5 秒。响应须为成功状态，JSON 中的 `status` 须为 `ok`，不接受重定向。
+2. 连接成功后，主进程从 `dist/cloud/` 读取界面、字体和放映资源，把 `/api` 请求转发到所选服务。打包后同一目录位于 `app.asar` 内。修改会议界面需要更新客户端安装包。
+3. 主窗口和独立投影窗口分别保留自己的授权。[预加载脚本](../modern/cloud-desktop/preload.cjs)只向主窗口提供记录与附件的保存功能。排查导出问题时，从 [RecordDownload.vue](../modern/web/src/RecordDownload.vue) 跟踪请求及系统保存对话框。
 
 ### 联调会议服务
 
@@ -70,12 +76,13 @@ npm run test:common
 | --- | --- | --- |
 | 本地客户端的文件、窗口与投影 | 执行 `npm run build:desktop` | `npm run test:desktop` |
 | 本地界面和布局基准 | 执行 `npm run build:local` 生成测试所需的界面资源 | `npm run test:local`、`npm run test:visual` |
-| Cloud 启动器 | 设置 `CONSOLE_LITE_CLOUD_EXECUTABLE` 为打包后可执行文件的绝对路径 | `npm run test:cloud-launcher`，无需数据库 |
+| Cloud 启动器与内置界面 | [打包 Cloud](#构建发行包)，将 `CONSOLE_LITE_CLOUD_EXECUTABLE` 设为应用可执行文件的绝对路径 | `npm run test:cloud-launcher`，无需数据库 |
 | Cloud 会议与多角色协作 | 安装桌面依赖，设置 `TEST_DATABASE_URL`，执行 `npm run build:cloud` | `npm run test:cloud` |
 | PostgreSQL 后端 | 设置 `TEST_DATABASE_URL` | `npm test`，只测接口契约用 `npm run test:contract` |
 | Cloudflare 后端与客户端联调 | 安装桌面依赖，执行 `npm ci --prefix cloudflare` 和 `npm run build:cloud` | `npm run check:cloudflare`、`npm run test:cloudflare` |
 
-- **验证打包结果**　`test:desktop` 和 `test:cloud` 默认用 Electron 运行源码。要测试打包后的应用，将 `CONSOLE_LITE_DESKTOP_EXECUTABLE` 或 `CONSOLE_LITE_CLOUD_EXECUTABLE` 分别设为本地版或 Cloud 可执行文件的绝对路径。Cloud 测试会验证连接、邀请和独立投影。
+- **验证打包结果**　`test:desktop` 和 `test:cloud` 默认用 Electron 运行源码。要测试打包后的应用，将 `CONSOLE_LITE_DESKTOP_EXECUTABLE` 或 `CONSOLE_LITE_CLOUD_EXECUTABLE` 分别设为本地版或 Cloud 可执行文件的绝对路径。即使指定了可执行文件，`test:cloud` 也会检查 `dist/cloud/index.html` 是否存在。
+- **检查 Cloud 界面是否随包分发**　[启动器测试](../modern/cloud-desktop/launcher-smoke.mjs)只提供健康检查接口。客户端应能显示「委员会」，并且不会向测试服务请求界面资源。要验证邀请、投影、投票和记录导出，再运行[多角色测试](../modern/web/smoke.mjs)。
 - **单独建立测试库**　可在 `modern/.env` 设置 `TEST_DATABASE_URL`，指向如 `console_lite_test` 的专用数据库。测试会创建、迁移并删除独立 schema，数据库用户需要建 schema 的权限。未设置变量时，单独的契约测试会跳过，完整服务端测试会报错。
 - **检查界面差异**　Playwright 测试可用 `npm exec -- playwright install chromium` 准备 Chromium。视觉测试失败时先看 `dist/visual-diffs/`。确认设计变更后再执行 `npm run test:visual:update`，该命令会写入基准图。
 - **验证共享逻辑**　改了计票或导出时，同时运行本地版和 Cloud 测试。修改 Cloud 请求或响应时，分别验证 PostgreSQL 与 Cloudflare，两者共用一套接口契约。
@@ -92,6 +99,8 @@ npm run test:common
 
 本地版输出到 `dist/desktop/`，Cloud 输出到 `dist/cloud-desktop/`。
 
-Windows 生成安装包需要 NSIS，可用 `MAKENSIS` 指向 `makensis.exe`。macOS 生成 DMG。为 Cloud 客户端预置服务地址时，在打包前将 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN` 设为会议服务的 HTTPS 根地址。部署时将产品官网与会议服务分开配置。
+Windows 生成安装包需要 NSIS，可用 `MAKENSIS` 指向 `makensis.exe`。macOS 生成 DMG。
+
+若要预置 Cloud 连接地址，在打包前设置 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN`，使用会议服务的 HTTPS 根地址，省略 `/api`、查询参数和邀请信息。源码启动时从环境变量读取，打包后从应用内的 `build-config.json` 读取。预设地址变更后需要重新打包，已安装的客户端也可在「会议 → 连接服务器…」中手动切换。
 
 发布前以 `npm run verify:version` 核对主包、桌面端、Cloudflare 和锁文件。平台矩阵及验证步骤见 [CI 工作流](../.github/workflows/modern.yml)、[发布工作流](../.github/workflows/release.yml)和[产物清单](../modern/common/release-meta.mjs)。

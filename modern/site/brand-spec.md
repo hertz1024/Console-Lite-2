@@ -35,9 +35,9 @@
 
 保留 `#home`、`#demo`、`#versions`、`#faq` 和使用指南。五项演示在浏览器本地运行，使用示例数据。点名、表决和计时使用 `../common/` 中的共享逻辑。切换演示时倒计时继续运行。
 
-官网由独立的 `console-lite-site` Worker 提供静态资源，配置在 `wrangler.jsonc`。无需绑定会议数据、R2 或 Durable Objects。默认不绑定域名。若要将 `consolelite.org` 分配给官网，先确认会议服务已在独立域名下可用，并检查原有 Worker 的域名绑定、服务地址与桌面客户端兼容性。
+官网由独立的 `console-lite-site` Worker 提供静态资源，线上配置在 `../cloudflare/site/cloudflare.config.ts`，本地预览使用 `wrangler.jsonc`。先发布会议服务并验证 `meet.consolelite.org/api/health` 和兼容路由 `consolelite.org/api/*`，再发布官网路由 `consolelite.org/*`。发布后复核两个健康接口。官网无需绑定会议数据、R2 或 Durable Objects。
 
-安装包由 GitHub Releases 分发。选择客户端后可下载 Windows x64 的 EXE、Apple 芯片 Mac 或 Intel Mac 的 DMG，也可打开对应版本的发行页选择 ZIP。仓库私有期间，下载者须登录有访问权限的 GitHub 账号。仓库公开且地址保持不变时，无需修改链接。
+安装包由 GitHub Releases 分发。选择客户端后可下载 Windows x64 的 EXE、Apple 芯片 Mac 或 Intel Mac 的 DMG，也可打开对应版本的发行页选择 ZIP。
 
 安装包名称与大小来自 `release.json`。正常构建仅使用本地清单。发布新桌面版后，用有读取权限的 GitHub CLI 运行 `npm run update:site-release` 并检查变更。该命令会确认最新稳定版有六个完整的安装包，兼容 v2.1.0 和后续带 `-2` 的文件命名。将更新后的清单随官网一同发布。清单只包含仓库名、版本、文件名和大小。
 

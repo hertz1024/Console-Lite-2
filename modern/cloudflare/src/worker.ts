@@ -48,6 +48,9 @@ function resolveAllowedOrigin(request: Request, env: Env): URL {
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
       throw new AppError(500, 'INTERNAL_ERROR', '服务站源配置无效。');
     }
+    // Keep existing desktop invitations on their original host, with the same strict Origin checks.
+    const incoming = new URL(request.url);
+    if (incoming.protocol === 'https:' && incoming.origin === env.LEGACY_ORIGIN) return incoming;
     return parsed;
   }
   return new URL(request.url);

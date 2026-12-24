@@ -4,6 +4,7 @@ export interface Env {
   MEETINGS: DurableObjectNamespace;
   FILES: R2Bucket;
   WEB_ORIGIN?: string;
+  LEGACY_ORIGIN?: string;
   SECURE_COOKIES?: string;
   INACTIVE_RETENTION_DAYS?: string;
   ARCHIVED_RETENTION_DAYS?: string;

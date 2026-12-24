@@ -44,7 +44,7 @@
               <a class="button primary" href="__REPOSITORY__/releases/latest" data-client="local" aria-haspopup="dialog">下载本地版</a>
               <a class="button" href="__REPOSITORY__/releases/latest" data-client="cloud" aria-haspopup="dialog">下载 Cloud 版</a>
             </div>
-            <p class="systems">适用于 Windows 和 macOS</p>
+            <p class="systems">Windows 和 macOS　·　__RELEASE__</p>
           </div>
           <div class="views" role="group" aria-label="主席台和投影同时显示的画面">
             <button class="chair" data-screen="主席台" aria-label="放大查看主席台" aria-haspopup="dialog">
@@ -80,7 +80,7 @@
           <div class="panel" role="tabpanel" id="seats" aria-labelledby="tab-seats">
             <div>
               <h2>点名时同步计算表决门槛</h2>
-              <p>将肯尼亚改为「出席」，看看门槛如何变化。</p>
+              <p>将肯尼亚改为「出席」，看看简单多数需要几票。</p>
               <dl class="numbers" aria-live="polite">
                 <div><dt>出席席位</dt><dd id="present"></dd></div>
                 <div><dt>简单多数</dt><dd id="majority"></dd></div>
@@ -154,7 +154,7 @@
           <div class="panel" role="tabpanel" id="vote" aria-labelledby="tab-vote" hidden>
             <div>
               <h2>试投一票，查看计票结果</h2>
-              <p>这轮表决需要三分之二的有效票赞成。弃权不计入有效票。封票前可以改投。</p>
+              <p>还有一席未投票。赞成票超过有效票的一半，草案就能通过。弃权不计入有效票。</p>
               <div class="actions compact" id="choices" role="group" aria-label="代表投票">
                 <button data-answer="yes" aria-pressed="false">赞成</button>
                 <button data-answer="no" aria-pressed="false">反对</button>
@@ -162,7 +162,7 @@
               </div>
             </div>
             <div class="example" aria-live="polite">
-              <div class="example-title">决议草案 1.1 <span id="ballots"></span></div>
+              <div class="example-title">第 1 号决议草案 <span id="ballots"></span></div>
               <dl class="numbers">
                 <div><dt>赞成</dt><dd id="yes"></dd></div>
                 <div><dt>反对</dt><dd id="no"></dd></div>
@@ -179,12 +179,12 @@
         <div class="editions">
           <article>
             <h3>本地版</h3>
-            <p>一台电脑就能点名、计时、投影和逐席唱票。会议和附件一起保存，断网也能继续开会。</p>
+            <p>一台电脑就能点名、计时、投影和逐席唱票。会议和附件保存在同一个 .clmeeting 文件里，断网也能继续。</p>
             <a href="__REPOSITORY__/releases/latest" data-client="local" aria-haspopup="dialog">下载本地版<span class="material-icons" aria-hidden="true">file_download</span></a>
           </article>
           <article>
             <h3>Cloud 版</h3>
-            <p>主席团用多台电脑协作主持。代表在 Cloud 客户端中通过邀请链接加入会议，提交电子选票。</p>
+            <p>主席团分工主持，投影电脑同步显示已发布的内容。代表在各自的客户端中接受席位邀请，记名投票。</p>
             <a href="__REPOSITORY__/releases/latest" data-client="cloud" aria-haspopup="dialog">下载 Cloud 版<span class="material-icons" aria-hidden="true">file_download</span></a>
           </article>
         </div>
@@ -203,7 +203,7 @@
           </details>
           <details>
             <summary>怎样连接 Cloud 会议？<span aria-hidden="true"></span></summary>
-            <p>打开 Cloud 客户端。主持人输入会务组提供的服务器地址，连接后创建委员会。其他参会者粘贴完整的邀请链接，点击「连接」和「确认加入」。加入后核对委员会和角色，代表也要核对自己的席位。每份邀请只能使用一次。</p>
+            <p>在「云端联机」中，主持人使用默认地址 meet.consolelite.org 或会务组指定的服务器，连接后创建委员会。受邀者粘贴完整链接，保留 #invite= 及其后的内容，点击「连接」和「确认加入」。加入后核对委员会和角色，代表也要核对自己的席位。每份邀请只能使用一次。</p>
           </details>
           <details>
             <summary>如何保存会议记录？<span aria-hidden="true"></span></summary>
@@ -258,18 +258,20 @@
       <div class="guide-body">
         <h3>本地版</h3>
         <ol>
-          <li>在「文件」中选择「新建会议」，填写会议名称。在「席位」中录入名单并点名。</li>
-          <li>将电脑设为扩展显示，在「投影」菜单中选择会场大屏。准备好计时器、名单或资料后，点击「投影当前页面」。</li>
-          <li>在「投票」中开始一轮表决，按代表举牌结果逐席计票，核对后封票。</li>
-          <li>选择「文件 → 保存」，将会议和附件存为 .clmeeting 文件。</li>
+          <li><a href="/assembly.clmeeting" download>下载六席示例会议</a>，选「文件 → 打开会议…」。看到「联合国环境大会」后，核对底栏的 6/6。</li>
+          <li>进入「计时器」，点「投影当前页面」和「开始」。切到发言名单，查看大屏上的五分钟自由磋商倒计时。</li>
+          <li>从底栏「文件」投影《第 1 号决议草案》。在「投票」中点「开始第 1 轮 → 逐席计票」，依次按 1 1 1 2 2 3，核对后封票。</li>
+          <li>3 票赞成、2 票反对、1 票弃权，草案通过。选「文件 → 另存为…」保留演练结果。</li>
         </ol>
+        <p><a href="__REPOSITORY__/blob/master/docs/local.md">本地主持与双屏投影</a>　<a href="__REPOSITORY__/blob/master/docs/voting.md">表决规则</a></p>
         <h3>Cloud 版</h3>
         <ol>
           <li>在客户端输入会务组提供的服务器地址，连接后创建委员会。下载恢复凭据并妥善保管。</li>
           <li>录入席位，在「设备与权限」中分别创建编辑、投影和席位邀请。将邀请链接单独发给对应人员。</li>
           <li>参会者把邀请链接粘贴到 Cloud 客户端，点击「连接」和「确认加入」。加入后核对委员会和角色，代表也要核对自己的席位。</li>
-          <li>主席开始电子记名表决，代表在各自的电脑上提交选票。会后由管理员导出记录和附件。</li>
+          <li>主席开始电子记名表决，代表在各自的电脑上投票。主席点「发布本轮」后，大屏才会显示票数。</li>
         </ol>
+        <p><a href="__REPOSITORY__/blob/master/docs/cloud.md">Cloud 协作指南</a>　<a href="__REPOSITORY__/blob/master/docs/deployment.md">部署会议服务</a></p>
         <div class="actions">
           <a class="button primary" href="__REPOSITORY__/releases/latest" data-client="local" aria-haspopup="dialog">下载本地版</a>
           <a class="button" href="__REPOSITORY__/releases/latest" data-client="cloud" aria-haspopup="dialog">下载 Cloud 版</a>

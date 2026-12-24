@@ -1,7 +1,9 @@
 # ![Console Lite 2 · 模拟联合国会议控制台](docs/assets/cover.png)
 
 <p align="center">
+  <a href="https://consolelite.org/">官网</a>　·
   <strong><a href="https://github.com/hertz1024/Console-Lite-2/releases">下载桌面客户端</a></strong>　·
+  <a href="#选择客户端">版本选择</a>　·
   <a href="#在本地版演练一场会议">六席演练</a>　·
   <a href="docs/local.md">本地主持</a>　·
   <a href="docs/cloud.md">Cloud 协作</a>　·
@@ -34,7 +36,7 @@
 
 ### 下载与安装
 
-在 [Releases](https://github.com/hertz1024/Console-Lite-2/releases) 的 **Assets** 中选择安装包或压缩包。先看文件名前缀，`Console-Lite-2-Cloud-` 是联机版，`Console-Lite-2-` 后直接跟版本号的是本地版。再按电脑系统核对后缀。
+在 [GitHub Releases](https://github.com/hertz1024/Console-Lite-2/releases) 的 **Assets** 中按系统选择安装包或 ZIP 压缩包。本地版文件名以 `Console-Lite-2-` 加版本号开头，联机版以 `Console-Lite-2-Cloud-` 开头。选择 ZIP 时，先完整解压，再启动其中的应用。
 
 | 操作系统 | 安装包后缀 | 压缩包后缀 |
 | --- | --- | --- |
@@ -42,7 +44,11 @@
 | macOS · Apple 芯片 | `darwin-arm64.dmg` | `darwin-arm64.zip` |
 | macOS · Intel 芯片 | `darwin-x64.dmg` | `darwin-x64.zip` |
 
-安装后，本地版可直接新建会议。使用 Cloud 时，在客户端内填写会务组提供的**服务器地址**或粘贴**会议邀请链接**。
+### 第一次开会
+
+- **本地版主持人**　只需在主席电脑上安装。选「文件 → 新建会议」，也可以直接打开下方的示例。
+- **Cloud 主持人**　在「云端联机」中输入会务组提供的**会议服务器地址**，连接后创建委员会，保存恢复凭据，再[按角色分发邀请](docs/cloud.md#邀请主席团和代表)。
+- **Cloud 受邀者**　在自己电脑的 Cloud 客户端中粘贴**完整邀请链接**，点「连接 → 确认加入」。加入后核对委员会和角色，代表还要核对席位。
 
 ## 在本地版演练一场会议
 
@@ -72,14 +78,10 @@ npm ci
 npm ci --prefix desktop
 ```
 
-在 `modern/` 目录选择一款客户端，先构建界面，再启动应用。
+在 `modern/` 目录选择一款客户端启动。
 
-| 客户端 | 构建 | 启动 |
-| --- | --- | --- |
-| 本地版 | `npm run build:desktop` | `npm run start:desktop` |
-| Cloud 联机版 | `npm run build:cloud` | `npm run start:cloud-desktop` |
-
-Cloud 客户端内置会议界面，联机时还需连接单独运行的会议服务。
+- **本地版**　运行 `npm run build:desktop` 构建界面，再运行 `npm run start:desktop`。无需数据库。
+- **Cloud 联机版**　运行 `npm run dev` 构建界面并启动桌面客户端。联机时还需连接独立运行的会议服务。
 
 [开发、测试与打包](docs/development.md)　·　[部署 Cloud 会议服务](docs/deployment.md)
 
