@@ -450,7 +450,7 @@ async function runApiAndWsSuite(server) {
     return { status: res.status, payload };
   };
 
-  // 4. 点名（含 110+ 字符超长中文引号席位名回归验证 P1-6）、命令幂等重放与 COMMAND_ID_REUSED 409
+  // 4. 点名（含 110+ 字符超长中文引号席位名回归验证）、命令幂等重放与 COMMAND_ID_REUSED 409
   let rev = created.snapshot.revision;
   const longSeatName = `超长代表团"${'联'.repeat(100)}"席位`;
   const seatCmdId = randomUUID();
@@ -591,7 +591,7 @@ async function runApiAndWsSuite(server) {
   assert.equal(longVoterRevoked, true);
   assert.equal((await longVoterWs.waitClose()).code, 4001);
 
-  // 6. R2 附件上传、权限隔离、ETag 304、并发原地替换（回归验证 P0-1）与删除
+  // 6. R2 附件上传、权限隔离、ETag 304、并发原地替换与删除
   const mdV1 = '# 原始草案\n\n第一版正文';
   const uploadRes = await fetch(`${baseUrl}/api/meetings/${meetingId}/files?name=${encodeURIComponent('草案.md')}`, {
     method: 'POST',
