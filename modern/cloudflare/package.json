@@ -1,6 +1,6 @@
 {
   "name": "console-lite-2-cloudflare",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
     "check": "cf workers types && tsc --noEmit",
     "dev": "cf dev --mode local",
     "site:dev": "wrangler dev --local --config ../site/wrangler.jsonc",
-    "site:deploy": "wrangler deploy --config ../site/wrangler.jsonc",
+    "site:deploy": "cd site && cf deploy ../../dist/site",
     "build": "cf build",
     "deploy": "cf deploy",
     "test": "node test/cloudflare.e2e.mjs"

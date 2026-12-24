@@ -4,7 +4,15 @@
 
 本页供会议服务维护者使用。[本地客户端](local.md)无需部署服务。使用 [Console Lite 2 Cloud](cloud.md) 协作时，部署方需要为所有参会电脑提供同一个会议服务地址。
 
-**产品官网和会议服务使用独立地址。** 官网域名留给产品介绍和下载。为 Cloud 配置单独的 HTTPS 根地址，将其交给主席团填入客户端。下文的 `meet.example.org` 只是配置示例，请换成实际的会议服务域名。
+**产品官网和会议服务使用独立地址。** 官网域名留给产品介绍和下载。会议界面和放映资源随客户端分发，服务器只需提供会议接口和实时同步。下表使用示例域名 `meet.example.org`，部署时请换成实际的会议服务域名。
+
+| 使用位置 | 示例 | 用途 |
+| --- | --- | --- |
+| Cloud 启动器、打包变量 `CONSOLE_LITE_CLOUD_DEFAULT_ORIGIN` | `https://meet.example.org/` | 参会电脑连接的根地址。收到邀请的用户直接粘贴完整链接 |
+| 服务端 `WEB_ORIGIN` | `https://meet.example.org` | 与客户端使用的协议、域名和端口一致 |
+| 反向代理或监控的健康检查 | `https://meet.example.org/api/health` | 直接返回成功响应和 JSON，`status` 为 `ok` |
+
+启动器的健康检查限时 5 秒，不接受重定向。**请用 `/api/health` 判断服务是否在线。** 两种后端对根路径 `/` 返回 `404 WEB_CLIENT_DISABLED`，这是预期行为。仅在本机调试时可使用 HTTP 回环地址。
 
 选择下列一种后端。两种部署各自保存会议、授权和资料。更换服务地址前请安排数据交接。
 
@@ -20,7 +28,7 @@ cd modern
 npm ci
 ```
 
-后续命令均在 `modern/` 中执行。会议界面随 Cloud 客户端分发，服务端提供 `/api` 接口和实时同步。启动器会检查 `/api/health`，该接口需要直接返回成功响应和 JSON，不能重定向。仅在本机调试时可使用 HTTP 回环地址。
+后续命令均在 `modern/` 中执行。若用源码联调，请在参会电脑上按[开发指南](development.md#启动-cloud-客户端)安装桌面依赖并启动 Cloud 客户端。
 
 ## Node.js + PostgreSQL
 
@@ -48,8 +56,6 @@ npm start
 ```
 
 看到 `Meeting schema ready.` 表示迁移已完成。启动后，在同一台电脑的 Cloud 客户端中输入 `http://127.0.0.1:3000/` 并连接，应看到委员会入口。健康检查 `GET /api/health` 应返回 `{"status":"ok","realtime":"sse"}`。
-
-会议服务根路径 `/` 返回 404 属于预期行为。若健康检查成功但客户端无法显示委员会入口，检查客户端版本。用源码启动时，确认已按[开发指南](development.md#启动-cloud-客户端)在客户端所在电脑执行 `npm run build:cloud`。
 
 ### 3. 接入 HTTPS
 
@@ -97,7 +103,7 @@ npm run db:cleanup -- --dry-run --archived-days=14 --inactive-days=30
 
 ### 1. 本地演练
 
-在本机使用源码联调时，先[构建 Cloud 客户端](development.md#启动-cloud-客户端)。在另一个终端进入 `modern/`，安装 Cloudflare 依赖并启动模拟服务。
+进入 `modern/`，安装 Cloudflare 依赖并启动模拟服务。若已在当前终端运行客户端，请另开终端。
 
 ```sh
 npm ci --prefix cloudflare
@@ -109,7 +115,7 @@ npm run dev --prefix cloudflare
 
 ### 2. 配置自己的资源
 
-> **发布前检查域名绑定。** 仓库的 [Cloudflare 生产配置](../modern/cloudflare/cloudflare.config.ts) 仍预设了官网域名。请先将 `domains` 和 `WEB_ORIGIN` 改为会议服务专用的地址，避免会议服务占用官网域名。若发行包预置了连接地址，也要核对 [Cloud 客户端打包设置](development.md#构建发行包)。
+> **发布前检查域名绑定。** [项目生产配置](../modern/cloudflare/cloudflare.config.ts) 使用 `meet.consolelite.org`，同时保留 `consolelite.org/api/*` 和 `LEGACY_ORIGIN` 兼容已有邀请。自建服务时请删除兼容路由、旧域名与 `LEGACY_ORIGIN`，将 `domains` 和 `WEB_ORIGIN` 换成自己的会议地址。若发行包预置了连接地址，也要核对 [Cloud 客户端打包设置](development.md#构建发行包)。
 
 在同一份配置中核对以下项目。
 
@@ -131,6 +137,8 @@ npm run deploy --prefix cloudflare -- --dry-run
 检查输出中的 Worker 名称、Durable Object 和 R2 绑定。预演只验证打包，还需核对账号权限、会议服务域名和 `WEB_ORIGIN`。正式发布时使用已授权的目标账号，在 `modern/` 执行 `npm run deploy --prefix cloudflare`。这会更新线上服务。
 
 ## 上线验收与排错
+
+若健康检查成功但客户端未显示委员会入口，先检查客户端的内置资源。源码启动时用 `npm run dev` 重新构建并启动。打包时先执行 `npm run build:cloud`，再[生成并验证发行包](development.md#构建发行包)。无需把 `dist/cloud/` 复制到服务器。
 
 1. 在 Cloud 客户端中连接会议服务，检查 `/api/health` 的实时协议是否符合所选后端。Node.js 健康检查访问数据库，但不验证表结构。若健康检查正常而创建失败，请核对迁移记录。
 2. 按 [Cloud 协作指南](cloud.md)创建测试委员会。用独立投影窗口或另一台电脑上的 Cloud 客户端接受投影邀请，发布计时器，确认大屏同步启停。若写入请求返回 403，核对 HTTPS、`WEB_ORIGIN` 和代理传递的源。

@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 export default defineConfig(({ mode }) => {
 	const isLocalMode = mode === "local";
@@ -12,7 +12,9 @@ export default defineConfig(({ mode }) => {
 			],
 			entrypoint: "src/worker.ts",
 			...(isLocalMode ? {} : {
+				triggers: [triggers.fetch({ pattern: "consolelite.org/api/*" })],
 				domains: [
+					"meet.consolelite.org",
 					"consolelite.org",
 				],
 			}),
@@ -33,7 +35,8 @@ export default defineConfig(({ mode }) => {
 				INACTIVE_RETENTION_DAYS: bindings.text("30"),
 				ARCHIVED_RETENTION_DAYS: bindings.text("14"),
 				...(isLocalMode ? {} : {
-					WEB_ORIGIN: bindings.text("https://consolelite.org"),
+					WEB_ORIGIN: bindings.text("https://meet.consolelite.org"),
+					LEGACY_ORIGIN: bindings.text("https://consolelite.org"),
 				}),
 				FILES: bindings.r2({
 					name: "console-lite-files",

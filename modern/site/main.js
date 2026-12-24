@@ -5,7 +5,7 @@ import { ATTENDANCE_STATUSES, calculateVoteTarget, computeAttendanceCounts } fro
 const one = selector => document.querySelector(selector)
 const all = selector => Array.from(document.querySelectorAll(selector))
 const header = one('.header')
-const delegates = ['巴西', '法国', '肯尼亚', '日本', '中国']
+const delegates = ['中国', '巴西', '法国', '肯尼亚', '挪威', '墨西哥']
 
 function initNavigation() {
   const menu = one('.menu')
@@ -141,7 +141,7 @@ function initTabs() {
 // All five examples are local to this page. No meeting or participant data is requested.
 function initAttendance() {
   const seats = delegates.map((name, i) => ({
-    name, status: ['present', 'voting', 'absent', 'present', 'voting'][i],
+    name, status: ['voting', 'present', 'present', 'absent', 'present', 'present'][i],
   }))
   function displayCounts() {
     const counts = computeAttendanceCounts(seats)
@@ -264,15 +264,15 @@ function initFiles() {
 function initVote() {
   const choices = all('#choices button')
   function displayVote(answer) {
-    const tally = { yes: 6, no: 3, abstain: 1 }
+    const tally = { yes: 2, no: 2, abstain: 1 }
     if (answer) tally[answer]++
     for (const choice of choices) {
       const value = choice.dataset.answer
       choice.setAttribute('aria-pressed', String(value === answer))
       document.getElementById(value).textContent = tally[value]
     }
-    const target = calculateVoteTarget('voting-two-thirds', tally, 11)
-    one('#ballots').textContent = answer ? '11 / 11 已投票' : '10 / 11 已投票'
+    const target = calculateVoteTarget('voting-majority', tally, delegates.length)
+    one('#ballots').textContent = answer ? '6 / 6 已投票' : '5 / 6 已投票'
     const outcome = tally.yes >= target ? '已达到门槛' : '未达到门槛'
     one('#result').textContent = '通过需 ' + target + ' 票赞成，' + (answer ? outcome : '等待你投票')
   }

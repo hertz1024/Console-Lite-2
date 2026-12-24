@@ -37,6 +37,11 @@ export default defineConfig({
         .replace('__CLOUD_INSTALLERS__', downloadLinks(release.cloud))
     },
     async generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'assembly.clmeeting',
+        source: await readFile(new URL('../../docs/examples/assembly.clmeeting', root)),
+      })
       const [project, apache, ofl] = await Promise.all(['../../LICENSE', '../../fonts/LICENSE_APACHE.txt', '../../fonts/LICENSE_OFL.txt']
         .map(path => readFile(new URL(path, root), 'utf8')))
       this.emitFile({

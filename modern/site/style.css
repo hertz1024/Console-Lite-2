@@ -339,6 +339,8 @@ dialog::backdrop { background: #0006; }
 .dialog-header h2 { font-size: 22px; }
 .close { width: 44px; height: 44px; display: grid; place-items: center; }
 .guide-body { padding: 25px 32px 32px; overflow-wrap: anywhere; }
+.guide-body p { margin-top: 12px; font-size: 15px; }
+.guide-body a:not(.button) { text-decoration: underline; text-underline-offset: 4px; }
 .guide-body h3 { font-size: 18px; }
 .guide-body h3:not(:first-child) { margin-top: 24px; }
 .guide-body ol { margin-top: 10px; padding-left: 1.5em; font-size: 15px; }
