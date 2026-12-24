@@ -90,18 +90,18 @@ LangString STR_COPY_FAILED ${LANG_SIMPCHINESE} "写入应用文件失败，请�
 LangString STR_COPY_FAILED ${LANG_ENGLISH} "Failed to write application files. Please check directory permissions and retry."
 LangString STR_UNINST_SHORTCUT ${LANG_SIMPCHINESE} "卸载 ${PRODUCT_NAME}"
 LangString STR_UNINST_SHORTCUT ${LANG_ENGLISH} "Uninstall ${PRODUCT_NAME}"
-LangString STR_MEETING_FILE ${LANG_SIMPCHINESE} "Console Lite 会议文件"
-LangString STR_MEETING_FILE ${LANG_ENGLISH} "Console Lite Meeting"
+LangString STR_MEETING_FILE ${LANG_SIMPCHINESE} "Console Lite 2 会议文件"
+LangString STR_MEETING_FILE ${LANG_ENGLISH} "Console Lite 2 Meeting"
 
 VIProductVersion "${VI_VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "${PRODUCT_NAME}"
-VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "Console Lite"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "Console Lite 2"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "${PRODUCT_NAME} 安装程序"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "${DISPLAY_VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "${DISPLAY_VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "MIT License"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${PRODUCT_NAME}"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Console Lite"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Console Lite 2"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${PRODUCT_NAME} Installer"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${DISPLAY_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${DISPLAY_VERSION}"
@@ -141,7 +141,7 @@ Section "$(STR_SEC_MAIN)" SecMain
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${DISPLAY_VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Console Lite"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Console Lite 2"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE}",0'
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

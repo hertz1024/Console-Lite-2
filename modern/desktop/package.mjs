@@ -256,9 +256,9 @@ try {
     : ['main.mjs', 'helpers.mjs', 'preload.cjs', 'documents.mjs'];
   await Promise.all([
     writeFile(join(stage, 'package.json'), JSON.stringify({
-      name: cloud ? 'console-lite-cloud' : 'console-lite',
+      name: cloud ? 'console-lite-2-cloud' : 'console-lite-2',
       productName: manifest.productName, version: manifest.version, type: 'module',
-      description: cloud ? 'Console Lite 云端联机' : 'Console Lite 本地会议主席台',
+      description: cloud ? 'Console Lite 2 云端联机' : 'Console Lite 2 本地会议主席台',
       main: `${edition}/main.mjs`, author: 'Liu Xiaoyi', license: 'MIT',
     })),
     ...editionFiles.map((name) => copyFile(join(source, name), join(stage, edition, name))),
@@ -320,12 +320,12 @@ try {
           }
         : { identity: '-', identityValidation: false, continueOnError: false },
       ...(!cloud ? { extendInfo: { CFBundleDocumentTypes: [{
-        CFBundleTypeName: 'Console Lite Meeting', CFBundleTypeExtensions: ['clmeeting'], CFBundleTypeRole: 'Editor',
+        CFBundleTypeName: 'Console Lite 2 Meeting', CFBundleTypeExtensions: ['clmeeting'], CFBundleTypeRole: 'Editor',
       }] } } : {}),
     } : {}),
   });
 
-  const prefix = cloud ? 'Console-Lite-Cloud' : 'Console-Lite';
+  const prefix = cloud ? 'Console-Lite-2-Cloud' : 'Console-Lite-2';
   const archive = join(out, `${prefix}-${manifest.version}-${platform}-${arch}.zip`);
 
   if (platform === 'darwin') {

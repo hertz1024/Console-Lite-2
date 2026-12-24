@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { Documents } from './documents.mjs';
 import { sanitizeFilename, validateAttachmentBytes } from './helpers.mjs';
 
-const title = 'Console Lite';
+const title = 'Console Lite 2';
 const isMac = process.platform === 'darwin';
-const documentFilter = { name: 'Console Lite 会议', extensions: ['clmeeting'] };
+const documentFilter = { name: 'Console Lite 2 会议', extensions: ['clmeeting'] };
 const html = fileURLToPath(new URL('../dist/desktop-renderer/index.html', import.meta.url));
 const icon = fileURLToPath(new URL(app.isPackaged ? '../images/icon_256x256.png' : '../../images/icon_256x256.png', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));

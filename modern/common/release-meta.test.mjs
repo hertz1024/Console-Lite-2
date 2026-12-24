@@ -84,9 +84,9 @@ test('assertUnifiedVersions checks manifests, lockfiles, strict tag match and re
 test('expectedReleaseFiles returns all 13 cross-platform artifacts and formatReleaseNotes renders guidance', () => {
   const files = expectedReleaseFiles('2.0.0-rc.1');
   assert.equal(files.length, 13);
-  assert.ok(files.includes('Console-Lite-2.0.0-rc.1-win32-x64-setup.exe'));
-  assert.ok(files.includes('Console-Lite-Cloud-2.0.0-rc.1-darwin-arm64.dmg'));
-  assert.ok(files.includes('Console-Lite-Local.html'));
+  assert.ok(files.includes('Console-Lite-2-2.0.0-rc.1-win32-x64-setup.exe'));
+  assert.ok(files.includes('Console-Lite-2-Cloud-2.0.0-rc.1-darwin-arm64.dmg'));
+  assert.ok(files.includes('Console-Lite-2-Local.html'));
 
   const rcNotes = formatReleaseNotes('2.0.0-rc.1');
   assert.match(rcNotes, /预发布候选版/);

@@ -19,7 +19,7 @@ async function loadEngine() {
     URL.revokeObjectURL(moduleUrl);
   }
   const workerUrl = URL.createObjectURL(new Blob([worker], { type: 'text/javascript' }));
-  const port = new Worker(workerUrl, { name: 'Console Lite PDF' });
+  const port = new Worker(workerUrl, { name: 'Console Lite 2 PDF' });
   try {
     await new Promise((resolve, reject) => {
       port.addEventListener('message', resolve, { once: true });

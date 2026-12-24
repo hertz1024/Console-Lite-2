@@ -154,7 +154,7 @@ export function meetingRecordHtml(record) {
   @media print { main { padding: 0; } thead { display: table-header-group; } tr, h2, h3 { break-inside: avoid; } }
 </style>
 <main>
-<header><p>Console Lite · 会议记录</p><h1>${title}</h1><p>${escapeHtml(status)}</p>
+<header><p>Console Lite 2 · 会议记录</p><h1>${title}</h1><p>${escapeHtml(status)}</p>
 <p>导出于 ${formatUtcTimestamp(record.exportedAt)}${metaSuffix}</p></header>
 <section><h2>出席名单</h2><p>出席 ${presentTotal} / ${record.seats.length} 席${votingNote}（缺席 ${absent} · 未点名 ${unmarked}）</p>
 ${record.seats.length ? table(['席位', '出席状态'], record.seats.map(({ name, status: attendance }) => [name, ATTENDANCE_LABELS[attendance] ?? ATTENDANCE_LABELS.unmarked])) : '<p>暂无席位。</p>'}
@@ -261,7 +261,7 @@ export function buildLocalMeetingRecord(meeting, files = [], exportedAt = Date.n
  * @returns {string}
  */
 export function seatInvitePrintHtml(meetingTitle, items, generatedAt = Date.now()) {
-  const safeTitle = escapeHtml(meetingTitle || 'Console Lite');
+  const safeTitle = escapeHtml(meetingTitle || 'Console Lite 2');
   const cards = items.map((item) => {
     let qrMarkup;
     try {

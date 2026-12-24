@@ -102,7 +102,7 @@ async function nativeDevice(address) {
     executablePath: cloudExecutable, args: ['--user-data-dir=' + userData, ...testArgs], timeout: 40_000,
   });
   applications.push(app);
-  assert.equal(await app.evaluate(({ app }) => app.getName()), 'Console Lite Cloud');
+  assert.equal(await app.evaluate(({ app }) => app.getName()), 'Console Lite 2 Cloud');
   assert.equal(await realpath(await app.evaluate(({ app }) => app.getPath('userData'))), await realpath(userData));
   const page = observe(await app.firstWindow());
   nativeWindows.set(page, app);
@@ -287,7 +287,7 @@ try {
   }
   const committee = '模拟联合国大会';
   const motion = '议程动议';
-  assert.equal(await owner.title(), 'Console Lite');
+  assert.equal(await owner.title(), 'Console Lite 2');
   await owner.getByRole('heading', { name: '委员会', exact: true }).waitFor();
   await owner.getByLabel('委员会名').fill(committee);
   await button(owner.locator('.entry-form'), '创建委员会').click();
@@ -312,7 +312,7 @@ try {
     assert.ok(cookie?.secure && cookie.httpOnly && cookie.sameSite.toLowerCase() === 'strict', 'The editor session uses a secure, same-site HttpOnly cookie.');
   }
   let projector = await invite(owner, '投影');
-  await projector.locator('.screen-brand').getByText('Console Lite', { exact: true }).waitFor();
+  await projector.locator('.screen-brand').getByText('Console Lite 2', { exact: true }).waitFor();
   await projector.locator('.screen-topic').getByText(committee, { exact: true }).waitFor();
   await owner.getByRole('list', { name: '已加入设备' }).getByText(/^投影 ·/).waitFor();
   await capture(owner, 'cloud-access.png');
@@ -655,7 +655,7 @@ try {
   await owner.getByText('第 3 轮 · 已结束', { exact: true }).waitFor();
   await navigate(owner, '投影');
   await button(owner, '清空投影').click();
-  await projector.locator('.screen-brand').getByText('Console Lite', { exact: true }).waitFor();
+  await projector.locator('.screen-brand').getByText('Console Lite 2', { exact: true }).waitFor();
 
   await navigate(owner, '设备与权限');
   const france = await seatTerminal(owner, '法国', Boolean(controllerApplication));

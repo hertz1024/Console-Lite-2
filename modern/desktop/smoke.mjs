@@ -299,7 +299,7 @@ try {
   await reopenedStage.getByText('第 1 轮 · 已封票 · 未通过').waitFor();
   await capture(reopenedStage, 'desktop-sealed-projection.png');
   await chooseFile('open', badFile);
-  await page.getByText('请选择由 Console Lite 本地版导出的会议文件', { exact: true }).waitFor();
+  await page.getByText('请选择由 Console Lite 2 本地版导出的会议文件', { exact: true }).waitFor();
   assert.equal(await page.locator('#vote-name').textContent(), '议程表决');
 
   step('export html/csv records');

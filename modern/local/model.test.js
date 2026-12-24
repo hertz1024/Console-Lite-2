@@ -23,7 +23,7 @@ test('readMeeting accepts only v4 meeting files and rejects outdated versions', 
   const current = exportMeeting(initialMeeting());
   assert.equal(readMeeting(current).version, 4);
   for (const version of [1, 2, 3]) {
-    assert.throws(() => readMeeting({ ...current, version }), /请选择由 Console Lite 本地版导出的会议文件/);
+    assert.throws(() => readMeeting({ ...current, version }), /请选择由 Console Lite 2 本地版导出的会议文件/);
   }
 });
 

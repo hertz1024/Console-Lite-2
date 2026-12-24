@@ -572,7 +572,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
       }
       const headers = new Headers({
         'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': buildContentDisposition(`console-lite-${voteId.slice(0, 8)}-round-${round}.csv`),
+        'Content-Disposition': buildContentDisposition(`console-lite-2-${voteId.slice(0, 8)}-round-${round}.csv`),
       });
       applySecurityHeaders(headers, origin, true);
       return new Response(res.body, { status: 200, headers });
@@ -590,7 +590,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
     }
     const headers = new Headers({
       'Content-Type': 'text/csv; charset=utf-8',
-      'Content-Disposition': buildContentDisposition(`console-lite-${meetingId.slice(0, 8)}-ballots.csv`),
+      'Content-Disposition': buildContentDisposition(`console-lite-2-${meetingId.slice(0, 8)}-ballots.csv`),
     });
     applySecurityHeaders(headers, origin, true);
     return new Response(res.body, { status: 200, headers });
@@ -606,7 +606,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
     }
     const headers = new Headers({
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Disposition': buildContentDisposition(`console-lite-${meetingId.slice(0, 8)}-record.html`),
+      'Content-Disposition': buildContentDisposition(`console-lite-2-${meetingId.slice(0, 8)}-record.html`),
     });
     applySecurityHeaders(headers, origin, true);
     return new Response(res.body, { status: 200, headers });
@@ -616,7 +616,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
     return await proxyDoJson(stub, '/internal/record/backup.json', origin, {
       token: grantToken,
       extraHeaders: {
-        'Content-Disposition': buildContentDisposition(`console-lite-${meetingId.slice(0, 8)}-backup.json`),
+        'Content-Disposition': buildContentDisposition(`console-lite-2-${meetingId.slice(0, 8)}-backup.json`),
       },
     });
   }

@@ -7,7 +7,7 @@ import { checkAdaptiveLayout, checkProjectionLayout } from '../common/layout-smo
 
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const executablePath = process.env.CONSOLE_LITE_BROWSER || (existsSync(edge) ? edge : undefined);
-const url = new URL('../dist/local/Console-Lite-Local.html', import.meta.url).href;
+const url = new URL('../dist/local/Console-Lite-2-Local.html', import.meta.url).href;
 // Fullscreen in a popup relies on the regular browser, not Chromium's reduced headless shell.
 const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chromium' });
 const context = await browser.newContext({ offline: true, viewport: { width: 1440, height: 900 } });
@@ -270,7 +270,7 @@ try {
   await operator.getByText('请选择有效的 PDF、Markdown (.md) 或支持的图片格式。').waitFor();
   assert.equal(await operator.locator('#stage-file-list li').count(), 3);
   await projectionAction('清除投影');
-  await projection.getByText('Console Lite', { exact: true }).waitFor();
+  await projection.getByText('Console Lite 2', { exact: true }).waitFor();
   await selectMode('投票');
   await publish();
   await projection.getByRole('heading', { name: '审议动议' }).waitFor();

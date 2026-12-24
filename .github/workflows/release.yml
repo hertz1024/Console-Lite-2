@@ -1,4 +1,4 @@
-name: Console Lite release
+name: Console Lite 2 release
 
 # 后续接入商业代码签名与 Apple 公证时，按 runner.os 分别增加临时证书解码/Keychain 导入（含 if: always() 清理），
 # 并向对应平台打包步骤传入 APPLE_SIGN_IDENTITY / APPLE_NOTARY_* 或 WINDOWS_SIGN_PFX / WINDOWS_SIGN_PASSWORD。
@@ -24,7 +24,7 @@ on:
         default: false
         type: boolean
       skip_linux_verify:
-        description: 'Skip the Linux verify/cloudflare jobs ONLY if the "Console Lite modern" push run on this exact SHA already passed both in full (default false = always re-verify)'
+        description: 'Skip the Linux verify/cloudflare jobs ONLY if the "Console Lite 2 modern" push run on this exact SHA already passed both in full (default false = always re-verify)'
         required: false
         default: false
         type: boolean
@@ -320,7 +320,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-asset-local-html
-          path: modern/dist/local/Console-Lite-Local.html
+          path: modern/dist/local/Console-Lite-2-Local.html
           if-no-files-found: error
 
   desktop:
@@ -331,22 +331,22 @@ jobs:
         include:
           - runner: windows-2025
             target: win32-x64
-            executable: Console Lite-win32-x64/Console Lite.exe
-            cloudExecutable: Console Lite Cloud-win32-x64/Console Lite Cloud.exe
+            executable: Console Lite 2-win32-x64/Console Lite 2.exe
+            cloudExecutable: Console Lite 2 Cloud-win32-x64/Console Lite 2 Cloud.exe
             # Windows 保留完整 PostgreSQL 云端演练（Windows 分钟仅 2x）。该演练需要 dist/cloud，在本作业内就地 build:cloud，
             # 不依赖独立的 build-cloud 作业，避免在 Windows 关键路径前增加串行等待。
             rehearseCloudDb: true
           - runner: macos-15
             target: darwin-arm64
-            executable: Console Lite-darwin-arm64/Console Lite.app/Contents/MacOS/Console Lite
-            cloudExecutable: Console Lite Cloud-darwin-arm64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
+            executable: Console Lite 2-darwin-arm64/Console Lite 2.app/Contents/MacOS/Console Lite 2
+            cloudExecutable: Console Lite 2 Cloud-darwin-arm64/Console Lite 2 Cloud.app/Contents/MacOS/Console Lite 2 Cloud
             # macOS 分钟按 10x 计费：默认跳过 brew install postgresql@16 与 test:cloud，改跑轻量 test:cloud-launcher；
             # 手动触发时勾选 full_macos_rehearsal 才启用完整演练。
             rehearseCloudDb: ${{ inputs.full_macos_rehearsal == true }}
           - runner: macos-15-intel
             target: darwin-x64
-            executable: Console Lite-darwin-x64/Console Lite.app/Contents/MacOS/Console Lite
-            cloudExecutable: Console Lite Cloud-darwin-x64/Console Lite Cloud.app/Contents/MacOS/Console Lite Cloud
+            executable: Console Lite 2-darwin-x64/Console Lite 2.app/Contents/MacOS/Console Lite 2
+            cloudExecutable: Console Lite 2 Cloud-darwin-x64/Console Lite 2 Cloud.app/Contents/MacOS/Console Lite 2 Cloud
             # Homebrew 已停止提供 Intel macOS bottle，跳过现场源码编译 PostgreSQL，改用无数据库启动烟测。
             # 未来如需进一步节省 10x 的 macOS 配额，可评估在 macos-15 上交叉打包 darwin-x64。
             rehearseCloudDb: false
@@ -488,17 +488,17 @@ jobs:
         with:
           name: release-asset-desktop-${{ matrix.target }}
           path: |
-            modern/dist/desktop/Console-Lite-*-${{ matrix.target }}.zip
-            modern/dist/desktop/Console-Lite-*-${{ matrix.target }}-setup.exe
-            modern/dist/desktop/Console-Lite-*-${{ matrix.target }}.dmg
+            modern/dist/desktop/Console-Lite-2-*-${{ matrix.target }}.zip
+            modern/dist/desktop/Console-Lite-2-*-${{ matrix.target }}-setup.exe
+            modern/dist/desktop/Console-Lite-2-*-${{ matrix.target }}.dmg
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: release-asset-cloud-${{ matrix.target }}
           path: |
-            modern/dist/cloud-desktop/Console-Lite-Cloud-*-${{ matrix.target }}.zip
-            modern/dist/cloud-desktop/Console-Lite-Cloud-*-${{ matrix.target }}-setup.exe
-            modern/dist/cloud-desktop/Console-Lite-Cloud-*-${{ matrix.target }}.dmg
+            modern/dist/cloud-desktop/Console-Lite-2-Cloud-*-${{ matrix.target }}.zip
+            modern/dist/cloud-desktop/Console-Lite-2-Cloud-*-${{ matrix.target }}-setup.exe
+            modern/dist/cloud-desktop/Console-Lite-2-Cloud-*-${{ matrix.target }}.dmg
           if-no-files-found: error
 
   publish-release:
@@ -566,7 +566,7 @@ jobs:
           args=(
             release create "$canonical_tag"
             "${assets[@]}"
-            --title "Console Lite $canonical_tag"
+            --title "Console Lite 2 $canonical_tag"
             --notes-file release-notes.md
           )
           if [ "$RELEASE_PRERELEASE" = "true" ]; then

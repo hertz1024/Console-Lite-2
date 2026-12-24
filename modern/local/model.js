@@ -280,7 +280,7 @@ function exportMeeting(meeting, now = Date.now()) {
 }
 
 function readMeeting(value) {
-  const invalid = () => { throw new Error('请选择由 Console Lite 本地版导出的会议文件'); };
+  const invalid = () => { throw new Error('请选择由 Console Lite 2 本地版导出的会议文件'); };
   const isText = (item, length) => typeof item === 'string' && item.length <= length;
   const isNumber = (item, min, max) => Number.isSafeInteger(item) && item >= min && item <= max;
   const isId = (item) => typeof item === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(item);

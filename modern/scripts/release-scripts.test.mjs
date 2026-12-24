@@ -34,7 +34,7 @@ test('prepareReleaseAssets validates all 13 files, writes SHA256SUMS.txt, notes 
       assert.equal(lines.length, 13);
       const expectedSorted = expectedReleaseFiles(version).sort();
       lines.forEach((line, index) => {
-        assert.match(line, /^[0-9a-f]{64}  Console-Lite/);
+        assert.match(line, /^[0-9a-f]{64}  Console-Lite-2/);
         assert.ok(line.endsWith(`  ${expectedSorted[index]}`));
       });
 
@@ -43,7 +43,7 @@ test('prepareReleaseAssets validates all 13 files, writes SHA256SUMS.txt, notes 
       assert.ok(manifestLines[manifestLines.length - 1].endsWith('SHA256SUMS.txt'));
 
       const notes = await readFile(notesPath, 'utf8');
-      assert.match(notes, /# Console Lite v2\.0\.0-rc\.1/);
+      assert.match(notes, /# Console Lite 2 v2\.0\.0-rc\.1/);
     } finally {
       await rm(notesPath, { force: true });
       await rm(manifestPath, { force: true });
@@ -63,13 +63,13 @@ test('prepareReleaseAssets rejects missing, empty and unexpected files', async (
     }
     await assert.rejects(
       () => prepareReleaseAssets({ dir: workDir, version }),
-      /Missing or empty release artifacts: Console-Lite-Local\.html/,
+      /Missing or empty release artifacts: Console-Lite-2-Local\.html/,
     );
 
     await writeFile(join(workDir, files[files.length - 1]), '', 'utf8');
     await assert.rejects(
       () => prepareReleaseAssets({ dir: workDir, version }),
-      /Missing or empty release artifacts: Console-Lite-Local\.html/,
+      /Missing or empty release artifacts: Console-Lite-2-Local\.html/,
     );
 
     await writeFile(join(workDir, files[files.length - 1]), 'ok', 'utf8');
