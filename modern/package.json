@@ -8,6 +8,11 @@
   },
   "scripts": {
     "dev": "npm run build:cloud && npm run start:cloud-desktop",
+    "dev:site": "npm run build:site && npm --prefix cloudflare run site:dev --",
+    "build:site": "vite build --config site/vite.config.mjs",
+    "update:site-release": "node site/sync-release.mjs",
+    "test:site": "node --test site/*.test.mjs && node site/smoke.mjs",
+    "deploy:site": "npm run build:site && npm --prefix cloudflare run site:deploy --",
     "start": "node --env-file-if-exists=.env dist/server/server/index.js",
     "db:migrate": "node --env-file-if-exists=.env dist/server/server/migrate.js",
     "db:cleanup": "node --env-file-if-exists=.env dist/server/server/cleanup.js",

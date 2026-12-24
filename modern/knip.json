@@ -8,6 +8,8 @@
         "server/cleanup.ts",
         "local/app.js",
         "local/*.test.js",
+        "site/main.js",
+        "site/*.test.mjs",
         "common/*.test.mjs",
         "common/contract/cloud-api.contract.mjs",
         "scripts/*.mjs",
@@ -21,6 +23,7 @@
         "server/**/*.ts",
         "web/src/**/*.{ts,vue}",
         "local/**/*.{js,mjs}",
+        "site/*.{js,mjs}",
         "common/**/*.{js,mjs,ts}",
         "scripts/**/*.{js,mjs}",
         "cloud-desktop/**/*.{js,mjs,cjs}"
@@ -36,7 +39,6 @@
       ]
     },
     "cloudflare": {
-      "ignoreDependencies": ["wrangler"],
       "entry": [
         "test/*.e2e.mjs"
       ],

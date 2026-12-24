@@ -206,6 +206,10 @@ jobs:
       - run: npm run test:common
       - run: node --test local/model.test.js desktop/documents.test.mjs desktop/helpers.test.mjs
       - run: npm run build:local
+      - run: npm run build:site
+      - name: Install Chromium for the site and system dependencies for Electron
+        run: npm exec -- playwright install --with-deps --only-shell chromium
+      - run: npm run test:site
       # GitHub Actions services 不支持按 job outputs 设置 if 条件跳过；改用按需 docker run，
       # 仅在 backend=true 时拉取并启动 postgres:16（不加 --rm 以便启动异常时保留 docker logs，由 if: always() 清理）。
       - name: Start PostgreSQL 16 container
@@ -247,9 +251,6 @@ jobs:
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
         run: node --input-type=module -e "await import('./dist/server/server/app.js')" && npm run db:migrate && npm run db:cleanup -- --dry-run
-      - name: Install Electron system dependencies
-        if: env.RUN_BACKEND == 'true'
-        run: npm exec -- playwright install-deps chromium
       # 注意：此步骤名称被 release.yml 的 skip_linux_verify 精确匹配，勿随意改名。
       - name: Run cloud smoke tests (test:cloud)
         if: env.RUN_BACKEND == 'true'
