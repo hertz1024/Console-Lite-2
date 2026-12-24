@@ -3,7 +3,7 @@ import { ZodError } from 'zod';
 import { allowedFileMimeTypes, maxFileBytes, maxMarkdownBytes, validateUpload, type MeetingFileKind } from '../../server/files.js';
 import {
   accessRequired, AppError, commandBody, createBatchInvitesBody, createInviteBody, createMeetingBody, id,
-  parseInviteMeetingId, recoverMeetingBody, redeemInviteBody, replaceFileQuery, structuredImportBody,
+  parseInviteMeetingId, recoverMeetingBody, redeemInviteBody, replaceFileQuery,
   uploadFileQuery, voteRoundNumber,
 } from '../../server/model.js';
 import { MeetingDurableObject } from './meeting-do.js';
@@ -14,7 +14,6 @@ export { MeetingDurableObject };
 const COOKIE_NAME = 'console_grant';
 const COOKIE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60;
 const MAX_JSON_BYTES = 256 * 1024;
-const MAX_STRUCTURED_IMPORT_BYTES = 2 * 1024 * 1024;
 
 function decodePathParam(raw: string): string {
   try {
@@ -410,7 +409,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
       {
         status: 'ok',
         realtime: 'ws',
-        legacyImport: 'client',
         retention: {
           inactiveDays: retention.inactiveDays,
           archivedDays: retention.archivedDays,
@@ -432,21 +430,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL, originUrl:
     );
     return apiJson(
       { meetingId: data.meetingId, recoveryKey: data.recoveryKey, snapshot: data.snapshot },
-      origin,
-      201,
-      { 'Set-Cookie': formatSetCookie(data.meetingId, data.token, secure) },
-    );
-  }
-
-  if (method === 'POST' && path === '/api/meetings/import-structured') {
-    const payload = structuredImportBody.parse(await readJsonBody(request, MAX_STRUCTURED_IMPORT_BYTES));
-    const meetingId = randomUUID();
-    const stub = getMeetingStub(env, meetingId);
-    const { data } = await callDoJson<{
-      meetingId: string; token: string; recoveryKey: string; snapshot: unknown; warnings: string[];
-    }>(stub, '/internal/import-structured', { method: 'POST', body: { meetingId, payload } });
-    return apiJson(
-      { meetingId: data.meetingId, recoveryKey: data.recoveryKey, snapshot: data.snapshot, warnings: data.warnings },
       origin,
       201,
       { 'Set-Cookie': formatSetCookie(data.meetingId, data.token, secure) },

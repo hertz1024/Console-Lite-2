@@ -11,7 +11,7 @@ export function detectFileSignature(bytes) {
 
 const bmpHeaders = new Set([12, 40, 52, 56, 108, 124]);
 
-// BMP 仅在本地和旧版导入中支持。检查数据偏移与 DIB 头，避免误识别以 BM 开头的文本。
+// BMP 仅在本地版中支持。检查数据偏移与 DIB 头，避免误识别以 BM 开头的文本。
 export function isValidBmpHeader(bytes, size = bytes.byteLength) {
   if (bytes.length < 18 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

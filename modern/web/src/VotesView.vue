@@ -74,9 +74,6 @@ const historyCache = new Map<string, VoteFrame>()
 let cachedMeetingId = props.meetingId
 
 watch(activeId, () => { selectedRound.value = 0 })
-watch(method, (value) => {
-  if (value === 'electronic' && threshold.value === 'substantive') threshold.value = 'two-thirds'
-})
 watch([activeId, () => editable.value?.round], () => { cursor.value = null })
 watch([() => props.meetingId, activeId, () => round.value?.round, () => Boolean(round.value?.closed), historyRetry],
   ([meeting, id, number, closed, retry], previous, onCleanup) => {
@@ -130,7 +127,7 @@ watch([() => props.meetingId, activeId, () => round.value?.round, () => Boolean(
 async function createVote() {
   const name = title.value.trim()
   if (!name || !props.enabled) return
-  const target = threshold.value === 'substantive' ? -1 : threshold.value === 'fixed' ? fixedTarget.value : 0
+  const target = threshold.value === 'fixed' ? fixedTarget.value : 0
   const majority: VotingMajority | undefined = (
     threshold.value === 'simple'
     || threshold.value === 'two-thirds'
@@ -235,7 +232,6 @@ function rollCallKey(event: KeyboardEvent) {
             <option value="present-simple">按出席席位过半数</option>
             <option value="present-two-thirds">按出席席位三分之二</option>
             <option value="fixed">指定赞成票数</option>
-            <option v-if="method === 'roll-call'" value="substantive">旧规则：不计弃权三分之二</option>
           </select>
         </label>
         <label v-if="threshold === 'fixed'">赞成票数

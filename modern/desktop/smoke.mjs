@@ -76,7 +76,7 @@ function menu(id) {
 async function chooseFile(action, path) {
   // Exercise the normal menu and persistence handlers with a known OS dialog result.
   await application.evaluate(({ dialog }, { action, path }) => {
-    if (action === 'open' || action === 'import-legacy-tar') dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
+    if (action === 'open') dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
     else dialog.showSaveDialog = async () => ({ canceled: false, filePath: path });
   }, { action, path });
   await menu(action);
@@ -371,80 +371,20 @@ try {
   assert.ok(roundCsv.startsWith('\uFEFF'), '桌面端单轮 CSV 须包含 UTF-8 BOM');
   assert.match(roundCsv, /"墨西哥","弃权"/);
 
-  step('import legacy tar and export markdown');
-  // 验证通过桌面「文件 -> 导入旧版归档 (.tar)」导入真实 LevelDB + Markdown 附件
-  const enc = new TextEncoder();
-  const varint32 = (n) => {
-    const out = [];
-    let v = n >>> 0;
-    do { let b = v & 0x7f; v >>>= 7; if (v > 0) b |= 0x80; out.push(b); } while (v > 0);
-    return out;
-  };
-  const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
-  const makeWal = (pairs) => {
-    const body = [...u32(1), ...u32(0), ...u32(pairs.length)];
-    for (const [k, val] of pairs) {
-      const kb = enc.encode(k);
-      const vb = enc.encode(JSON.stringify(val));
-      body.push(1, ...varint32(kb.length), ...kb, ...varint32(vb.length), ...vb);
-    }
-    return new Uint8Array([0, 0, 0, 0, body.length & 0xff, (body.length >>> 8) & 0xff, 1, ...body]);
-  };
-  const makeTar = (entries) => {
-    const parts = [];
-    for (const { name, data } of entries) {
-      const h = new Uint8Array(512);
-      h.set(enc.encode(name).subarray(0, 100), 0);
-      h.set(enc.encode('0000644\0'), 100);
-      h.set(enc.encode(`${data.length.toString(8).padStart(11, '0')}\0`), 124);
-      h.set(enc.encode('        '), 148);
-      h[156] = 48;
-      h.set(enc.encode('ustar\0'), 257);
-      let s = 0;
-      for (let i = 0; i < 512; ++i) s += h[i];
-      h.set(enc.encode(`${s.toString(8).padStart(6, '0')}\0 `), 148);
-      parts.push(h);
-      if (data.length) {
-        parts.push(data);
-        const pad = (512 - (data.length % 512)) % 512;
-        if (pad) parts.push(new Uint8Array(pad));
-      }
-    }
-    parts.push(new Uint8Array(1024));
-    return Buffer.concat(parts);
-  };
-  const legacyTarPath = join(testRoot, 'clexport.2019-10-01.tar');
-  await writeFile(legacyTarPath, makeTar([
-    { name: 'storage/main.db/000001.log', data: makeWal([['list', [{ id: 'old1', name: '旧版安理会' }]]]) },
-    {
-      name: 'storage/old1.db/000001.log',
-      data: makeWal([
-        ['seats', [{ name: '中国', present: true }, { name: '法国', present: true }]],
-        ['timers', [{ id: 'tm1', name: '核心磋商', type: 'standalone' }]],
-        ['timer:tm1', 240],
-        ['timer:tm1:left', 120],
-        ['lists', [{ id: 'ls1', name: '旧发言名单' }]],
-        ['list:ls1:seats', [{ name: '中国', uid: '1' }]],
-        ['list:ls1:ptr', 0],
-        ['votes', []],
-        ['files', [{ id: 'fmd', name: '旧版草案.md', type: 'text/markdown' }]],
-      ]),
-    },
-    { name: 'storage/old1.files/fmd', data: enc.encode('# 旧版草案\n已从 LevelDB 无损导入') },
-  ]));
-  await chooseFile('import-legacy-tar', legacyTarPath);
-  await page.getByRole('heading', { name: '旧版安理会' }).waitFor();
-  assert.equal(await page.locator('#quorum .counter').textContent(), '2/2');
-  step('verify legacy markdown preview and export');
+  step('upload, preview and export markdown');
   await mode(page, '文件');
-  await page.locator('#file-md-preview h1').getByText('旧版草案', { exact: true }).waitFor();
-  // 验证原文件另存到磁盘
-  const exportedMdPath = join(testRoot, '导出的旧版草案.md');
+  await page.locator('#stage-files').setInputFiles({
+    name: '会议规则草案.md',
+    mimeType: 'text/markdown',
+    buffer: Buffer.from('# 会议规则草案\n离线 Markdown 预览与导出', 'utf8'),
+  });
+  await page.locator('#file-md-preview h1').getByText('会议规则草案', { exact: true }).waitFor();
+  const exportedMdPath = join(testRoot, '导出的会议规则草案.md');
   await application.evaluate(({ dialog }, target) => {
     dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
   }, exportedMdPath);
-  await page.getByRole('button', { name: '保存 旧版草案.md' }).click();
-  await page.getByText('已保存 旧版草案.md', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '保存 会议规则草案.md' }).click();
+  await page.getByText('已保存 会议规则草案.md', { exact: true }).waitFor();
   assert.ok((await stat(exportedMdPath)).size > 10);
 
   assert.deepEqual(requests, []);

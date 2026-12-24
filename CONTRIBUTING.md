@@ -12,7 +12,7 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `modern/common/` | 跨端共享模块（时长格式、四态出席与计票规则、拼音 Trie 与排序、安全 Markdown、SVG 二维码、会后导出模板、文件签名校验、流式 `.clmeeting` 归档、旧版 LevelDB／`.tar` 只读导入引擎与 API 契约测试） |
+| `modern/common/` | 跨端共享模块（时长格式、四态出席与计票规则、拼音 Trie 与排序、安全 Markdown、SVG 二维码、会后导出模板、文件签名校验、流式 `.clmeeting` 归档与 API 契约测试） |
 | `modern/web/` | 云端 Web 前端（Vue 3 + TypeScript + Vite 8，自动协商 WebSocket / SSE） |
 | `modern/cloudflare/` | Cloudflare 边缘后端（Workers + SQLite Durable Objects + R2） |
 | `modern/server/` | Node.js 24 + Express 5 + PostgreSQL 16 私有化后端（编译为纯 JS 运行） |

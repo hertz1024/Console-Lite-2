@@ -23,7 +23,6 @@ export interface RetentionPolicy {
 
 export interface ServerCapabilities {
   realtime: 'ws' | 'sse'
-  legacyImport: 'client' | 'server'
   retention?: RetentionPolicy
 }
 
@@ -68,7 +67,6 @@ export function meetingPath(meetingId: string) {
 
 const defaultCapabilities: ServerCapabilities = {
   realtime: 'sse',
-  legacyImport: 'server',
 }
 
 // 分离“完整 /api/health 能力”与“从普通响应头观测到的实时通道”，防止未拉到 /api/health 前被半残缓存永久锁死。
@@ -113,7 +111,7 @@ export function getCachedCapabilities(): ServerCapabilities {
 }
 
 /**
- * 探测云端后端的实时协议（ws / sse）、旧版导入模式（client / server）与数据保留策略。
+ * 探测云端后端的实时协议（ws / sse）与数据保留策略。
  * 仅在 /api/health 返回 200 且 status === 'ok' 时锁定完整缓存；失败或非 JSON 响应时允许后续重试。
  */
 export async function loadCapabilities(): Promise<ServerCapabilities> {
@@ -132,9 +130,8 @@ export async function loadCapabilities(): Promise<ServerCapabilities> {
       if (!payload || payload.status !== 'ok') return getCachedCapabilities()
       const headerMode = response.headers.get('X-Console-Realtime')?.trim().toLowerCase()
       const realtime = payload.realtime === 'ws' || headerMode === 'ws' ? 'ws' : 'sse'
-      const legacyImport = payload.legacyImport === 'client' ? 'client' : 'server'
       const retention = parseRetention(payload.retention)
-      healthCapabilities = { realtime, legacyImport, ...(retention ? { retention } : {}) }
+      healthCapabilities = { realtime, ...(retention ? { retention } : {}) }
       observedRealtime = realtime
       return healthCapabilities
     } catch {

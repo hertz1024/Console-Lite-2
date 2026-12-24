@@ -705,7 +705,6 @@ input.secret { padding: 0.2rem 0.4rem; background: #f6f6f6; }
 .entry-panel > p { color: var(--muted); font-size: 0.92rem; }
 .entry-panel > .notice--warning { color: #775122; }
 .mode-switch { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--rule); }
-.mode-switch--three { grid-template-columns: repeat(3, 1fr); }
 .mode-switch .button { font-size: 0.85rem; padding-inline: 0.25rem; }
 .entry-form select {
   width: 100%;
@@ -923,8 +922,6 @@ input.secret { padding: 0.2rem 0.4rem; background: #f6f6f6; }
   .timer-actions .button { padding-inline: 0.28rem; }
   .timer-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .timer-form-label, .timer-form .actions { grid-column: 1 / -1; }
-  .legacy-file-picker { max-width: 100%; }
-  .legacy-file-label { overflow-wrap: anywhere; text-align: left; }
   .file-actions { margin-inline-start: 0; width: 100%; }
   .file-actions .button { padding-inline: 0.35rem; font-size: 0.85rem; }
   .screen-footer { min-height: 58px; }

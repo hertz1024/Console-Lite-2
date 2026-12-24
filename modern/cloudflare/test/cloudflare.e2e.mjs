@@ -2,10 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runCloudApiContractTests } from '../../common/contract/cloud-api.contract.mjs';
@@ -14,8 +12,6 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const cfRoot = resolve(here, '..');
 const modernRoot = resolve(cfRoot, '..');
 const cfBin = resolve(cfRoot, 'node_modules/cf/bin/cf');
-
-const enc = new TextEncoder();
 
 async function freePort() {
   return await new Promise((resolvePort, reject) => {
@@ -252,98 +248,10 @@ function extractGrantCookie(res) {
   return `console_grant=${match[1]}`;
 }
 
-/**
- * 构造一份最小有效旧版 Console Lite LevelDB TAR 归档（含席位、计时、发言名单、表决与 Markdown 附件）。
- */
-function buildSampleLegacyTar() {
-  const encodeVarint32 = (value) => {
-    const out = [];
-    let v = value >>> 0;
-    do {
-      let b = v & 0x7f;
-      v >>>= 7;
-      if (v > 0) b |= 0x80;
-      out.push(b);
-    } while (v > 0);
-    return out;
-  };
-  const uint32LE = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
-  const uint64LE = (v) => {
-    const b = BigInt(v);
-    return [...uint32LE(Number(b & 0xffffffffn)), ...uint32LE(Number((b >> 32n) & 0xffffffffn))];
-  };
-  const buildLogFile = (records) => {
-    const out = [];
-    for (const rec of records) {
-      out.push(0, 0, 0, 0, rec.length & 0xff, (rec.length >>> 8) & 0xff, 1, ...rec);
-    }
-    return new Uint8Array(out);
-  };
-  const buildWriteBatch = (seq, entries) => {
-    const body = [...uint64LE(seq), ...uint32LE(entries.length)];
-    for (const [key, value] of entries) {
-      const k = enc.encode(key);
-      const v = enc.encode(JSON.stringify(value));
-      body.push(1, ...encodeVarint32(k.length), ...k, ...encodeVarint32(v.length), ...v);
-    }
-    return new Uint8Array(body);
-  };
-  const buildTar = (entries) => {
-    const chunks = [];
-    for (const { name, data } of entries) {
-      const header = new Uint8Array(512);
-      header.set(enc.encode(name).subarray(0, 100), 0);
-      header.set(enc.encode('0000644\0'), 100);
-      header.set(enc.encode('0000000\0'), 108);
-      header.set(enc.encode('0000000\0'), 116);
-      header.set(enc.encode(`${data.length.toString(8).padStart(11, '0')}\0`), 124);
-      header.set(enc.encode('00000000000\0'), 136);
-      header.set(enc.encode('        '), 148);
-      header[156] = '0'.charCodeAt(0);
-      header.set(enc.encode('ustar\0'), 257);
-      header.set(enc.encode('00'), 263);
-      let sum = 0;
-      for (let i = 0; i < 512; ++i) sum += header[i];
-      header.set(enc.encode(`${sum.toString(8).padStart(6, '0')}\0 `), 148);
-      chunks.push(header, data);
-      const pad = (512 - (data.length % 512)) % 512;
-      if (pad) chunks.push(new Uint8Array(pad));
-    }
-    chunks.push(new Uint8Array(1024));
-    const total = chunks.reduce((s, c) => s + c.length, 0);
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) { out.set(c, offset); offset += c.length; }
-    return out;
-  };
-
-  const mainLog = buildLogFile([buildWriteBatch(1, [['list', [{ id: 'conf1', name: '旧版安全理事会' }]]])]);
-  const confLog = buildLogFile([buildWriteBatch(1, [
-    ['seats', [{ name: '中国', present: true }, { name: '法国', present: true }, { name: '英国', present: false }]],
-    ['timers', [{ id: 't1', name: '主发言计时', type: 'standalone' }]],
-    ['timer:t1', 120],
-    ['timer:t1:left', 90],
-    ['lists', [{ id: 'l1', name: '主发言名单' }]],
-    ['list:l1:seats', [{ name: '中国' }, { name: '法国' }]],
-    ['list:l1:ptr', 0],
-    ['votes', [{ id: 'v1', name: '程序性动议', target: 0, rounds: 3 }]],
-    ['vote:v1:status', { iteration: 1, running: false }],
-    ['vote:v1:matrix', [{ name: '中国', vote: 1 }, { name: '法国', vote: -2 }]],
-    ['files', [{ id: 'f1', name: '决议草案.md', type: 'text/markdown' }]],
-  ])]);
-
-  return buildTar([
-    { name: 'storage/main.db/000003.log', data: mainLog },
-    { name: 'storage/conf1.db/000003.log', data: confLog },
-    { name: 'storage/conf1.files/f1', data: enc.encode('# 决议草案 1.0\n\n呼吁各方保持克制。') },
-  ]);
-}
-
 async function runApiAndWsSuite(server) {
   const { baseUrl, port, health } = server;
   assert.equal(health.status, 'ok');
   assert.equal(health.realtime, 'ws');
-  assert.equal(health.legacyImport, 'client');
 
   // 静态入口与 _headers 安全头校验（html_handling: none 下 /、/index、/index.html 均须经 Worker 返回 200 + CSP）
   let homeHtml = '';
@@ -741,11 +649,7 @@ async function runBrowserSuite(server) {
     ? (/[\\/]/.test(preferred) || existsSync(preferred) ? { executablePath: preferred } : { channel: preferred })
     : (process.platform === 'win32' && existsSync(winEdge) ? { executablePath: winEdge } : {});
   const browser = await chromium.launch(launchOptions);
-  const tempDir = await mkdtemp(join(tmpdir(), 'console-lite-cf-tar-'));
-  const tarPath = join(tempDir, 'legacy-sample.tar');
-  await writeFile(tarPath, buildSampleLegacyTar());
   const errors = [];
-  const legacyServerHits = [];
 
   try {
     const chairCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -754,25 +658,23 @@ async function runBrowserSuite(server) {
     chair.on('console', (msg) => {
       if (msg.type() === 'error' && !/401|403|404/.test(msg.text())) errors.push(`console:${msg.text()}`);
     });
-    chair.on('request', (req) => {
-      if (req.url().includes('/api/meetings/import-legacy')) legacyServerHits.push(req.url());
-    });
 
     await chair.goto(server.baseUrl);
     await chair.getByText(/云端自动清理：未封存连续 30 天无操作或封存满 14 天/).waitFor();
 
-    // 浏览器本地解析旧版 .tar 并通过结构化建会 + R2 上传完整导入
-    await chair.getByRole('button', { name: /导入旧版/ }).click();
-    await chair.locator('input[type="file"][aria-label="选择旧版 TAR 归档"]').setInputFiles(tarPath);
-    await chair.locator('#legacy-conference-select').waitFor();
-    await chair.getByRole('button', { name: '导入并创建委员会' }).click();
-    await chair.getByRole('heading', { name: '旧版安全理事会' }).waitFor();
+    // 创建新委员会并上传 Markdown 资料至 R2
+    await chair.getByLabel('委员会名').fill('边缘安全理事会');
+    await chair.locator('form').getByRole('button', { name: /创建委员会/ }).click();
+    await chair.getByRole('heading', { name: '边缘安全理事会' }).waitFor();
     await chair.getByRole('button', { name: '已保存', exact: true }).click();
     await chair.getByText('已同步', { exact: true }).waitFor();
-    assert.deepEqual(legacyServerHits, [], 'Cloudflare client-side legacy import must not call /api/meetings/import-legacy');
 
-    // 验证附件已成功通过 R2 上传并可打开资料页
     await chair.getByRole('button', { name: '文件' }).click();
+    await chair.locator('input[type="file"][aria-label="选择资料文件"]').setInputFiles({
+      name: '决议草案.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from('# 决议草案 1.0\n\n呼吁各方保持克制。', 'utf8'),
+    });
     await chair.getByText('决议草案.md').waitFor();
 
     // 开启投影端，验证真浏览器 WebSocket 实时发布与封存提示
@@ -790,17 +692,16 @@ async function runBrowserSuite(server) {
 
     await chair.getByRole('button', { name: '计时器' }).click();
     await chair.getByRole('button', { name: '发布计时器', exact: true }).click();
-    await proj.getByText('主发言计时', { exact: true }).waitFor();
+    await proj.locator('.timer-label').getByText('计时器', { exact: true }).waitFor();
 
     // 进入会议记录页核验保留期提示
     await chair.getByRole('button', { name: '会议记录', exact: true }).click();
     await chair.getByText(/云端自动清理：未封存连续 30 天无操作或封存满 14 天/).waitFor();
 
     assert.deepEqual(errors, [], `Browser errors: ${errors.join('; ')}`);
-    console.log('PASS [2/3] Browser E2E via cf dev/WebSocket: retention notice, client-side legacy .tar import to R2, live projector sync.');
+    console.log('PASS [2/3] Browser E2E via cf dev/WebSocket: retention notice, R2 upload, live projector sync.');
   } finally {
     await browser.close();
-    await rm(tempDir, { recursive: true, force: true });
   }
 }
 

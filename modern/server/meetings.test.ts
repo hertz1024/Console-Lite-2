@@ -691,7 +691,7 @@ test('roll call preserves rounds and publishes only the selected round across cl
     return snapshot;
   };
   const readProjector = async () => json<Snapshot>(await request(secondApi, path, { cookie: projector }), 200);
-  const created = await change({ type: 'votes.create', title: '动议审议', roundLimit: 2, target: -1 });
+  const created = await change({ type: 'votes.create', title: '动议审议', roundLimit: 2, majority: 'two-thirds', target: 0 });
   const voteId = created.votes[0]!.id;
   const round1 = path + '/votes/' + voteId + '/rounds/1';
   const start = { type: 'votes.start', voteId } as const;
@@ -2015,7 +2015,7 @@ test('vote round snapshots, roundLimit, expectedBallotVersion, SSE limits, batch
   assert.ok(keptGrant, 'grant with unexpired command must not be cascade-deleted');
 });
 
-test('multi-timers, speaker reorder/edit, markdown projection, file replace/download, and legacy tar import', { timeout: 25_000 }, async (t) => {
+test('multi-timers, speaker reorder/edit, markdown projection, and file replace/download', { timeout: 25_000 }, async (t) => {
   const { api, secondApi } = await testApis(t);
   const created = await request(api, '/meetings', { json: { title: '遗留基线补齐验证会场' } });
   const owner = cookie(created);
@@ -2171,104 +2171,9 @@ test('multi-timers, speaker reorder/edit, markdown projection, file replace/down
   assert.equal(refreshed.status, 200);
   assert.notEqual(refreshed.headers.get('etag'), etagV1);
   assert.equal(await refreshed.text(), '# 决议草案 v2\n\n修正后的正文');
-
-  // 4. 旧版 TAR 归档检视与导入创建新云端委员会
-  const enc = new TextEncoder();
-  const varint32 = (n: number) => {
-    const out: number[] = [];
-    let v = n >>> 0;
-    do { let b = v & 0x7f; v >>>= 7; if (v > 0) b |= 0x80; out.push(b); } while (v > 0);
-    return out;
-  };
-  const u32 = (v: number) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
-  const u64 = (v: number) => [...u32(v), ...u32(0)];
-  const makeWal = (pairs: Array<[string, unknown]>) => {
-    const body = [...u64(1), ...u32(pairs.length)];
-    for (const [k, val] of pairs) {
-      const kb = enc.encode(k);
-      const vb = enc.encode(JSON.stringify(val));
-      body.push(1, ...varint32(kb.length), ...kb, ...varint32(vb.length), ...vb);
-    }
-    return new Uint8Array([0, 0, 0, 0, body.length & 0xff, (body.length >>> 8) & 0xff, 1, ...body]);
-  };
-  const makeTar = (entries: Array<{ name: string; data: Uint8Array }>) => {
-    const parts: Uint8Array[] = [];
-    for (const { name, data } of entries) {
-      const h = new Uint8Array(512);
-      h.set(enc.encode(name).subarray(0, 100), 0);
-      h.set(enc.encode('0000644\0'), 100);
-      h.set(enc.encode(`${data.length.toString(8).padStart(11, '0')}\0`), 124);
-      h.set(enc.encode('        '), 148);
-      h[156] = 48;
-      h.set(enc.encode('ustar\0'), 257);
-      let s = 0;
-      for (let i = 0; i < 512; ++i) s += h[i]!;
-      h.set(enc.encode(`${s.toString(8).padStart(6, '0')}\0 `), 148);
-      parts.push(h);
-      if (data.length) {
-        parts.push(data);
-        const pad = (512 - (data.length % 512)) % 512;
-        if (pad) parts.push(new Uint8Array(pad));
-      }
-    }
-    parts.push(new Uint8Array(1024));
-    return Buffer.concat(parts);
-  };
-
-  const legacyTar = makeTar([
-    { name: 'storage/main.db/000001.log', data: makeWal([['list', [{ id: 'c1', name: '旧版联大一委' }]]]) },
-    {
-      name: 'storage/c1.db/000001.log',
-      data: makeWal([
-        ['seats', [{ name: '中国', present: true }, { name: '日本', present: false }]],
-        ['timers', [{ id: 'tm1', name: '茶歇倒计时', type: 'standalone' }, { id: 'tlc', name: 'sp1', type: 'list-current' }]],
-        ['timer:tm1', 300],
-        ['timer:tm1:left', 180],
-        ['timer:tlc', 90],
-        ['timer:tlc:left', 90],
-        ['lists', [{ id: 'sp1', name: '主发言名单' }]],
-        ['list:sp1:seats', [{ name: '中国', uid: '1' }]],
-        ['list:sp1:ptr', 0],
-        ['votes', [{ id: 'vt1', name: '旧草案表决', rounds: 2, target: -1 }]],
-        ['vote:vt1:status', { iteration: 1, running: false }],
-        ['vote:vt1:matrix', [{ name: '中国', vote: 1 }]],
-        ['files', [{ id: 'fl1', name: '会议背景.md', type: 'text/markdown' }]],
-      ]),
-    },
-    { name: 'storage/c1.files/fl1', data: enc.encode('# 背景文件\n来自旧版 Console Lite') },
-  ]);
-
-  const inspectRes = await fetch(`${api}/api/meetings/import-legacy?inspect=1`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-tar' },
-    body: legacyTar,
-  });
-  const inspected = await json<{ conferences: Array<{ id: string; name: string; seatCount: number; fileCount: number }> }>(inspectRes, 200);
-  assert.equal(inspected.conferences.length, 1);
-  assert.equal(inspected.conferences[0]!.name, '旧版联大一委');
-  assert.equal(inspected.conferences[0]!.seatCount, 2);
-  assert.equal(inspected.conferences[0]!.fileCount, 1);
-
-  const importRes = await fetch(`${api}/api/meetings/import-legacy?conferenceId=c1`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-tar' },
-    body: legacyTar,
-  });
-  const importedCookie = cookie(importRes);
-  const imported = await json<OwnerAccess & { warnings: string[] }>(importRes, 201);
-  assert.equal(imported.snapshot.title, '旧版联大一委');
-  assert.equal(imported.snapshot.seats.length, 2);
-  assert.equal(imported.snapshot.timers[0]!.label, '茶歇倒计时');
-  assert.equal(imported.snapshot.timers[0]!.remainingMs, 180_000);
-  assert.equal(imported.snapshot.speakerLists[0]!.name, '主发言名单');
-  assert.equal(imported.snapshot.votes[0]!.title, '旧草案表决');
-  assert.equal(imported.snapshot.files[0]!.kind, 'markdown');
-  const importedMd = await request(api, `/meetings/${imported.meetingId}/files/${imported.snapshot.files[0]!.id}/content`, { cookie: importedCookie });
-  assert.equal(importedMd.status, 200);
-  assert.equal(await importedMd.text(), '# 背景文件\n来自旧版 Console Lite');
 });
 
-test('review regressions: timer isolation, last timer guard, scroll/file security, download headers and legacy errors', { timeout: 20_000 }, async (t) => {
+test('review regressions: timer isolation, last timer guard, scroll/file security and download headers', { timeout: 20_000 }, async (t) => {
   const { api } = await testApis(t);
   const created = await request(api, '/meetings', { json: { title: '审查回归测试' } });
   const owner = cookie(created);
@@ -2376,16 +2281,9 @@ test('review regressions: timer isolation, last timer guard, scroll/file securit
     headers: { cookie: owner, 'content-type': 'text/markdown' },
     body: Buffer.from('# Archived', 'utf8'),
   }), 409, 'MEETING_ARCHIVED');
-
-  // 6. import-legacy 损坏包 (400) 与不存在 conferenceId (404)
-  await errorCode(await fetch(`${api}/api/meetings/import-legacy?inspect=1`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-tar' },
-    body: Buffer.from('not-a-tar'),
-  }), 400, 'LEGACY_ARCHIVE_INVALID');
 });
 
-test('quality hardening regressions: legacy abstain target null, next round renamed seat, used invite cleanup', { timeout: 20_000 }, async (t) => {
+test('quality hardening regressions: abstain target null, next round renamed seat, used invite cleanup', { timeout: 20_000 }, async (t) => {
   const { api, pool } = await testApis(t);
   const created = await request(api, '/meetings', { json: { title: '质量加固回归' } });
   const owner = cookie(created);
@@ -2401,11 +2299,11 @@ test('quality hardening regressions: legacy abstain target null, next round rena
     return snap;
   };
 
-  // 1. 设席位并点名，创建旧规则（target = -1）表决，全员弃权时 target 应为 null（非 0）
+  // 1. 设席位并点名，创建出席并投票者三分之二表决，全员弃权时 target 应为 null（非 0）
   await cmd({ type: 'seats.replace', names: ['甲国'], rosterRevision: snap.rosterRevision });
   const seatId = snap.seats[0]!.id;
   await cmd({ type: 'seats.set', seatId, status: 'present' });
-  await cmd({ type: 'votes.create', title: '实质议题', roundLimit: 2, target: -1, method: 'roll-call' });
+  await cmd({ type: 'votes.create', title: '实质议题', roundLimit: 2, majority: 'two-thirds', target: 0, method: 'roll-call' });
   const voteId = snap.votes[0]!.id;
   await cmd({ type: 'votes.start', voteId });
   await cmd({ type: 'votes.record', voteId, round: 1, seat: '甲国', ballot: 'abstain' });

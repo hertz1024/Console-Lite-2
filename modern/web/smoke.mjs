@@ -584,7 +584,7 @@ try {
   await owner.getByLabel('表决议题').fill(motion);
   await owner.getByLabel('表决方式').selectOption('roll-call');
   await owner.getByLabel('预定轮数').fill('2');
-  await owner.getByLabel('通过门槛').selectOption('substantive');
+  await owner.getByLabel('通过门槛').selectOption('two-thirds');
   await button(owner, '创建投票').click();
   await owner.getByRole('heading', { name: motion }).waitFor();
   await button(owner, '开始第 1 轮').click();

@@ -1773,8 +1773,7 @@ async function consoleApp() {
     byId('save-vote').firstChild.textContent = vote ? '保存表决' : '创建表决';
     voteTitle.value = vote?.title ?? '';
     voteTitle.setCustomValidity('');
-    const rules = Object.entries(VOTE_RULES).filter(([rule]) => rule !== 'legacy-two-thirds' || vote?.rule === rule);
-    voteRule.replaceChildren(...rules.map(([rule, label]) => option(rule, label)));
+    voteRule.replaceChildren(...Object.entries(VOTE_RULES).map(([rule, label]) => option(rule, label)));
     voteRule.value = vote?.rule ?? 'voting-majority';
     voteTarget.value = vote?.target ?? '';
     refreshVoteRule();
@@ -2412,13 +2411,6 @@ async function consoleApp() {
         if (opened) {
           useDraft(opened);
           report(opened.filename ? `已打开 ${opened.filename}` : '已导入本地版会议');
-        }
-      } else if (command === 'import-legacy-tar' || command === 'import-legacy-dir') {
-        const imported = await desktop.importLegacy(command === 'import-legacy-dir' ? 'dir' : 'tar');
-        if (imported) {
-          useDraft(imported);
-          const warn = imported.warnings?.length ? `（${imported.warnings.length} 条提示：${imported.warnings[0]}）` : '';
-          report(`已从旧版数据导入「${meeting.title}」${warn}`);
         }
       } else if (command === 'new') {
         await desktop.clear();

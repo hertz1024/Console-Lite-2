@@ -25,7 +25,6 @@ export const MESSAGES = {
     'voteRule.present-majority': '按出席席位过半数',
     'voteRule.present-two-thirds': '按出席席位三分之二',
     'voteRule.fixed': '指定赞成票数',
-    'voteRule.legacy-two-thirds': '旧规则：出席席位减弃权后三分之二',
 
     'voteOutcome.pass': '通过',
     'voteOutcome.fail': '未通过',
@@ -64,7 +63,6 @@ export const MESSAGES = {
     'voteRule.present-majority': 'Simple Majority (Present)',
     'voteRule.present-two-thirds': 'Two-Thirds (Present)',
     'voteRule.fixed': 'Fixed Threshold',
-    'voteRule.legacy-two-thirds': 'Legacy: Two-Thirds Excluding Abstentions',
 
     'voteOutcome.pass': 'Passed',
     'voteOutcome.fail': 'Failed',
@@ -115,7 +113,6 @@ export const VOTE_RULE_LABELS = {
   'present-majority': MESSAGES['zh-CN']['voteRule.present-majority'],
   'present-two-thirds': MESSAGES['zh-CN']['voteRule.present-two-thirds'],
   fixed: MESSAGES['zh-CN']['voteRule.fixed'],
-  'legacy-two-thirds': MESSAGES['zh-CN']['voteRule.legacy-two-thirds'],
 };
 
 export const ROLE_LABELS = {
